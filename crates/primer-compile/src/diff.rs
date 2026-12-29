@@ -4303,6 +4303,10 @@ impl<'a> Extractor<'a> {
                 ),
             },
             Call::Env(field) => format!("env({field:?})"),
+            Call::HasSlot(slot) => match slot {
+                Some(name) => format!("has_slot({name})"),
+                None => "has_slot()".to_owned(),
+            },
             Call::BuiltinLength(e) => format!(
                 "length({})",
                 self.norm_expr_inner(comp_id, prop_env, bound_params, locals, e, depth, visited)
@@ -4755,6 +4759,7 @@ impl<'a> Extractor<'a> {
                     }
                 },
                 Call::Env(field) => mix_str(hash, b"ENV:", &format!("{field:?}")),
+                Call::HasSlot(slot) => mix_str(hash, b"HAS_SLOT:", slot.as_deref().unwrap_or("")),
                 Call::BuiltinLength(e) => {
                     mix(hash, b"LEN:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, e, visited, hash);

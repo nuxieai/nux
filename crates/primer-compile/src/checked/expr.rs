@@ -389,7 +389,8 @@ impl Expr {
                 | Call::ReadFailed(_)
                 | Call::ReadFailure(_)
                 | Call::Current(_)
-                | Call::Env(_) => {}
+                | Call::Env(_)
+                | Call::HasSlot(_) => {}
             },
         }
     }
@@ -488,6 +489,9 @@ pub enum Call {
     BuiltinSum { list: Box<Expr>, field: Option<String> },
     /// `sort_by(xs, x => x.field[, dir])` (operation-only pure builtin).
     BuiltinSortBy { list: Box<Expr>, field: String, desc: bool },
+    /// `has_slot()` (`None`) or `has_slot(<name>)` (`Some(name)`): compile-time
+    /// boolean folded to `ExprKind::Boolean` during slot specialization.
+    HasSlot(Option<String>),
 }
 
 /// `case none => "Ten quiet minutes"`.

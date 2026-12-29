@@ -51,6 +51,8 @@ pub enum WalkKind {
     Frame,
     /// A top-level `haptic <name>` declaration (preset alias or multi-pulse pattern).
     Haptic,
+    /// A named `slot <name>` block passed beneath a component `Use`, `Row`, or `PreviewUse`.
+    Slot,
 }
 
 /// One named item visited by [`walk_file`].
@@ -447,11 +449,35 @@ fn push_frame<'a>(heading: Option<&'a Heading>, frame: &'a Frame, parent: usize,
 }
 
 fn walk_nodes<'a>(nodes: &'a [Node], parent: Option<usize>, ctx: &WalkCtx<'_>, items: &mut Vec<WalkItem<'a>>) {
+    let parent_is_use = parent
+        .and_then(|p| items.get(p))
+        .is_some_and(|item| matches!(item.kind, WalkKind::Use | WalkKind::Row | WalkKind::PreviewUse));
     for node in nodes {
         match node {
             Node::Element(element) => {
                 let tag = element.tag.text.as_str();
-                if ctx.is_tag(tag) {
+                if parent_is_use && tag == words::SLOT {
+                    let slot_name = match element.content.as_ref().map(|expr| &expr.kind) {
+                        Some(ExprKind::Name(name)) => name.as_str(),
+                        _ => words::SLOT,
+                    };
+                    let head_hash = hash_element_head(WalkKind::Slot, element);
+                    let subtree_hash = hash_element_subtree(head_hash, element, ctx);
+                    let idx = items.len();
+                    items.push(WalkItem {
+                        kind: WalkKind::Slot,
+                        name: slot_name,
+                        id: None,
+                        span: element.span,
+                        tag: element.tag.span,
+                        parent,
+                        head_hash,
+                        subtree_hash,
+                    });
+                    if !element.children.is_empty() {
+                        walk_nodes(&element.children, Some(idx), ctx, items);
+                    }
+                } else if ctx.is_tag(tag) {
                     let idx = push_element(element, WalkKind::Element, parent, ctx, items);
                     // An `svg`'s parts and a `text` paragraph's runs are not
                     // view elements of their own, though they still contribute
@@ -600,6 +626,7 @@ fn kind_tag(kind: WalkKind) -> u8 {
         WalkKind::Keyframes => 9,
         WalkKind::Frame => 10,
         WalkKind::Haptic => 11,
+        WalkKind::Slot => 12,
     }
 }
 
@@ -1673,5 +1700,48 @@ component Broken
         assert_ne!(a[4].subtree_hash, c[4].subtree_hash);
         assert_ne!(a[5].head_hash, c[5].head_hash);
         assert_eq!(a[6].head_hash, c[6].head_hash);
+    }
+
+    #[test]
+    fn walk_emits_named_slot_blocks_under_use_and_preserves_hashes() {
+        let src = "\
+component PlanRow
+  slot
+  slot leading
+  view
+    row
+      children leading
+        symbol \"star\"
+      children
+
+component Home
+  view
+    PlanRow
+      slot leading
+        symbol \"crown\"
+      text \"Body\"
+";
+        let parsed = read(src);
+        assert!(parsed.refusals.is_empty(), "unexpected refusals: {:?}", parsed.refusals);
+        let items = walk_file_in(&parsed.file, &[]);
+        let use_idx = items
+            .iter()
+            .position(|i| i.kind == WalkKind::Use && i.name == "PlanRow")
+            .expect("PlanRow use item");
+        let slot_idx = items
+            .iter()
+            .position(|i| i.kind == WalkKind::Slot && i.name == "leading")
+            .expect("leading WalkKind::Slot item");
+        assert_eq!(items[slot_idx].parent, Some(use_idx));
+        let crown = items
+            .iter()
+            .find(|i| i.kind == WalkKind::Element && i.name == "symbol" && i.parent == Some(slot_idx))
+            .expect("symbol inside slot leading");
+        assert_eq!(crown.parent, Some(slot_idx));
+        let body = items
+            .iter()
+            .find(|i| i.kind == WalkKind::Element && i.name == "text" && i.parent == Some(use_idx))
+            .expect("default slot text child directly under PlanRow use");
+        assert_eq!(body.parent, Some(use_idx));
     }
 }

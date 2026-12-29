@@ -148,8 +148,8 @@ impl ComponentIdIndex {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RawStep {
     UseComponent { span: Span },
-    UseSlot { span: Span, receiver_for_spans: Vec<(FileId, Span)>, receiver_use_spans: Vec<(FileId, Span)> },
-    ForRow { span: Span, into_slot: bool, receiver_for_spans: Vec<(FileId, Span)>, receiver_use_spans: Vec<(FileId, Span)> },
+    UseSlot { span: Span, slot: Option<String>, receiver_for_spans: Vec<(FileId, Span)>, receiver_use_spans: Vec<(FileId, Span)> },
+    ForRow { span: Span, into_slot: bool, slot: Option<String>, receiver_for_spans: Vec<(FileId, Span)>, receiver_use_spans: Vec<(FileId, Span)> },
 }
 
 /// One distinct `children` placement path inside a slotted receiver component:
@@ -1918,6 +1918,7 @@ impl<'a> Checker<'a> {
                     | Call::ReadFailure(_)
                     | Call::Current(_)
                     | Call::Env(_)
+                    | Call::HasSlot(_)
                     | Call::Router(_),
                 ) => return None,
             }
@@ -2353,7 +2354,7 @@ impl<'a> Checker<'a> {
             for raw in self.meter.each(cand.steps) {
                 match raw {
                     RawStep::UseComponent { span } => steps.push(CheckedStep::UseComponent { span }),
-                    RawStep::UseSlot { span, receiver_for_spans, receiver_use_spans } => {
+                    RawStep::UseSlot { span, slot, receiver_for_spans, receiver_use_spans } => {
                         let mut receiver_keys = Vec::new();
                         for for_span in self.meter.each(receiver_for_spans) {
                             let key = resolved_keys.get(key_idx).cloned().unwrap_or_else(|| RowKeyLiteral::Text(String::new()));
@@ -2361,9 +2362,9 @@ impl<'a> Checker<'a> {
                             key_idx = key_idx.saturating_add(1);
                             receiver_keys.push((for_span, key));
                         }
-                        steps.push(CheckedStep::UseSlot { span, receiver_keys, receiver_uses: receiver_use_spans });
+                        steps.push(CheckedStep::UseSlot { span, slot, receiver_keys, receiver_uses: receiver_use_spans });
                     }
-                    RawStep::ForRow { span, into_slot, receiver_for_spans, receiver_use_spans } => {
+                    RawStep::ForRow { span, into_slot, slot, receiver_for_spans, receiver_use_spans } => {
                         let key = resolved_keys.get(key_idx).cloned().unwrap_or_else(|| RowKeyLiteral::Text(String::new()));
                         self.charge_row_key(&key);
                         key_idx = key_idx.saturating_add(1);
@@ -2374,7 +2375,7 @@ impl<'a> Checker<'a> {
                             key_idx = key_idx.saturating_add(1);
                             receiver_keys.push((for_span, rk));
                         }
-                        steps.push(CheckedStep::ForRow { span, key, into_slot, receiver_keys, receiver_uses: receiver_use_spans });
+                        steps.push(CheckedStep::ForRow { span, key, into_slot, slot, receiver_keys, receiver_uses: receiver_use_spans });
                     }
                 }
             }
@@ -3109,7 +3110,7 @@ impl<'a> Checker<'a> {
     /// enclosing `for` loop's span & key type and every enclosing `id`-bearing
     /// component use's span & scope name. Returns one empty placement when
     /// `comp` declares `slot` without rendering `children`.
-    fn receiver_slot_placements(&self, comp: usize) -> Vec<ReceiverSlotPlacement> {
+    fn receiver_slot_placements(&self, comp: usize, target_slot: Option<&str>) -> Vec<ReceiverSlotPlacement> {
         let mut out: Vec<ReceiverSlotPlacement> = Vec::new();
         let mut seen: std::collections::HashSet<(Vec<(FileId, Span)>, Vec<(FileId, Span)>, Vec<String>)> = std::collections::HashSet::new();
         let mut cur_for_loops: Vec<((FileId, Span), Ty)> = Vec::new();
@@ -3118,6 +3119,7 @@ impl<'a> Checker<'a> {
         let mut visited: Vec<usize> = Vec::new();
         self.collect_receiver_slot_placements(
             comp,
+            target_slot,
             &mut cur_for_loops,
             &mut cur_uses,
             &mut cur_scopes,
@@ -3139,6 +3141,7 @@ impl<'a> Checker<'a> {
     fn collect_receiver_slot_placements(
         &self,
         comp: usize,
+        target_slot: Option<&str>,
         cur_for_loops: &mut Vec<((FileId, Span), Ty)>,
         cur_uses: &mut Vec<(FileId, Span)>,
         cur_scopes: &mut Vec<String>,
@@ -3153,7 +3156,7 @@ impl<'a> Checker<'a> {
         let Some(info) = self.components.get(comp) else { return };
         let file = FileId(info.file);
         visited.push(comp);
-        self.scan_receiver_slot_placements(file, &info.view, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+        self.scan_receiver_slot_placements(file, target_slot, &info.view, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
         visited.pop();
     }
 
@@ -3161,6 +3164,7 @@ impl<'a> Checker<'a> {
     fn scan_receiver_slot_placements(
         &self,
         file: FileId,
+        target_slot: Option<&str>,
         nodes: &[ViewNode],
         cur_for_loops: &mut Vec<((FileId, Span), Ty)>,
         cur_uses: &mut Vec<(FileId, Span)>,
@@ -3171,43 +3175,48 @@ impl<'a> Checker<'a> {
     ) {
         for node in self.meter.each(nodes) {
             match node {
-                ViewNode::Children { .. } => {
-                    let for_spans: Vec<(FileId, Span)> = self.meter.each(cur_for_loops.iter()).map(|(site, _)| *site).collect();
-                    let scope_bytes: usize = self.meter.each(cur_scopes.iter()).map(String::len).sum();
-                    self.meter.charge(for_spans.len().saturating_add(cur_uses.len()).saturating_add(scope_bytes).saturating_add(1));
-                    let dedup_key = (for_spans, cur_uses.clone(), cur_scopes.clone());
-                    if seen.insert(dedup_key) {
-                        out.push(ReceiverSlotPlacement {
-                            for_loops: cur_for_loops.clone(),
-                            pinned_uses: cur_uses.clone(),
-                            scopes: cur_scopes.clone(),
-                        });
+                ViewNode::Children { slot, fallback, .. } => {
+                    if slot.as_ref().map(|n| n.text.as_str()) == target_slot {
+                        let for_spans: Vec<(FileId, Span)> = self.meter.each(cur_for_loops.iter()).map(|(site, _)| *site).collect();
+                        let scope_bytes: usize = self.meter.each(cur_scopes.iter()).map(String::len).sum();
+                        self.meter.charge(for_spans.len().saturating_add(cur_uses.len()).saturating_add(scope_bytes).saturating_add(1));
+                        let dedup_key = (for_spans, cur_uses.clone(), cur_scopes.clone());
+                        if seen.insert(dedup_key) {
+                            out.push(ReceiverSlotPlacement {
+                                for_loops: cur_for_loops.clone(),
+                                pinned_uses: cur_uses.clone(),
+                                scopes: cur_scopes.clone(),
+                            });
+                        }
+                    }
+                    if !fallback.is_empty() {
+                        self.scan_receiver_slot_placements(file, target_slot, fallback, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     }
                 }
                 ViewNode::Element(el) => {
-                    self.scan_receiver_slot_placements(file, &el.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                    self.scan_receiver_slot_placements(file, target_slot, &el.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                 }
                 ViewNode::If { then, otherwise, .. } => {
-                    self.scan_receiver_slot_placements(file, core::slice::from_ref(then.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                    self.scan_receiver_slot_placements(file, target_slot, core::slice::from_ref(then.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     if let Some(otherwise) = otherwise {
-                        self.scan_receiver_slot_placements(file, core::slice::from_ref(otherwise.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                        self.scan_receiver_slot_placements(file, target_slot, core::slice::from_ref(otherwise.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases) {
-                        self.scan_receiver_slot_placements(file, core::slice::from_ref(&case.shows), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                        self.scan_receiver_slot_placements(file, target_slot, core::slice::from_ref(&case.shows), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     }
                 }
                 ViewNode::Use(used) => {
-                    if self.nodes_contain_children(&used.children) {
-                        let pushed_id = if let Some(named) = &used.id {
-                            self.meter.charge(named.text.len().saturating_add(1));
-                            cur_uses.push((file, used.span));
-                            cur_scopes.push(named.text.clone());
-                            true
-                        } else {
-                            false
-                        };
+                    let pushed_id = if let Some(named) = &used.id {
+                        self.meter.charge(named.text.len().saturating_add(1));
+                        cur_uses.push((file, used.span));
+                        cur_scopes.push(named.text.clone());
+                        true
+                    } else {
+                        false
+                    };
+                    if self.nodes_contain_slot(&used.children, target_slot) {
                         let mut outer_placements = Vec::new();
                         let mut outer_seen = std::collections::HashSet::new();
                         let mut outer_fors = Vec::new();
@@ -3215,6 +3224,7 @@ impl<'a> Checker<'a> {
                         let mut outer_scopes = Vec::new();
                         self.collect_receiver_slot_placements(
                             used.component.0,
+                            None,
                             &mut outer_fors,
                             &mut outer_uses,
                             &mut outer_scopes,
@@ -3230,22 +3240,54 @@ impl<'a> Checker<'a> {
                             cur_for_loops.extend(outer.for_loops);
                             cur_uses.extend(outer.pinned_uses); // unmetered: charged above
                             cur_scopes.extend(outer.scopes); // unmetered: charged above
-                            self.scan_receiver_slot_placements(file, &used.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                            self.scan_receiver_slot_placements(file, target_slot, &used.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                             cur_for_loops.truncate(saved_fors);
                             cur_uses.truncate(saved_uses);
                             cur_scopes.truncate(saved_scopes);
                         }
-                        if pushed_id {
-                            cur_uses.pop();
-                            cur_scopes.pop();
+                    }
+                    for slot_fill in self.meter.each(&used.named_slots) {
+                        if self.nodes_contain_slot(&slot_fill.nodes, target_slot) {
+                            let mut outer_placements = Vec::new();
+                            let mut outer_seen = std::collections::HashSet::new();
+                            let mut outer_fors = Vec::new();
+                            let mut outer_uses = Vec::new();
+                            let mut outer_scopes = Vec::new();
+                            self.collect_receiver_slot_placements(
+                                used.component.0,
+                                Some(slot_fill.name.text.as_str()),
+                                &mut outer_fors,
+                                &mut outer_uses,
+                                &mut outer_scopes,
+                                visited,
+                                &mut outer_seen,
+                                &mut outer_placements,
+                            );
+                            for outer in self.meter.each(outer_placements) {
+                                let saved_fors = cur_for_loops.len();
+                                let saved_uses = cur_uses.len();
+                                let saved_scopes = cur_scopes.len();
+                                self.meter.charge(outer.for_loops.len().saturating_add(outer.pinned_uses.len()).saturating_add(outer.scopes.len()).saturating_add(1));
+                                cur_for_loops.extend(outer.for_loops);
+                                cur_uses.extend(outer.pinned_uses); // unmetered: charged above
+                                cur_scopes.extend(outer.scopes); // unmetered: charged above
+                                self.scan_receiver_slot_placements(file, target_slot, &slot_fill.nodes, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                                cur_for_loops.truncate(saved_fors);
+                                cur_uses.truncate(saved_uses);
+                                cur_scopes.truncate(saved_scopes);
+                            }
                         }
+                    }
+                    if pushed_id {
+                        cur_uses.pop();
+                        cur_scopes.pop();
                     }
                 }
                 ViewNode::For(row) => {
                     cur_for_loops.push(((file, row.span), row.key.ty.clone()));
                     if row.inline {
-                        self.scan_receiver_slot_placements(file, &row.body, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
-                    } else if self.nodes_contain_children(&row.row.children) {
+                        self.scan_receiver_slot_placements(file, target_slot, &row.body, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                    } else {
                         let pushed_scope = if let Some(named) = &row.row.id {
                             self.meter.charge(named.text.len().saturating_add(1));
                             cur_scopes.push(named.text.clone());
@@ -3253,32 +3295,67 @@ impl<'a> Checker<'a> {
                         } else {
                             false
                         };
-                        let mut outer_placements = Vec::new();
-                        let mut outer_seen = std::collections::HashSet::new();
-                        let mut outer_fors = Vec::new();
-                        let mut outer_uses = Vec::new();
-                        let mut outer_scopes = Vec::new();
-                        self.collect_receiver_slot_placements(
-                            row.row.component.0,
-                            &mut outer_fors,
-                            &mut outer_uses,
-                            &mut outer_scopes,
-                            visited,
-                            &mut outer_seen,
-                            &mut outer_placements,
-                        );
-                        for outer in self.meter.each(outer_placements) {
-                            let saved_fors = cur_for_loops.len();
-                            let saved_uses = cur_uses.len();
-                            let saved_scopes = cur_scopes.len();
-                            self.meter.charge(outer.for_loops.len().saturating_add(outer.pinned_uses.len()).saturating_add(outer.scopes.len()).saturating_add(1));
-                            cur_for_loops.extend(outer.for_loops);
-                            cur_uses.extend(outer.pinned_uses); // unmetered: charged above
-                            cur_scopes.extend(outer.scopes); // unmetered: charged above
-                            self.scan_receiver_slot_placements(file, &row.row.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
-                            cur_for_loops.truncate(saved_fors);
-                            cur_uses.truncate(saved_uses);
-                            cur_scopes.truncate(saved_scopes);
+                        if self.nodes_contain_slot(&row.row.children, target_slot) {
+                            let mut outer_placements = Vec::new();
+                            let mut outer_seen = std::collections::HashSet::new();
+                            let mut outer_fors = Vec::new();
+                            let mut outer_uses = Vec::new();
+                            let mut outer_scopes = Vec::new();
+                            self.collect_receiver_slot_placements(
+                                row.row.component.0,
+                                None,
+                                &mut outer_fors,
+                                &mut outer_uses,
+                                &mut outer_scopes,
+                                visited,
+                                &mut outer_seen,
+                                &mut outer_placements,
+                            );
+                            for outer in self.meter.each(outer_placements) {
+                                let saved_fors = cur_for_loops.len();
+                                let saved_uses = cur_uses.len();
+                                let saved_scopes = cur_scopes.len();
+                                self.meter.charge(outer.for_loops.len().saturating_add(outer.pinned_uses.len()).saturating_add(outer.scopes.len()).saturating_add(1));
+                                cur_for_loops.extend(outer.for_loops);
+                                cur_uses.extend(outer.pinned_uses); // unmetered: charged above
+                                cur_scopes.extend(outer.scopes); // unmetered: charged above
+                                self.scan_receiver_slot_placements(file, target_slot, &row.row.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                                cur_for_loops.truncate(saved_fors);
+                                cur_uses.truncate(saved_uses);
+                                cur_scopes.truncate(saved_scopes);
+                            }
+                        }
+                        for slot_fill in self.meter.each(&row.row.named_slots) {
+                            if self.nodes_contain_slot(&slot_fill.nodes, target_slot) {
+                                let mut outer_placements = Vec::new();
+                                let mut outer_seen = std::collections::HashSet::new();
+                                let mut outer_fors = Vec::new();
+                                let mut outer_uses = Vec::new();
+                                let mut outer_scopes = Vec::new();
+                                self.collect_receiver_slot_placements(
+                                    row.row.component.0,
+                                    Some(slot_fill.name.text.as_str()),
+                                    &mut outer_fors,
+                                    &mut outer_uses,
+                                    &mut outer_scopes,
+                                    visited,
+                                    &mut outer_seen,
+                                    &mut outer_placements,
+                                );
+                                for outer in self.meter.each(outer_placements) {
+                                    let saved_fors = cur_for_loops.len();
+                                    let saved_uses = cur_uses.len();
+                                    let saved_scopes = cur_scopes.len();
+                                    self.meter.charge(outer.for_loops.len().saturating_add(outer.pinned_uses.len()).saturating_add(outer.scopes.len()).saturating_add(1));
+                                    cur_for_loops.extend(outer.for_loops);
+                                    cur_uses.extend(outer.pinned_uses); // unmetered: charged above
+                                    cur_scopes.extend(outer.scopes); // unmetered: charged above
+                                    self.scan_receiver_slot_placements(file, target_slot, &slot_fill.nodes, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                                    cur_for_loops.truncate(saved_fors);
+                                    cur_uses.truncate(saved_uses);
+                                    cur_scopes.truncate(saved_scopes);
+                                }
+                            }
                         }
                         if pushed_scope {
                             cur_scopes.pop();
@@ -3290,24 +3367,31 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn nodes_contain_children(&self, nodes: &[ViewNode]) -> bool {
+    fn nodes_contain_slot(&self, nodes: &[ViewNode], target_slot: Option<&str>) -> bool {
         for node in self.meter.each(nodes) {
             let found = match node {
-                ViewNode::Children { .. } => true,
-                ViewNode::Element(el) => self.nodes_contain_children(&el.children),
+                ViewNode::Children { slot, fallback, .. } => {
+                    slot.as_ref().map(|n| n.text.as_str()) == target_slot
+                        || self.nodes_contain_slot(fallback, target_slot)
+                }
+                ViewNode::Element(el) => self.nodes_contain_slot(&el.children, target_slot),
                 ViewNode::If { then, otherwise, .. } => {
-                    self.nodes_contain_children(core::slice::from_ref(then.as_ref()))
-                        || otherwise.as_ref().is_some_and(|o| self.nodes_contain_children(core::slice::from_ref(o.as_ref())))
+                    self.nodes_contain_slot(core::slice::from_ref(then.as_ref()), target_slot)
+                        || otherwise.as_ref().is_some_and(|o| self.nodes_contain_slot(core::slice::from_ref(o.as_ref()), target_slot))
                 }
                 ViewNode::Match { cases, .. } => {
-                    self.meter.each(cases).any(|case| self.nodes_contain_children(core::slice::from_ref(&case.shows)))
+                    self.meter.each(cases).any(|case| self.nodes_contain_slot(core::slice::from_ref(&case.shows), target_slot))
                 }
-                ViewNode::Use(used) => self.nodes_contain_children(&used.children),
+                ViewNode::Use(used) => {
+                    self.nodes_contain_slot(&used.children, target_slot)
+                        || self.meter.each(&used.named_slots).any(|s| self.nodes_contain_slot(&s.nodes, target_slot))
+                }
                 ViewNode::For(row) => {
                     if row.inline {
-                        self.nodes_contain_children(&row.body)
+                        self.nodes_contain_slot(&row.body, target_slot)
                     } else {
-                        self.nodes_contain_children(&row.row.children)
+                        self.nodes_contain_slot(&row.row.children, target_slot)
+                            || self.meter.each(&row.row.named_slots).any(|s| self.nodes_contain_slot(&s.nodes, target_slot))
                     }
                 }
             };
@@ -3461,7 +3545,7 @@ impl<'a> Checker<'a> {
                     false
                 };
                 if !used.children.is_empty() {
-                    let placements = self.receiver_slot_placements(used.component.0);
+                    let placements = self.receiver_slot_placements(used.component.0, None);
                     for placement in self.meter.each(placements) {
                         let saved_keys = for_keys.len();
                         let saved_scopes = scopes.len();
@@ -3474,6 +3558,7 @@ impl<'a> Checker<'a> {
                         scopes.extend(placement.scopes);
                         steps.push(RawStep::UseSlot {
                             span: used.span,
+                            slot: None,
                             receiver_for_spans,
                             receiver_use_spans: placement.pinned_uses,
                         });
@@ -3481,6 +3566,49 @@ impl<'a> Checker<'a> {
                             screen,
                             comp,
                             &used.children,
+                            id,
+                            active_comps,
+                            steps,
+                            scopes,
+                            under,
+                            for_keys,
+                            out,
+                            cand_index,
+                            refused_in_part,
+                            left_out,
+                            tag_hit,
+                            visited_ids,
+                        );
+                        steps.pop();
+                        scopes.truncate(saved_scopes);
+                        for_keys.truncate(saved_keys);
+                    }
+                }
+                for slot_fill in self.meter.each(&used.named_slots) {
+                    if slot_fill.nodes.is_empty() {
+                        continue;
+                    }
+                    let placements = self.receiver_slot_placements(used.component.0, Some(slot_fill.name.text.as_str()));
+                    for placement in self.meter.each(placements) {
+                        let saved_keys = for_keys.len();
+                        let saved_scopes = scopes.len();
+                        let mut receiver_for_spans = Vec::new();
+                        for (for_span, key_ty) in self.meter.each(placement.for_loops) {
+                            receiver_for_spans.push(for_span);
+                            for_keys.push(key_ty);
+                        }
+                        self.meter.charge(placement.scopes.len());
+                        scopes.extend(placement.scopes);
+                        steps.push(RawStep::UseSlot {
+                            span: used.span,
+                            slot: Some(slot_fill.name.text.clone()),
+                            receiver_for_spans,
+                            receiver_use_spans: placement.pinned_uses,
+                        });
+                        self.collect_candidates(
+                            screen,
+                            comp,
+                            &slot_fill.nodes,
                             id,
                             active_comps,
                             steps,
@@ -3541,6 +3669,7 @@ impl<'a> Checker<'a> {
                     steps.push(RawStep::ForRow {
                         span: row.span,
                         into_slot: false,
+                        slot: None,
                         receiver_for_spans: Vec::new(),
                         receiver_use_spans: Vec::new(),
                     });
@@ -3586,6 +3715,7 @@ impl<'a> Checker<'a> {
                                     cand_steps.push(RawStep::ForRow {
                                         span: row.span,
                                         into_slot: false,
+                                        slot: None,
                                         receiver_for_spans: Vec::new(),
                                         receiver_use_spans: Vec::new(),
                                     });
@@ -3617,7 +3747,7 @@ impl<'a> Checker<'a> {
                         false
                     };
                     if !row.row.children.is_empty() {
-                        let placements = self.receiver_slot_placements(row.row.component.0);
+                        let placements = self.receiver_slot_placements(row.row.component.0, None);
                         for placement in self.meter.each(placements) {
                             let saved_keys = for_keys.len();
                             let saved_scopes = scopes.len();
@@ -3631,6 +3761,7 @@ impl<'a> Checker<'a> {
                             steps.push(RawStep::ForRow {
                                 span: row.span,
                                 into_slot: true,
+                                slot: None,
                                 receiver_for_spans,
                                 receiver_use_spans: placement.pinned_uses,
                             });
@@ -3638,6 +3769,50 @@ impl<'a> Checker<'a> {
                                 screen,
                                 comp,
                                 &row.row.children,
+                                id,
+                                active_comps,
+                                steps,
+                                scopes,
+                                under,
+                                for_keys,
+                                out,
+                                cand_index,
+                                refused_in_part,
+                                left_out,
+                                tag_hit,
+                                visited_ids,
+                            );
+                            steps.pop();
+                            scopes.truncate(saved_scopes);
+                            for_keys.truncate(saved_keys);
+                        }
+                    }
+                    for slot_fill in self.meter.each(&row.row.named_slots) {
+                        if slot_fill.nodes.is_empty() {
+                            continue;
+                        }
+                        let placements = self.receiver_slot_placements(row.row.component.0, Some(slot_fill.name.text.as_str()));
+                        for placement in self.meter.each(placements) {
+                            let saved_keys = for_keys.len();
+                            let saved_scopes = scopes.len();
+                            let mut receiver_for_spans = Vec::new();
+                            for (for_span, key_ty) in self.meter.each(placement.for_loops) {
+                                receiver_for_spans.push(for_span);
+                                for_keys.push(key_ty);
+                            }
+                            self.meter.charge(placement.scopes.len());
+                            scopes.extend(placement.scopes);
+                            steps.push(RawStep::ForRow {
+                                span: row.span,
+                                into_slot: true,
+                                slot: Some(slot_fill.name.text.clone()),
+                                receiver_for_spans,
+                                receiver_use_spans: placement.pinned_uses,
+                            });
+                            self.collect_candidates(
+                                screen,
+                                comp,
+                                &slot_fill.nodes,
                                 id,
                                 active_comps,
                                 steps,
@@ -3670,6 +3845,7 @@ impl<'a> Checker<'a> {
                         steps.push(RawStep::ForRow {
                             span: row.span,
                             into_slot: false,
+                            slot: None,
                             receiver_for_spans: Vec::new(),
                             receiver_use_spans: Vec::new(),
                         });
@@ -3699,7 +3875,27 @@ impl<'a> Checker<'a> {
                 }
                 for_keys.pop();
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                if !fallback.is_empty() {
+                    self.collect_candidates(
+                        screen,
+                        comp,
+                        fallback,
+                        id,
+                        active_comps,
+                        steps,
+                        scopes,
+                        under,
+                        for_keys,
+                        out,
+                        cand_index,
+                        refused_in_part,
+                        left_out,
+                        tag_hit,
+                        visited_ids,
+                    );
+                }
+            }
             ViewNode::If { span, written, then, otherwise, .. } => {
                 let depth = steps.len();
                 under.push((depth, comp, Under { span: *span, arm: 0, condition: written.clone(), case: None, chain: Vec::new() }));

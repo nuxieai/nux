@@ -8892,3 +8892,229 @@ component Home
         label_prop.fills
     );
 }
+
+#[test]
+fn named_slots_fallbacks_has_slot_and_forwarding_contracts() {
+    let main_src = r##"theme
+  primary = "light-dark(#6D4AFF, #9B7FFF)"
+  surface = "light-dark(#F5F5F7, #1C1C1E)"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component PlanRow
+  props
+    title: string
+    show_extra: boolean = true
+  slot
+  slot leading
+  slot badge
+  slot trailing
+  slot extra
+  derive has_badge_flag = has_slot(badge)
+  view
+    column padding=(has_slot(badge) ? 12 : 16) background-color=(has_slot(badge) ? "primary" : "surface")
+      row gap=8
+        children leading
+          text "FallbackIcon" id="fb_leading"
+        column
+          text title
+          children
+            text "DefaultBody" id="fb_default"
+        if has_slot(badge)
+          box id="badge_wrap" padding=4
+            children badge
+        children trailing
+      if show_extra
+        children extra
+          text "ExtraA"
+          text "ExtraB"
+
+component InnerBox
+  slot leading
+  view
+    row
+      if has_slot(leading)
+        box id="inner_filled_wrap"
+          children leading
+      else
+        text "InnerFallback" id="inner_fb"
+
+component OuterBox
+  slot lead
+  view
+    InnerBox
+      slot leading
+        children lead
+
+component UnplacedArtboard
+  slot hero
+  view
+    column
+      if has_slot(hero)
+        text "NeverShownOnArtboard"
+      children hero
+        text "ArtboardFallback"
+
+component Home
+  state chosen = "none"
+  action choose(plan: string)
+    chosen = plan
+  view
+    column
+      text chosen id="chosen_text"
+      PlanRow(title="Annual") id="annual_row"
+        slot leading
+          button id="lead_btn" press=choose("annual_lead")
+            text "Crown"
+        slot badge
+          button id="badge_btn" press=choose("annual_badge")
+            text "Save 40%"
+        text "Billed yearly" id="annual_body"
+      PlanRow(title="Monthly") id="monthly_row"
+      OuterBox id="outer_filled"
+        slot lead
+          text "ForwardedLead" id="fwd_lead_text"
+      OuterBox id="outer_empty"
+"##;
+    let test_src = r##"test "named slots, fallbacks, has_slot, forwarding, and caller scope"
+  event started
+  expect has "lead_btn"
+  expect has "badge_btn"
+  expect has "annual_body"
+  expect has "fwd_lead_text"
+  expect has "badge_wrap" in "annual_row"
+  expect missing "badge_wrap" in "monthly_row"
+  expect has "fb_leading" in "monthly_row"
+  expect missing "fb_leading" in "annual_row"
+  expect has "fb_default" in "monthly_row"
+  expect missing "fb_default" in "annual_row"
+  expect has "inner_filled_wrap" in "outer_filled"
+  expect missing "inner_filled_wrap" in "outer_empty"
+  expect has "inner_fb" in "outer_empty"
+  expect missing "inner_fb" in "outer_filled"
+  expect text "chosen_text" == "none"
+  tap "lead_btn"
+  expect text "chosen_text" == "annual_lead"
+  tap "badge_btn"
+  expect text "chosen_text" == "annual_badge"
+"##;
+    let files = [("main.pr", main_src), ("main.test.pr", test_src)];
+    let checked = primer_compile::check(&files, "main")
+        .unwrap_or_else(|e| panic!("named slots check failed:\n{}", e.text(&files)));
+
+    // 1. Verify `ComponentDecl.slots` metadata (`SlotDecl { name, has_fallback }`).
+    let plan_row = checked
+        .components
+        .iter()
+        .find(|c| c.name.text == "PlanRow")
+        .expect("PlanRow component");
+    let slot_meta: Vec<(Option<&str>, bool)> = plan_row
+        .slots
+        .iter()
+        .map(|s| (s.name.as_deref(), s.has_fallback))
+        .collect();
+    assert_eq!(
+        slot_meta,
+        vec![
+            (None, true),
+            (Some("leading"), true),
+            (Some("badge"), false),
+            (Some("trailing"), false),
+            (Some("extra"), true),
+        ],
+        "PlanRow slots metadata mismatch"
+    );
+    assert!(plan_row.uses_has_slot, "PlanRow should mark uses_has_slot=true");
+
+    // 2. Emit plan + host test plan and verify test compilation via `emit_for_host`.
+    let host = primer_compile::emit_for_host(&checked, &files, &HEADER)
+        .unwrap_or_else(|e| panic!("emit_for_host failed:\n{}", e.text(&files)));
+    assert_eq!(host.tests.len(), 1);
+
+    let has_count = |id: &str| {
+        host.tests[0]
+            .steps
+            .iter()
+            .find_map(|s| match &s.act {
+                primer_compile::Act::ExpectHas(el) if el.id == id => Some(el.on.len()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing ExpectHas step for {id}"))
+    };
+    let missing_count = |id: &str| {
+        host.tests[0]
+            .steps
+            .iter()
+            .find_map(|s| match &s.act {
+                primer_compile::Act::ExpectMissing(el) if el.id == id => Some(el.on.len()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing ExpectMissing step for {id}"))
+    };
+    // 3. Verify `if has_slot(badge)` folds at compile time: `badge_wrap` is
+    //    emitted in Annual (1 entry) and completely omitted in Monthly (0 entries!),
+    //    while `fb_leading` and `fb_default` exist ONLY in Monthly (1 entry) and not Annual (0 entries!).
+    assert_eq!(has_count("badge_wrap"), 1, "badge_wrap must exist in Annual");
+    assert_eq!(missing_count("badge_wrap"), 0, "Monthly must emit zero badge_wrap nodes");
+    assert_eq!(has_count("fb_leading"), 1, "fb_leading must exist in Monthly fallback");
+    assert_eq!(missing_count("fb_leading"), 0, "Annual must omit fb_leading fallback");
+    assert_eq!(has_count("fb_default"), 1, "fb_default must exist in Monthly fallback");
+    assert_eq!(missing_count("fb_default"), 0, "Annual must omit fb_default fallback");
+    assert_eq!(has_count("lead_btn"), 1, "caller-scoped lead_btn inside slot leading must resolve");
+    assert_eq!(has_count("badge_btn"), 1, "caller-scoped badge_btn inside slot badge must resolve");
+    assert_eq!(has_count("fwd_lead_text"), 1, "forwarded named slot child inside OuterBox->InnerBox must resolve");
+
+    // 4. Verify transitive forwarding (`OuterBox` -> `InnerBox`):
+    //    filled OuterBox produces 1 `inner_filled_wrap` and 0 `inner_fb`;
+    //    empty OuterBox drops empty named slot so InnerBox folds `has_slot(leading) == false`
+    //    and produces 1 `inner_fb` and 0 `inner_filled_wrap`.
+    assert_eq!(has_count("inner_filled_wrap"), 1, "filled OuterBox must fold InnerBox has_slot(leading)=true");
+    assert_eq!(missing_count("inner_filled_wrap"), 0, "empty OuterBox must emit zero inner_filled_wrap");
+    assert_eq!(has_count("inner_fb"), 1, "empty OuterBox must fold InnerBox has_slot(leading)=false and render fallback");
+    assert_eq!(missing_count("inner_fb"), 0, "filled OuterBox must omit inner_fb fallback");
+
+    // 5. Verify emitted component table has 2 PlanRow$spec_* and 2 InnerBox$spec_*,
+    //    and neither InnerBox$spec_* has a runtime `If` region (has_slot folded away completely!).
+    let t = host.plan.tables();
+    let plan_specs: Vec<_> = (0..t.components.len())
+        .map(|i| ComponentId(u32::try_from(i).unwrap()))
+        .filter(|c| {
+            t.string(t.components[c.index()].name)
+                .is_some_and(|n| n.starts_with("PlanRow$spec_"))
+        })
+        .collect();
+    assert_eq!(plan_specs.len(), 2, "expected 2 PlanRow specializations (Annual & Monthly)");
+
+    let inner_specs: Vec<_> = (0..t.components.len())
+        .map(|i| ComponentId(u32::try_from(i).unwrap()))
+        .filter(|c| {
+            t.string(t.components[c.index()].name)
+                .is_some_and(|n| n.starts_with("InnerBox$spec_"))
+        })
+        .collect();
+    assert_eq!(
+        inner_specs.len(),
+        3,
+        "expected 3 InnerBox specializations (filled OuterBox, empty OuterBox, and unplaced OuterBox artboard)"
+    );
+    for cid in inner_specs {
+        let comp = &t.components[cid.index()];
+        let if_regions = t.regions[comp.regions.start as usize..(comp.regions.start + comp.regions.len) as usize]
+            .iter()
+            .filter(|r| matches!(r.kind, primer_plan::RegionKind::If))
+            .count();
+        assert_eq!(if_regions, 0, "has_slot(leading) branch in InnerBox must fold at compile time with 0 runtime If regions");
+    }
+}

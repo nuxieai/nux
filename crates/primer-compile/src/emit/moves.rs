@@ -213,6 +213,11 @@ fn view_has_presentation_cover_motion(meter: &Meter, nodes: &[ViewNode], stack: 
                 if view_has_presentation_cover_motion(meter, &used.children, stack) {
                     return true;
                 }
+                for slot_fill in meter.each(&used.named_slots) {
+                    if view_has_presentation_cover_motion(meter, &slot_fill.nodes, stack) {
+                        return true;
+                    }
+                }
             }
             ViewNode::If { then, otherwise, .. } => {
                 if view_has_presentation_cover_motion(meter, core::slice::from_ref(then.as_ref()), stack) {
@@ -241,9 +246,18 @@ fn view_has_presentation_cover_motion(meter: &Meter, nodes: &[ViewNode], stack: 
                     if view_has_presentation_cover_motion(meter, &rows.row.children, stack) {
                         return true;
                     }
+                    for slot_fill in meter.each(&rows.row.named_slots) {
+                        if view_has_presentation_cover_motion(meter, &slot_fill.nodes, stack) {
+                            return true;
+                        }
+                    }
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                if view_has_presentation_cover_motion(meter, fallback, stack) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -300,6 +314,11 @@ fn view_has_custom_motion(meter: &Meter, nodes: &[ViewNode], stack: &mut Vec<Com
                 if view_has_custom_motion(meter, &used.children, stack) {
                     return true;
                 }
+                for slot_fill in meter.each(&used.named_slots) {
+                    if view_has_custom_motion(meter, &slot_fill.nodes, stack) {
+                        return true;
+                    }
+                }
             }
             ViewNode::If { then, otherwise, .. } => {
                 if view_has_custom_motion(meter, core::slice::from_ref(then.as_ref()), stack) {
@@ -331,9 +350,18 @@ fn view_has_custom_motion(meter: &Meter, nodes: &[ViewNode], stack: &mut Vec<Com
                     if view_has_custom_motion(meter, &rows.row.children, stack) {
                         return true;
                     }
+                    for slot_fill in meter.each(&rows.row.named_slots) {
+                        if view_has_custom_motion(meter, &slot_fill.nodes, stack) {
+                            return true;
+                        }
+                    }
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                if view_has_custom_motion(meter, fallback, stack) {
+                    return true;
+                }
+            }
         }
     }
     false

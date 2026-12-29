@@ -1815,7 +1815,14 @@ impl<'p> Emit<'p> {
                     if let Some(slot_comp_checked) = rows.decl.row.slot_target.or_else(|| rows.decl.row.slot_fill.as_ref().map(|(c, _)| *c))
                         && let Some(Some(slot_comp)) = self.components.get(slot_comp_checked.0).copied()
                     {
-                        self.view_slot_fills.insert((id, rows.decl.span), slot_comp);
+                        self.view_slot_fills.insert((id, rows.decl.span, None), slot_comp);
+                        self.view_slot_fills_by_span.entry((id, rows.decl.span)).or_default().push(slot_comp);
+                    }
+                    for (slot_name, slot_comp_checked) in self.m().each(&rows.decl.row.named_slot_targets) {
+                        if let Some(Some(slot_comp)) = self.components.get(slot_comp_checked.0).copied() {
+                            self.view_slot_fills.insert((id, rows.decl.span, Some(slot_name.clone())), slot_comp);
+                            self.view_slot_fills_by_span.entry((id, rows.decl.span)).or_default().push(slot_comp);
+                        }
                     }
                     fors.push(ForViewed { list: rows.list, object: rows.object, region, component, placed: rows.placed });
                 }
@@ -1874,7 +1881,14 @@ impl<'p> Emit<'p> {
             if let Some(slot_comp_checked) = one.decl.slot_target.or_else(|| one.decl.slot_fill.as_ref().map(|(c, _)| *c))
                 && let Some(Some(slot_comp)) = self.components.get(slot_comp_checked.0).copied()
             {
-                self.view_slot_fills.insert((id, one.decl.span), slot_comp);
+                self.view_slot_fills.insert((id, one.decl.span, None), slot_comp);
+                self.view_slot_fills_by_span.entry((id, one.decl.span)).or_default().push(slot_comp);
+            }
+            for (slot_name, slot_comp_checked) in self.m().each(&one.decl.named_slot_targets) {
+                if let Some(Some(slot_comp)) = self.components.get(slot_comp_checked.0).copied() {
+                    self.view_slot_fills.insert((id, one.decl.span, Some(slot_name.clone())), slot_comp);
+                    self.view_slot_fills_by_span.entry((id, one.decl.span)).or_default().push(slot_comp);
+                }
             }
             viewed_uses.push(UseViewed { object: one.object, region, arm, component, placed: one.placed, holder: one.holder });
         }
@@ -2219,7 +2233,7 @@ impl<'p> Emit<'p> {
                 self.shallower();
                 Ok(None)
             }
-            ViewNode::Children { span } => {
+            ViewNode::Children { span, .. } => {
                 if side {
                     return Err(self.fault("`children` reached as a side without splitting"));
                 }
@@ -2257,7 +2271,7 @@ impl<'p> Emit<'p> {
                             return Err(self.fault("`if` holding `children` with no seat worked out"));
                         }
                     };
-                    if let ViewNode::Children { span: cspan } = then.as_ref() {
+                    if let ViewNode::Children { span: cspan, .. } = then.as_ref() {
                         walk.regions.push(Region::Children(ChildrenRegion {
                             span: *cspan,
                             holder,
@@ -2301,7 +2315,7 @@ impl<'p> Emit<'p> {
                             after: seat.after,
                             order: seat.order.saturating_add(1),
                         };
-                        if let ViewNode::Children { span: cspan } = otherwise.as_ref() {
+                        if let ViewNode::Children { span: cspan, .. } = otherwise.as_ref() {
                             walk.regions.push(Region::Children(ChildrenRegion {
                                 span: *cspan,
                                 holder,
@@ -2417,7 +2431,7 @@ impl<'p> Emit<'p> {
                             after: seat.after,
                             order: seat.order.saturating_add(position),
                         };
-                        if let ViewNode::Children { span: cspan } = case.shows.as_ref() {
+                        if let ViewNode::Children { span: cspan, .. } = case.shows.as_ref() {
                             walk.regions.push(Region::Children(ChildrenRegion {
                                 span: *cspan,
                                 holder,

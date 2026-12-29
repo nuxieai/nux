@@ -6,28 +6,54 @@
 //! allocation and zero overhead.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::check::meter::Meter;
 use crate::checked::{
     AttributeDecl, Call, Checked, ComponentDecl, ComponentId, Content, ElementDecl, Environed, Expr, ExprKind, FaceDecl, FieldDecl, Fill,
     ForDecl, Part, Press, Read, RouterCall, Scheme, Shown, Step as ActionStep, Ty, UseDecl, ViewNode,
 };
-use crate::syntax::{Name, Span};
+use crate::syntax::{Name, Operator, Span};
 use crate::words;
+
+/// Metadata recorded during slot lowering for test path resolution in
+/// [`super::test`]. Kept internal to `emit` so [`Checked`] stays untouched.
+#[derive(Default)]
+pub(super) struct LoweredInfo {
+    /// Checked component ids (in the lowered program) that underwent
+    /// enhanced-slot specialization or finalization, where compile-time
+    /// `has_slot` folding or fallback replacement may prune elements/uses.
+    pub(super) specialized: HashSet<ComponentId>,
+    /// `(lowered_checked_comp, if_span) -> taken_arm` for every `ViewNode::If`
+    /// eliminated at compile time (`Some(0)` = `then`, `Some(1)` = `else`,
+    /// `None` = both branches dropped).
+    pub(super) folded_ifs: HashMap<(ComponentId, Span), Option<u32>>,
+    /// `(lowered_checked_comp, if_span)` for every `ViewNode::If` whose empty
+    /// `then` branch was dropped and `else` branch promoted to arm `0` under a
+    /// negated condition.
+    pub(super) flipped_ifs: HashSet<(ComponentId, Span)>,
+}
 
 /// Lower all non-empty `UseDecl::children` in `program` into synthetic
 /// wholly-made `ComponentDecl`s attached via `UseDecl::slot_fill` (or via a
 /// specialized receiver clone when the receiver has dynamic `color=` around
 /// `children` or multiple `children` placements with differing contexts).
 pub(super) fn lower<'p>(program: &'p Checked, meter: &Meter) -> Cow<'p, Checked> {
+    lower_with_info(program, meter).0
+}
+
+pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'p, Checked>, LoweredInfo) {
     if !needs_lowering(program, meter) {
-        return Cow::Borrowed(program);
+        return (Cow::Borrowed(program), LoweredInfo::default());
     }
     let mut out = program.clone();
+    let mut info = LoweredInfo::default();
     let original_count = program.components.len();
     let mut extra: Vec<ComponentDecl> = Vec::new();
     for comp_idx in meter.each(0..original_count) {
+        if receiver_uses_enhanced_slots(program, meter, comp_idx) {
+            continue;
+        }
         let Some(caller) = program.components.get(comp_idx) else { continue };
         let Some(view) = out.components.get_mut(comp_idx).map(|c| core::mem::take(&mut c.view)) else {
             continue;
@@ -40,6 +66,7 @@ pub(super) fn lower<'p>(program: &'p Checked, meter: &Meter) -> Cow<'p, Checked>
             original_count,
             &mut extra,
             &mut out.matched,
+            &mut info,
             &mut view,
             0,
             0,
@@ -68,13 +95,172 @@ pub(super) fn lower<'p>(program: &'p Checked, meter: &Meter) -> Cow<'p, Checked>
             }
         }
     }
+    // Finalize any unspecialized original components that declare named slots,
+    // fallback `children`, `has_slot(...)`, or forward into enhanced receivers
+    // (e.g. unplaced editor artboards): fold remaining `has_slot(...)` to
+    // `false`, materialize fallback nodes, and lower inner uses.
+    for comp_idx in meter.each(0..original_count) {
+        if meter.out() {
+            break;
+        }
+        if !receiver_uses_enhanced_slots(program, meter, comp_idx) {
+            continue;
+        }
+        let Some(comp) = out.components.get_mut(comp_idx) else {
+            continue;
+        };
+        let empty_filled: BTreeSet<Option<String>> = BTreeSet::new();
+        fold_has_slot_in_component(comp, &empty_filled, &mut out.matched, meter);
+        let mut view = core::mem::take(&mut comp.view);
+        comp.uses_has_slot = false;
+        comp.slots = Vec::new();
+        let empty_slots: BTreeMap<Option<String>, SlotSpec> = BTreeMap::new();
+        let mut direct_uses = Vec::new();
+        let mut fwd_spans = Vec::new();
+        let mut folded = Vec::new();
+        let mut flipped = Vec::new();
+        specialize_slots_in_nodes(
+            program,
+            meter,
+            comp,
+            &empty_slots,
+            original_count,
+            &mut extra,
+            &mut out.matched,
+            &mut info,
+            &mut view,
+            false,
+            0,
+            0,
+            &mut direct_uses,
+            &mut fwd_spans,
+            &mut folded,
+            &mut flipped,
+        );
+        lower_nodes(
+            program,
+            meter,
+            comp,
+            original_count,
+            &mut extra,
+            &mut out.matched,
+            &mut info,
+            &mut view,
+            0,
+            0,
+        );
+        comp.view = view;
+        let cid = ComponentId(comp_idx);
+        info.specialized.insert(cid);
+        for (span, arm) in meter.each(folded) {
+            info.folded_ifs.insert((cid, span), arm);
+        }
+        for span in meter.each(flipped) {
+            info.flipped_ifs.insert((cid, span));
+        }
+    }
     out.components.append(&mut extra);
-    Cow::Owned(out)
+    (Cow::Owned(out), info)
+}
+
+fn component_uses_enhanced_slots(comp: &ComponentDecl) -> bool {
+    comp.uses_has_slot || comp.slots.iter().any(|s| s.name.is_some() || s.has_fallback)
+}
+
+fn receiver_uses_enhanced_slots(program: &Checked, meter: &Meter, comp_idx: usize) -> bool {
+    let mut visited = Vec::new();
+    receiver_uses_enhanced_slots_rec(program, meter, comp_idx, &mut visited)
+}
+
+fn receiver_uses_enhanced_slots_rec(
+    program: &Checked,
+    meter: &Meter,
+    comp_idx: usize,
+    visited: &mut Vec<usize>,
+) -> bool {
+    meter.charge(visited.len().saturating_add(1));
+    if visited.contains(&comp_idx) || visited.len() > program.max_view_depth() as usize {
+        return false;
+    }
+    let Some(comp) = program.components.get(comp_idx) else {
+        return false;
+    };
+    if component_uses_enhanced_slots(comp) {
+        return true;
+    }
+    visited.push(comp_idx);
+    let forwarded = nodes_forward_to_enhanced(program, meter, &comp.view, visited);
+    visited.pop();
+    forwarded
+}
+
+fn nodes_forward_to_enhanced(
+    program: &Checked,
+    meter: &Meter,
+    nodes: &[ViewNode],
+    visited: &mut Vec<usize>,
+) -> bool {
+    let mut stack: Vec<&ViewNode> = meter.each(nodes).collect();
+    // unmetered: each node pushed once after being metered
+    while let Some(node) = stack.pop() {
+        match node {
+            ViewNode::Element(el) => stack.extend(meter.each(&el.children)),
+            ViewNode::Use(used) => {
+                for slot_fill in meter.each(&used.named_slots) {
+                    if nodes_have_children_placeholder(meter, &slot_fill.nodes) {
+                        return true;
+                    }
+                }
+                if nodes_have_children_placeholder(meter, &used.children)
+                    && receiver_uses_enhanced_slots_rec(program, meter, used.component.0, visited)
+                {
+                    return true;
+                }
+                stack.extend(meter.each(&used.children));
+                for slot_fill in meter.each(&used.named_slots) {
+                    stack.extend(meter.each(&slot_fill.nodes));
+                }
+            }
+            ViewNode::For(row) => {
+                if row.inline {
+                    stack.extend(meter.each(&row.body));
+                } else {
+                    for slot_fill in meter.each(&row.row.named_slots) {
+                        if nodes_have_children_placeholder(meter, &slot_fill.nodes) {
+                            return true;
+                        }
+                    }
+                    if nodes_have_children_placeholder(meter, &row.row.children)
+                        && receiver_uses_enhanced_slots_rec(program, meter, row.row.component.0, visited)
+                    {
+                        return true;
+                    }
+                    stack.extend(meter.each(&row.row.children));
+                    for slot_fill in meter.each(&row.row.named_slots) {
+                        stack.extend(meter.each(&slot_fill.nodes));
+                    }
+                }
+            }
+            ViewNode::If { then, otherwise, .. } => {
+                stack.push(then);
+                if let Some(otherwise) = otherwise {
+                    stack.push(otherwise);
+                }
+            }
+            ViewNode::Match { cases, .. } => {
+                for case in meter.each(cases) {
+                    stack.push(&case.shows);
+                }
+            }
+            ViewNode::Children { fallback, .. } => stack.extend(meter.each(fallback)),
+        }
+    }
+    false
 }
 
 fn needs_lowering(program: &Checked, meter: &Meter) -> bool {
     for comp in meter.each(&program.components) {
-        if nodes_need_lowering(&comp.view, meter) {
+        if component_uses_enhanced_slots(comp) || nodes_need_lowering(&comp.view, meter) {
             return true;
         }
     }
@@ -88,12 +274,12 @@ fn nodes_need_lowering(nodes: &[ViewNode], meter: &Meter) -> bool {
         match node {
             ViewNode::Element(el) => stack.extend(meter.each(&el.children)),
             ViewNode::Use(used) => {
-                if !used.children.is_empty() {
+                if !used.children.is_empty() || !used.named_slots.is_empty() {
                     return true;
                 }
             }
             ViewNode::For(row) => {
-                if row.inline || !row.row.children.is_empty() {
+                if row.inline || !row.row.children.is_empty() || !row.row.named_slots.is_empty() {
                     return true;
                 }
             }
@@ -108,19 +294,25 @@ fn nodes_need_lowering(nodes: &[ViewNode], meter: &Meter) -> bool {
                     stack.push(&case.shows);
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { slot, fallback, .. } => {
+                if slot.is_some() || !fallback.is_empty() {
+                    return true;
+                }
+            }
         }
     }
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_nodes(
     program: &Checked,
     meter: &Meter,
     caller: &ComponentDecl,
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
-    matched_exprs: &mut [Option<Expr>],
+    matched_exprs: &mut Vec<Option<Expr>>,
+    info: &mut LoweredInfo,
     nodes: &mut [ViewNode],
     in_for: u32,
     spec_depth: usize,
@@ -131,10 +323,10 @@ fn lower_nodes(
     for node in meter.each(nodes.iter_mut()) {
         match node {
             ViewNode::Element(el) => {
-                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, &mut el.children, in_for, spec_depth);
+                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, info, &mut el.children, in_for, spec_depth);
             }
             ViewNode::Use(used) => {
-                lower_use(program, meter, caller, base_components, extra, matched_exprs, used, in_for, spec_depth);
+                lower_use(program, meter, caller, base_components, extra, matched_exprs, info, used, in_for, spec_depth);
             }
             ViewNode::For(row) => {
                 lower_for(
@@ -144,6 +336,7 @@ fn lower_nodes(
                     base_components,
                     extra,
                     matched_exprs,
+                    info,
                     row,
                     in_for,
                     spec_depth,
@@ -157,6 +350,7 @@ fn lower_nodes(
                     base_components,
                     extra,
                     matched_exprs,
+                    info,
                     core::slice::from_mut(then.as_mut()),
                     in_for,
                     spec_depth,
@@ -169,6 +363,7 @@ fn lower_nodes(
                         base_components,
                         extra,
                         matched_exprs,
+                        info,
                         core::slice::from_mut(otherwise.as_mut()),
                         in_for,
                         spec_depth,
@@ -184,6 +379,7 @@ fn lower_nodes(
                         base_components,
                         extra,
                         matched_exprs,
+                        info,
                         core::slice::from_mut(case.shows.as_mut()),
                         in_for,
                         spec_depth,
@@ -202,7 +398,8 @@ fn lower_for(
     caller: &ComponentDecl,
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
-    matched_exprs: &mut [Option<Expr>],
+    matched_exprs: &mut Vec<Option<Expr>>,
+    info: &mut LoweredInfo,
     rows: &mut ForDecl,
     in_for: u32,
     spec_depth: usize,
@@ -215,6 +412,7 @@ fn lower_for(
             base_components,
             extra,
             matched_exprs,
+            info,
             &mut rows.row,
             in_for.saturating_add(1),
             spec_depth,
@@ -249,6 +447,8 @@ fn lower_for(
         explicitly_exported: false,
         transferable: None,
         slot: cap.has_children.then_some(rows.span),
+        slots: Vec::new(),
+        uses_has_slot: false,
         slot_fill: None,
         slot_uses: Vec::new(),
         props: cap.props,
@@ -276,6 +476,7 @@ fn lower_for(
         base_components,
         extra,
         matched_exprs,
+        info,
         &mut body,
         0,
         spec_depth,
@@ -304,12 +505,14 @@ fn lower_for(
         scheme: None,
         server: false,
         children: if cap.has_children {
-            vec![ViewNode::Children { span: rows.span }]
+            vec![ViewNode::Children { span: rows.span, slot: None, fallback: Vec::new() }]
         } else {
             Vec::new()
         },
+        named_slots: Vec::new(),
         slot_fill: None,
         slot_target: None,
+        named_slot_targets: Vec::new(),
         placement_carrier: false,
     };
     rows.inline = false;
@@ -321,6 +524,7 @@ fn lower_for(
             base_components,
             extra,
             matched_exprs,
+            info,
             &mut rows.row,
             in_for.saturating_add(1),
             spec_depth,
@@ -335,12 +539,34 @@ fn lower_use(
     caller: &ComponentDecl,
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
-    matched_exprs: &mut [Option<Expr>],
+    matched_exprs: &mut Vec<Option<Expr>>,
+    info: &mut LoweredInfo,
     used: &mut UseDecl,
     in_for: u32,
     spec_depth: usize,
 ) {
-    if used.children.is_empty() || meter.out() {
+    if meter.out() {
+        return;
+    }
+    let receiver_opt = program.components.get(used.component.0);
+    let enhanced = !used.named_slots.is_empty()
+        || receiver_uses_enhanced_slots(program, meter, used.component.0);
+    if used.children.is_empty() && used.named_slots.is_empty() && !enhanced {
+        return;
+    }
+    if enhanced {
+        lower_enhanced_use(
+            program,
+            meter,
+            caller,
+            base_components,
+            extra,
+            matched_exprs,
+            info,
+            used,
+            in_for,
+            spec_depth,
+        );
         return;
     }
     let mut children = core::mem::take(&mut used.children);
@@ -360,7 +586,6 @@ fn lower_use(
 
     // Never specialize a `transferable` receiver: both ends of a `move` must
     // share the same `ComponentId` so `moves::carry` preserves live state.
-    let receiver_opt = program.components.get(used.component.0);
     let wants_specialize = receiver_opt.is_some_and(|r| r.transferable.is_none())
         && spec_depth < program.max_view_depth() as usize
         && receiver_needs_specialization(program, meter, used.component.0);
@@ -388,6 +613,8 @@ fn lower_use(
         explicitly_exported: false,
         transferable: None,
         slot: cap.has_children.then_some(used.span),
+        slots: Vec::new(),
+        uses_has_slot: false,
         slot_fill: Some(if specialize { None } else { Some(used.component) }),
         slot_uses: Vec::new(),
         props: cap.props,
@@ -409,7 +636,7 @@ fn lower_use(
     // Lower nested inline `for`s and slotted `use`s inside `children` top-down
     // with `synth` as `caller` and `in_for = 0` so outer `for` parameters have
     // already been captured as `synth` props and inner `for` parameters shifted.
-    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, &mut children, 0, spec_depth);
+    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, info, &mut children, 0, spec_depth);
     let mut forwarded_uses = Vec::new();
     collect_slot_target_uses(meter, base_components, extra, &children, &mut forwarded_uses);
 
@@ -516,6 +743,7 @@ fn lower_use(
         base_components,
         extra,
         matched_exprs,
+        info,
         &mut spec_view,
         0,
         spec_depth.saturating_add(1),
@@ -552,6 +780,8 @@ fn lower_use(
             explicitly_exported: false,
             transferable: None,
             slot: Some(used.span),
+            slots: Vec::new(),
+            uses_has_slot: false,
             slot_fill: Some(Some(ComponentId(spec_index))),
             slot_uses: Vec::new(),
             props: Vec::new(),
@@ -564,7 +794,7 @@ fn lower_use(
             router: None,
             hearings: Vec::new(),
             tasks: Vec::new(),
-            view: vec![ViewNode::Children { span: used.span }],
+            view: vec![ViewNode::Children { span: used.span, slot: None, fallback: Vec::new() }],
             host_tags: Vec::new(),
             recording: None,
             tests: Vec::new(),
@@ -574,6 +804,1932 @@ fn lower_use(
     } else {
         used.slot_fill = None;
     }
+}
+
+struct SlotSpec {
+    fill_id: ComponentId,
+    fill_name: String,
+    forward_fills: Vec<Fill>,
+    has_children: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_enhanced_use(
+    program: &Checked,
+    meter: &Meter,
+    caller: &ComponentDecl,
+    base_components: usize,
+    extra: &mut Vec<ComponentDecl>,
+    matched_exprs: &mut Vec<Option<Expr>>,
+    info: &mut LoweredInfo,
+    used: &mut UseDecl,
+    in_for: u32,
+    spec_depth: usize,
+) {
+    if meter.out() {
+        return;
+    }
+    let Some(receiver) = program.components.get(used.component.0) else {
+        used.children.clear();
+        used.named_slots.clear();
+        return;
+    };
+    if spec_depth >= program.max_view_depth() as usize || !charge_component_clone(meter, receiver) {
+        used.children.clear();
+        used.named_slots.clear();
+        return;
+    }
+
+    let mut spec_comp = receiver.clone();
+    spec_comp.transferable = None;
+    spec_comp.slot_fill = None;
+    spec_comp.slot_uses = Vec::new();
+    spec_comp.tests = Vec::new();
+
+    let mut slot_specs: BTreeMap<Option<String>, SlotSpec> = BTreeMap::new();
+    let mut filled_slots: BTreeSet<Option<String>> = BTreeSet::new();
+    let mut any_has_children = false;
+
+    let mut lower_slot_body = |slot_key: Option<String>,
+                               slot_span: Span,
+                               mut body: Vec<ViewNode>,
+                               extra: &mut Vec<ComponentDecl>,
+                               matched_exprs: &mut Vec<Option<Expr>>,
+                               info: &mut LoweredInfo,
+                               spec_comp: &mut ComponentDecl,
+                               used_fills: &mut Vec<Fill>|
+     -> (ComponentId, bool) {
+        let mut cap = Capture {
+            meter,
+            caller,
+            prop_base: 0,
+            props: Vec::new(),
+            fills: Vec::new(),
+            values: BTreeMap::new(),
+            actions: BTreeMap::new(),
+            bound_matched: HashSet::new(),
+            capture_params_below: (in_for as usize).saturating_mul(2),
+            has_children: false,
+        };
+        cap.rewrite_nodes(&mut body, matched_exprs);
+
+        let provisional_name = format!("{}$slot_{}", caller.name.text, extra.len());
+        meter.charge(provisional_name.len().saturating_add(1));
+        meter.charge(cap.props.len());
+        let spec_props = cap.props.clone();
+        let mut synth = ComponentDecl {
+            file: caller.file,
+            span: slot_span,
+            name: Name {
+                span: used.name.span,
+                text: provisional_name,
+            },
+            root: false,
+            explicitly_exported: false,
+            transferable: None,
+            slot: cap.has_children.then_some(slot_span),
+            slots: Vec::new(),
+            uses_has_slot: false,
+            slot_fill: Some(None),
+            slot_uses: Vec::new(),
+            props: cap.props,
+            states: Vec::new(),
+            derives: Vec::new(),
+            mutations: Vec::new(),
+            reads: Vec::new(),
+            value_order: Vec::new(),
+            actions: Vec::new(),
+            router: None,
+            hearings: Vec::new(),
+            tasks: Vec::new(),
+            view: Vec::new(),
+            host_tags: Vec::new(),
+            recording: None,
+            tests: Vec::new(),
+            animator: None,
+        };
+        lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, info, &mut body, 0, spec_depth);
+        let mut forwarded_uses = Vec::new();
+        collect_slot_target_uses(meter, base_components, extra, &body, &mut forwarded_uses);
+
+        let bare_forwarder = body.len() == 1 && matches!(body.first(), Some(ViewNode::Children { .. }));
+        let (has_local_color, uniform_scheme, needs_carrier) = if cap.has_children && !bare_forwarder {
+            slot_children_local_context(program, meter, &body)
+        } else {
+            (false, None, false)
+        };
+        let synth_index = base_components.saturating_add(extra.len());
+        let synth_name = if bare_forwarder {
+            format!("{}$slot_fwd_{}", caller.name.text, extra.len())
+        } else if has_local_color || needs_carrier {
+            format!("{}$slot_scoped_{}", caller.name.text, extra.len())
+        } else if let Some(scheme) = uniform_scheme {
+            match scheme {
+                Scheme::Dark => format!("{}$slot_scheme_dark_{}", caller.name.text, extra.len()),
+                Scheme::Light => format!("{}$slot_scheme_light_{}", caller.name.text, extra.len()),
+            }
+        } else {
+            format!("{}$slot_{}", caller.name.text, extra.len())
+        };
+        meter.charge(synth_name.len().saturating_add(1));
+        synth.name.text = synth_name.clone();
+        synth.slot_uses = forwarded_uses;
+        synth.view = body;
+        let local_synth_idx = extra.len();
+        extra.push(synth);
+        if needs_carrier {
+            let mut synth_view = core::mem::take(&mut extra[local_synth_idx].view);
+            if nodes_have_children_placeholder(meter, &synth_view) {
+                let mut carrier_uses = Vec::new();
+                wrap_transferable_children(
+                    meter,
+                    caller.file,
+                    slot_span,
+                    used.name.span,
+                    &synth_name,
+                    base_components,
+                    extra,
+                    &mut synth_view,
+                    &mut carrier_uses,
+                );
+                extra[local_synth_idx].slot_uses.extend(meter.each(carrier_uses));
+            }
+            extra[local_synth_idx].view = synth_view;
+        }
+
+        let fill_id = ComponentId(synth_index);
+        let extra_prop_base = spec_comp.props.len();
+        let mut forward_fills = Vec::new();
+        for (offset, prop) in meter.each(spec_props.iter().enumerate()) {
+            let prop_idx = extra_prop_base.saturating_add(offset);
+            if matches!(prop.ty, Ty::Action(_)) {
+                forward_fills.push(Fill::Prop {
+                    span: prop.span,
+                    prop: prop_idx,
+                    leading: Vec::new(),
+                });
+            } else {
+                forward_fills.push(Fill::Value(Expr {
+                    span: prop.span,
+                    ty: prop.ty.clone(),
+                    kind: ExprKind::Read(Read::Prop(prop_idx)),
+                }));
+            }
+        }
+        spec_comp.props.extend(meter.each(spec_props));
+        used_fills.extend(meter.each(cap.fills));
+        slot_specs.insert(
+            slot_key.clone(),
+            SlotSpec {
+                fill_id,
+                fill_name: synth_name,
+                forward_fills,
+                has_children: cap.has_children,
+            },
+        );
+        filled_slots.insert(slot_key);
+        (fill_id, cap.has_children)
+    };
+
+    let default_children = core::mem::take(&mut used.children);
+    if !default_children.is_empty() {
+        let (fill_id, has_ch) = lower_slot_body(
+            None,
+            used.span,
+            default_children,
+            extra,
+            matched_exprs,
+            info,
+            &mut spec_comp,
+            &mut used.fills,
+        );
+        used.slot_target = Some(fill_id);
+        any_has_children |= has_ch;
+    }
+    let named_slots = core::mem::take(&mut used.named_slots);
+    for named in meter.each(named_slots) {
+        if named.nodes.is_empty() {
+            continue;
+        }
+        let slot_name = named.name.text.clone();
+        let (fill_id, has_ch) = lower_slot_body(
+            Some(slot_name.clone()),
+            named.span,
+            named.nodes,
+            extra,
+            matched_exprs,
+            info,
+            &mut spec_comp,
+            &mut used.fills,
+        );
+        used.named_slot_targets.push((slot_name, fill_id));
+        any_has_children |= has_ch;
+    }
+
+    fold_has_slot_in_component(&mut spec_comp, &filled_slots, matched_exprs, meter);
+    spec_comp.slot = any_has_children.then_some(used.span);
+    spec_comp.slots = Vec::new();
+    spec_comp.uses_has_slot = false;
+
+    let mut spec_view = core::mem::take(&mut spec_comp.view);
+    let mut direct_slot_uses: Vec<(Span, ComponentId)> = Vec::new();
+    let mut forward_use_spans: Vec<Span> = Vec::new();
+    let mut folded = Vec::new();
+    let mut flipped = Vec::new();
+    specialize_slots_in_nodes(
+        program,
+        meter,
+        &spec_comp,
+        &slot_specs,
+        base_components,
+        extra,
+        matched_exprs,
+        info,
+        &mut spec_view,
+        false,
+        0,
+        spec_depth.saturating_add(1),
+        &mut direct_slot_uses,
+        &mut forward_use_spans,
+        &mut folded,
+        &mut flipped,
+    );
+    lower_nodes(
+        program,
+        meter,
+        &spec_comp,
+        base_components,
+        extra,
+        matched_exprs,
+        info,
+        &mut spec_view,
+        0,
+        spec_depth.saturating_add(1),
+    );
+    spec_comp.view = spec_view;
+    spec_comp.slot_uses = direct_slot_uses;
+    if !forward_use_spans.is_empty() {
+        collect_forwarded_slot_uses(meter, &spec_comp.view, &forward_use_spans, &mut spec_comp.slot_uses);
+    }
+
+    let spec_index = base_components.saturating_add(extra.len());
+    let spec_name = format!("{}$spec_{}", receiver.name.text, extra.len());
+    meter.charge(spec_name.len().saturating_add(1));
+    spec_comp.name.text = spec_name;
+    extra.push(spec_comp);
+    let spec_cid = ComponentId(spec_index);
+    info.specialized.insert(spec_cid);
+    for (span, arm) in meter.each(folded) {
+        info.folded_ifs.insert((spec_cid, span), arm);
+    }
+    for span in meter.each(flipped) {
+        info.flipped_ifs.insert((spec_cid, span));
+    }
+
+    used.component = spec_cid;
+    if any_has_children {
+        let fwd_index = base_components.saturating_add(extra.len());
+        let fwd_name = format!("{}$slot_fwd_{}", caller.name.text, extra.len());
+        meter.charge(fwd_name.len().saturating_add(1));
+        extra.push(ComponentDecl {
+            file: caller.file,
+            span: used.span,
+            name: Name {
+                span: used.name.span,
+                text: fwd_name,
+            },
+            root: false,
+            explicitly_exported: false,
+            transferable: None,
+            slot: Some(used.span),
+            slots: Vec::new(),
+            uses_has_slot: false,
+            slot_fill: Some(Some(ComponentId(spec_index))),
+            slot_uses: Vec::new(),
+            props: Vec::new(),
+            states: Vec::new(),
+            derives: Vec::new(),
+            mutations: Vec::new(),
+            reads: Vec::new(),
+            value_order: Vec::new(),
+            actions: Vec::new(),
+            router: None,
+            hearings: Vec::new(),
+            tasks: Vec::new(),
+            view: vec![ViewNode::Children { span: used.span, slot: None, fallback: Vec::new() }],
+            host_tags: Vec::new(),
+            recording: None,
+            tests: Vec::new(),
+            animator: None,
+        });
+        used.slot_fill = Some((ComponentId(fwd_index), Vec::new()));
+    } else {
+        used.slot_fill = None;
+    }
+}
+
+fn fold_has_slot_in_component(
+    comp: &mut ComponentDecl,
+    filled: &BTreeSet<Option<String>>,
+    matched_exprs: &mut Vec<Option<Expr>>,
+    meter: &Meter,
+) {
+    if !comp.uses_has_slot {
+        return;
+    }
+    for state in meter.each(comp.states.iter_mut()) {
+        fold_expr(&mut state.value, filled, meter);
+    }
+    for derive in meter.each(comp.derives.iter_mut()) {
+        fold_expr(&mut derive.value, filled, meter);
+    }
+    for action in meter.each(comp.actions.iter_mut()) {
+        let steps = core::mem::take(&mut action.steps);
+        action.steps = fold_steps(steps, filled, meter);
+    }
+    fold_nodes(&mut comp.view, filled, matched_exprs, meter);
+}
+
+fn fold_steps(steps: Vec<ActionStep>, filled: &BTreeSet<Option<String>>, meter: &Meter) -> Vec<ActionStep> {
+    let mut out = Vec::with_capacity(steps.len());
+    for step in meter.each(steps) {
+        match step {
+            ActionStep::Assign { span, state, mut value } => {
+                fold_expr(&mut value, filled, meter);
+                out.push(ActionStep::Assign { span, state, value });
+            }
+            ActionStep::Let { span, local, mut value, ty } => {
+                fold_expr(&mut value, filled, meter);
+                out.push(ActionStep::Let { span, local, value, ty });
+            }
+            ActionStep::If { span, mut condition, then, otherwise } => {
+                fold_expr(&mut condition, filled, meter);
+                let then = fold_steps(then, filled, meter);
+                let otherwise = otherwise.map(|o| fold_steps(o, filled, meter));
+                match condition.kind {
+                    ExprKind::Boolean(true) => out.extend(meter.each(then)),
+                    ExprKind::Boolean(false) => {
+                        if let Some(other) = otherwise {
+                            out.extend(meter.each(other));
+                        }
+                    }
+                    _ => out.push(ActionStep::If { span, condition, then, otherwise }),
+                }
+            }
+            ActionStep::Match { span, mut subject, mut cases } => {
+                fold_expr(&mut subject, filled, meter);
+                for case in meter.each(cases.iter_mut()) {
+                    let body = core::mem::take(&mut case.steps);
+                    case.steps = fold_steps(body, filled, meter);
+                }
+                out.push(ActionStep::Match { span, subject, cases });
+            }
+            ActionStep::SendInto { span, mutation, ext, mut arguments } => {
+                for arg in meter.each(arguments.iter_mut()) {
+                    fold_expr(&mut arg.value, filled, meter);
+                }
+                out.push(ActionStep::SendInto { span, mutation, ext, arguments });
+            }
+            ActionStep::Send { span, send, mut arguments } => {
+                for arg in meter.each(arguments.iter_mut()) {
+                    fold_expr(&mut arg.value, filled, meter);
+                }
+                out.push(ActionStep::Send { span, send, arguments });
+            }
+            ActionStep::Action { span, action, mut arguments } => {
+                for arg in meter.each(arguments.iter_mut()) {
+                    fold_expr(arg, filled, meter);
+                }
+                out.push(ActionStep::Action { span, action, arguments });
+            }
+            ActionStep::Prop { span, prop, mut arguments } => {
+                for arg in meter.each(arguments.iter_mut()) {
+                    fold_expr(arg, filled, meter);
+                }
+                out.push(ActionStep::Prop { span, prop, arguments });
+            }
+            ActionStep::Haptic { span, mut preset, mut intensity } => {
+                fold_expr(&mut preset, filled, meter);
+                if let Some(intensity) = &mut intensity {
+                    fold_expr(intensity, filled, meter);
+                }
+                out.push(ActionStep::Haptic { span, preset, intensity });
+            }
+            other @ (ActionStep::Request { .. }
+            | ActionStep::Clear { .. }
+            | ActionStep::Refresh { .. }
+            | ActionStep::Fire { .. }) => out.push(other),
+        }
+    }
+    out
+}
+
+fn fold_expr(expr: &mut Expr, filled: &BTreeSet<Option<String>>, meter: &Meter) -> bool {
+    meter.charge(1);
+    let span = expr.span;
+    let ty = expr.ty.clone();
+    match &mut expr.kind {
+        ExprKind::Call(Call::HasSlot(slot)) => {
+            let present = filled.contains(slot);
+            expr.kind = ExprKind::Boolean(present);
+            true
+        }
+        ExprKind::Not(inner) => {
+            let changed = fold_expr(inner, filled, meter);
+            if let ExprKind::Boolean(b) = inner.kind {
+                expr.kind = ExprKind::Boolean(!b);
+                return true;
+            }
+            changed
+        }
+        ExprKind::Binary { left, operator, right } => {
+            let c1 = fold_expr(left, filled, meter);
+            let c2 = fold_expr(right, filled, meter);
+            let changed = c1 || c2;
+            match operator {
+                Operator::And => match (&left.kind, &right.kind) {
+                    (ExprKind::Boolean(false), _) | (_, ExprKind::Boolean(false)) => {
+                        expr.kind = ExprKind::Boolean(false);
+                        return true;
+                    }
+                    (ExprKind::Boolean(true), _) => {
+                        let moved = core::mem::replace(
+                            right.as_mut(),
+                            Expr { span, ty, kind: ExprKind::None },
+                        );
+                        *expr = moved;
+                        return true;
+                    }
+                    (_, ExprKind::Boolean(true)) => {
+                        let moved = core::mem::replace(
+                            left.as_mut(),
+                            Expr { span, ty, kind: ExprKind::None },
+                        );
+                        *expr = moved;
+                        return true;
+                    }
+                    _ => {}
+                },
+                Operator::Or => match (&left.kind, &right.kind) {
+                    (ExprKind::Boolean(true), _) | (_, ExprKind::Boolean(true)) => {
+                        expr.kind = ExprKind::Boolean(true);
+                        return true;
+                    }
+                    (ExprKind::Boolean(false), _) => {
+                        let moved = core::mem::replace(
+                            right.as_mut(),
+                            Expr { span, ty, kind: ExprKind::None },
+                        );
+                        *expr = moved;
+                        return true;
+                    }
+                    (_, ExprKind::Boolean(false)) => {
+                        let moved = core::mem::replace(
+                            left.as_mut(),
+                            Expr { span, ty, kind: ExprKind::None },
+                        );
+                        *expr = moved;
+                        return true;
+                    }
+                    _ => {}
+                },
+                Operator::Equal => {
+                    if let (ExprKind::Boolean(a), ExprKind::Boolean(b)) = (&left.kind, &right.kind) {
+                        expr.kind = ExprKind::Boolean(*a == *b);
+                        return true;
+                    }
+                }
+                Operator::NotEqual => {
+                    if let (ExprKind::Boolean(a), ExprKind::Boolean(b)) = (&left.kind, &right.kind) {
+                        expr.kind = ExprKind::Boolean(*a != *b);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            changed
+        }
+        ExprKind::If { condition, then, otherwise } => {
+            let c1 = fold_expr(condition, filled, meter);
+            let c2 = fold_expr(then, filled, meter);
+            let c3 = fold_expr(otherwise, filled, meter);
+            match condition.kind {
+                ExprKind::Boolean(true) => {
+                    let moved = core::mem::replace(
+                        then.as_mut(),
+                        Expr { span, ty, kind: ExprKind::None },
+                    );
+                    *expr = moved;
+                    true
+                }
+                ExprKind::Boolean(false) => {
+                    let moved = core::mem::replace(
+                        otherwise.as_mut(),
+                        Expr { span, ty, kind: ExprKind::None },
+                    );
+                    *expr = moved;
+                    true
+                }
+                _ => c1 || c2 || c3,
+            }
+        }
+        ExprKind::Template(parts) => {
+            let mut changed = false;
+            for part in meter.each(parts.iter_mut()) {
+                if let Part::Value(value) = part {
+                    changed |= fold_expr(value, filled, meter);
+                }
+            }
+            changed
+        }
+        ExprKind::List(items) => {
+            let mut changed = false;
+            for item in meter.each(items.iter_mut()) {
+                changed |= fold_expr(item, filled, meter);
+            }
+            changed
+        }
+        ExprKind::Field { of, .. }
+        | ExprKind::Unwrap(of)
+        | ExprKind::Negative(of)
+        | ExprKind::Given { value: of, .. }
+        | ExprKind::As(of) => fold_expr(of, filled, meter),
+        ExprKind::Index { of, index } => {
+            let c1 = fold_expr(of, filled, meter);
+            let c2 = fold_expr(index, filled, meter);
+            c1 || c2
+        }
+        ExprKind::Match { value, cases } => {
+            let mut changed = fold_expr(value, filled, meter);
+            for case in meter.each(cases.iter_mut()) {
+                changed |= fold_expr(&mut case.value, filled, meter);
+            }
+            changed
+        }
+        ExprKind::Call(call) => match call {
+            Call::Function { arguments, .. } => {
+                let mut changed = false;
+                for arg in meter.each(arguments.iter_mut()) {
+                    changed |= fold_expr(&mut arg.value, filled, meter);
+                }
+                changed
+            }
+            Call::Shape { fields, .. } => {
+                let mut changed = false;
+                for field in meter.each(fields.iter_mut()) {
+                    changed |= fold_expr(field, filled, meter);
+                }
+                changed
+            }
+            Call::Since(of)
+            | Call::Valid { of, .. }
+            | Call::Problem { of, .. }
+            | Call::BuiltinLength(of)
+            | Call::BuiltinAbs(of)
+            | Call::BuiltinParseInt(of)
+            | Call::BuiltinParseNumber(of)
+            | Call::BuiltinRound { value: of, .. }
+            | Call::BuiltinSum { list: of, .. }
+            | Call::BuiltinSortBy { list: of, .. } => fold_expr(of, filled, meter),
+            Call::BuiltinParseDigits { text, width } => {
+                let c1 = fold_expr(text, filled, meter);
+                let c2 = fold_expr(width, filled, meter);
+                c1 || c2
+            }
+            Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
+                let c1 = fold_expr(list, filled, meter);
+                let c2 = fold_expr(body, filled, meter);
+                c1 || c2
+            }
+            Call::Router(router) => match router {
+                RouterCall::New => false,
+                RouterCall::Path { values, .. } => {
+                    let mut changed = false;
+                    for value in meter.each(values.iter_mut()) {
+                        changed |= fold_expr(value, filled, meter);
+                    }
+                    changed
+                }
+                RouterCall::Change { router, place, .. } => {
+                    let mut changed = fold_expr(router, filled, meter);
+                    if let Some(place) = place {
+                        changed |= fold_expr(place, filled, meter);
+                    }
+                    changed
+                }
+                RouterCall::Top { router } | RouterCall::Depth { router } => fold_expr(router, filled, meter),
+                RouterCall::Query { entry, .. } => fold_expr(entry, filled, meter),
+            },
+            Call::Pending(_)
+            | Call::Failed(_)
+            | Call::Failure(_)
+            | Call::ReadPending(_)
+            | Call::ReadFailed(_)
+            | Call::ReadFailure(_)
+            | Call::Current(_)
+            | Call::Env(_)
+            | Call::HasSlot(_) => false,
+        },
+        ExprKind::Number(_)
+        | ExprKind::Boolean(_)
+        | ExprKind::Text(_)
+        | ExprKind::None
+        | ExprKind::Duration(_)
+        | ExprKind::Read(_)
+        | ExprKind::Refused => false,
+    }
+}
+
+fn fold_shown(shown: &mut Shown, filled: &BTreeSet<Option<String>>, meter: &Meter) {
+    match shown {
+        Shown::Chosen { condition, then, otherwise } => {
+            fold_expr(condition, filled, meter);
+            fold_shown(then, filled, meter);
+            fold_shown(otherwise, filled, meter);
+            match condition.kind {
+                ExprKind::Boolean(true) => {
+                    let moved = core::mem::replace(then.as_mut(), Shown::Unset);
+                    *shown = moved;
+                }
+                ExprKind::Boolean(false) => {
+                    let moved = core::mem::replace(otherwise.as_mut(), Shown::Unset);
+                    *shown = moved;
+                }
+                _ => {}
+            }
+        }
+        Shown::Bound(expr) => {
+            if fold_expr(expr, filled, meter)
+                && matches!(
+                    expr.kind,
+                    ExprKind::Number(_) | ExprKind::Boolean(_) | ExprKind::Text(_)
+                )
+            {
+                let moved = core::mem::replace(
+                    expr,
+                    Expr { span: expr.span, ty: Ty::Text, kind: ExprKind::None },
+                );
+                *shown = Shown::Fixed(moved);
+            }
+        }
+        Shown::Fixed(expr) => {
+            fold_expr(expr, filled, meter);
+        }
+        Shown::Apart(items) => {
+            for item in meter.each(items.iter_mut()) {
+                fold_shown(item, filled, meter);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fold_content(content: &mut Content, filled: &BTreeSet<Option<String>>, meter: &Meter) {
+    match content {
+        Content::Bound(expr) => {
+            if fold_expr(expr, filled, meter) && matches!(expr.kind, ExprKind::Text(_)) {
+                let moved = core::mem::replace(
+                    expr,
+                    Expr { span: expr.span, ty: Ty::Text, kind: ExprKind::None },
+                );
+                *content = Content::Fixed(moved);
+            }
+        }
+        Content::Fixed(expr) => {
+            fold_expr(expr, filled, meter);
+        }
+    }
+}
+
+fn fold_attribute(attr: &mut AttributeDecl, filled: &BTreeSet<Option<String>>, meter: &Meter) {
+    fold_shown(&mut attr.value, filled, meter);
+    if let Some(disabled) = &mut attr.disabled {
+        fold_shown(disabled, filled, meter);
+    }
+}
+
+fn fold_press(press: &mut Press, filled: &BTreeSet<Option<String>>, meter: &Meter) {
+    let args = match press {
+        Press::Action { arguments, .. } | Press::Prop { arguments, .. } => arguments,
+    };
+    for arg in meter.each(args.iter_mut()) {
+        fold_expr(arg, filled, meter);
+    }
+}
+
+fn fold_fill(fill: &mut Fill, filled: &BTreeSet<Option<String>>, meter: &Meter) {
+    match fill {
+        Fill::Value(expr) => {
+            fold_expr(expr, filled, meter);
+        }
+        Fill::Action { leading, .. } | Fill::Prop { leading, .. } => {
+            for arg in meter.each(leading.iter_mut()) {
+                fold_expr(arg, filled, meter);
+            }
+        }
+        Fill::Request { .. } => {}
+    }
+}
+
+fn fold_nodes(
+    nodes: &mut [ViewNode],
+    filled: &BTreeSet<Option<String>>,
+    matched_exprs: &mut Vec<Option<Expr>>,
+    meter: &Meter,
+) {
+    for node in meter.each(nodes.iter_mut()) {
+        match node {
+            ViewNode::Element(el) => fold_element(el, filled, matched_exprs, meter),
+            ViewNode::Use(used) => fold_use(used, filled, matched_exprs, meter),
+            ViewNode::For(row) => {
+                fold_expr(&mut row.list, filled, meter);
+                fold_expr(&mut row.key, filled, meter);
+                if row.inline {
+                    fold_nodes(&mut row.body, filled, matched_exprs, meter);
+                } else {
+                    fold_use(&mut row.row, filled, matched_exprs, meter);
+                }
+            }
+            ViewNode::If { condition, then, otherwise, .. } => {
+                fold_expr(condition, filled, meter);
+                fold_nodes(core::slice::from_mut(then.as_mut()), filled, matched_exprs, meter);
+                if let Some(otherwise) = otherwise {
+                    fold_nodes(core::slice::from_mut(otherwise.as_mut()), filled, matched_exprs, meter);
+                }
+            }
+            ViewNode::Match { arm, cases, .. } => {
+                fold_expr(arm, filled, meter);
+                let mut remaps: Vec<(usize, usize)> = Vec::new();
+                if let ExprKind::Match { cases: arm_cases, .. } = &mut arm.kind {
+                    for case in meter.each(arm_cases.iter_mut()) {
+                        if let Some(old_id) = case.declares
+                            && let Some(Some(subject)) = matched_exprs.get(old_id).cloned()
+                        {
+                            let mut cloned = subject;
+                            if fold_expr(&mut cloned, filled, meter) {
+                                let new_id = matched_exprs.len();
+                                matched_exprs.push(Some(cloned));
+                                case.declares = Some(new_id);
+                                remaps.push((old_id, new_id));
+                            }
+                        }
+                    }
+                }
+                for case in meter.each(cases.iter_mut()) {
+                    fold_nodes(core::slice::from_mut(case.shows.as_mut()), filled, matched_exprs, meter);
+                    if !remaps.is_empty() {
+                        remap_matched_in_node(&mut case.shows, &remaps, meter);
+                    }
+                }
+            }
+            ViewNode::Children { fallback, .. } => {
+                fold_nodes(fallback, filled, matched_exprs, meter);
+            }
+        }
+    }
+}
+
+fn remap_matched_in_node(node: &mut ViewNode, remaps: &[(usize, usize)], meter: &Meter) {
+    match node {
+        ViewNode::Element(el) => {
+            if let Some(Content::Fixed(e) | Content::Bound(e)) = &mut el.content {
+                remap_matched_in_expr(e, remaps, meter);
+            }
+            for attr in meter.each(el.attributes.iter_mut()) {
+                remap_matched_in_shown(&mut attr.value, remaps, meter);
+                if let Some(d) = &mut attr.disabled {
+                    remap_matched_in_shown(d, remaps, meter);
+                }
+            }
+            for child in meter.each(el.children.iter_mut()) {
+                remap_matched_in_node(child, remaps, meter);
+            }
+        }
+        ViewNode::Use(used) => {
+            for fill in meter.each(used.fills.iter_mut()) {
+                if let Fill::Value(e) = fill {
+                    remap_matched_in_expr(e, remaps, meter);
+                }
+            }
+            for child in meter.each(used.children.iter_mut()) {
+                remap_matched_in_node(child, remaps, meter);
+            }
+            for sf in meter.each(used.named_slots.iter_mut()) {
+                for child in meter.each(sf.nodes.iter_mut()) {
+                    remap_matched_in_node(child, remaps, meter);
+                }
+            }
+        }
+        ViewNode::For(row) => {
+            remap_matched_in_expr(&mut row.list, remaps, meter);
+            for child in meter.each(row.body.iter_mut()) {
+                remap_matched_in_node(child, remaps, meter);
+            }
+        }
+        ViewNode::If { condition, then, otherwise, .. } => {
+            remap_matched_in_expr(condition, remaps, meter);
+            remap_matched_in_node(then, remaps, meter);
+            if let Some(o) = otherwise {
+                remap_matched_in_node(o, remaps, meter);
+            }
+        }
+        ViewNode::Match { arm, cases, .. } => {
+            remap_matched_in_expr(arm, remaps, meter);
+            for case in meter.each(cases.iter_mut()) {
+                remap_matched_in_node(&mut case.shows, remaps, meter);
+            }
+        }
+        ViewNode::Children { fallback, .. } => {
+            for child in meter.each(fallback.iter_mut()) {
+                remap_matched_in_node(child, remaps, meter);
+            }
+        }
+    }
+}
+
+fn remap_matched_in_shown(shown: &mut Shown, remaps: &[(usize, usize)], meter: &Meter) {
+    match shown {
+        Shown::Fixed(e) | Shown::Bound(e) => remap_matched_in_expr(e, remaps, meter),
+        Shown::Chosen { condition, then, otherwise } => {
+            remap_matched_in_expr(condition, remaps, meter);
+            remap_matched_in_shown(then, remaps, meter);
+            remap_matched_in_shown(otherwise, remaps, meter);
+        }
+        Shown::Apart(items) => {
+            for item in meter.each(items.iter_mut()) {
+                remap_matched_in_shown(item, remaps, meter);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn remap_matched_in_expr(expr: &mut Expr, remaps: &[(usize, usize)], meter: &Meter) {
+    meter.charge(1);
+    match &mut expr.kind {
+        ExprKind::Read(Read::Matched(id)) => {
+            for &(old_id, new_id) in meter.each(remaps) {
+                if *id == old_id {
+                    *id = new_id;
+                    break;
+                }
+            }
+        }
+        ExprKind::Template(parts) => {
+            for part in meter.each(parts.iter_mut()) {
+                if let Part::Value(v) = part {
+                    remap_matched_in_expr(v, remaps, meter);
+                }
+            }
+        }
+        ExprKind::List(items) => {
+            for item in meter.each(items.iter_mut()) {
+                remap_matched_in_expr(item, remaps, meter);
+            }
+        }
+        ExprKind::Field { of, .. }
+        | ExprKind::Unwrap(of)
+        | ExprKind::Not(of)
+        | ExprKind::Negative(of)
+        | ExprKind::Given { value: of, .. }
+        | ExprKind::As(of) => remap_matched_in_expr(of, remaps, meter),
+        ExprKind::Index { of, index } => {
+            remap_matched_in_expr(of, remaps, meter);
+            remap_matched_in_expr(index, remaps, meter);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            remap_matched_in_expr(left, remaps, meter);
+            remap_matched_in_expr(right, remaps, meter);
+        }
+        ExprKind::If { condition, then, otherwise } => {
+            remap_matched_in_expr(condition, remaps, meter);
+            remap_matched_in_expr(then, remaps, meter);
+            remap_matched_in_expr(otherwise, remaps, meter);
+        }
+        ExprKind::Match { value, cases } => {
+            remap_matched_in_expr(value, remaps, meter);
+            for case in meter.each(cases.iter_mut()) {
+                remap_matched_in_expr(&mut case.value, remaps, meter);
+            }
+        }
+        ExprKind::Call(call) => match call {
+            Call::Function { arguments, .. } => {
+                for arg in meter.each(arguments.iter_mut()) {
+                    remap_matched_in_expr(&mut arg.value, remaps, meter);
+                }
+            }
+            Call::Shape { fields, .. } => {
+                for field in meter.each(fields.iter_mut()) {
+                    remap_matched_in_expr(field, remaps, meter);
+                }
+            }
+            Call::Since(of)
+            | Call::Valid { of, .. }
+            | Call::Problem { of, .. }
+            | Call::BuiltinLength(of)
+            | Call::BuiltinAbs(of)
+            | Call::BuiltinParseInt(of)
+            | Call::BuiltinParseNumber(of)
+            | Call::BuiltinRound { value: of, .. }
+            | Call::BuiltinSum { list: of, .. }
+            | Call::BuiltinSortBy { list: of, .. } => remap_matched_in_expr(of, remaps, meter),
+            Call::BuiltinParseDigits { text, width } => {
+                remap_matched_in_expr(text, remaps, meter);
+                remap_matched_in_expr(width, remaps, meter);
+            }
+            Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
+                remap_matched_in_expr(list, remaps, meter);
+                remap_matched_in_expr(body, remaps, meter);
+            }
+            Call::Router(RouterCall::Path { values, .. }) => {
+                for v in meter.each(values.iter_mut()) {
+                    remap_matched_in_expr(v, remaps, meter);
+                }
+            }
+            Call::Router(RouterCall::Change { router, place, .. }) => {
+                remap_matched_in_expr(router, remaps, meter);
+                if let Some(p) = place {
+                    remap_matched_in_expr(p, remaps, meter);
+                }
+            }
+            Call::Router(RouterCall::Top { router } | RouterCall::Depth { router }) => {
+                remap_matched_in_expr(router, remaps, meter);
+            }
+            Call::Router(RouterCall::Query { entry, .. }) => remap_matched_in_expr(entry, remaps, meter),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn fold_use(
+    used: &mut UseDecl,
+    filled: &BTreeSet<Option<String>>,
+    matched_exprs: &mut Vec<Option<Expr>>,
+    meter: &Meter,
+) {
+    for fill in meter.each(used.fills.iter_mut()) {
+        fold_fill(fill, filled, meter);
+    }
+    if let Some((_, slot_fills)) = &mut used.slot_fill {
+        for fill in meter.each(slot_fills.iter_mut()) {
+            fold_fill(fill, filled, meter);
+        }
+    }
+    for attr in meter.each(used.attributes.iter_mut()) {
+        fold_attribute(attr, filled, meter);
+    }
+    if let Some(shared) = &mut used.shared_element {
+        fold_shown(shared, filled, meter);
+    }
+    fold_nodes(&mut used.children, filled, matched_exprs, meter);
+    for slot_fill in meter.each(used.named_slots.iter_mut()) {
+        fold_nodes(&mut slot_fill.nodes, filled, matched_exprs, meter);
+    }
+}
+
+fn fold_element(
+    el: &mut ElementDecl,
+    filled: &BTreeSet<Option<String>>,
+    matched_exprs: &mut Vec<Option<Expr>>,
+    meter: &Meter,
+) {
+    if let Some(content) = &mut el.content {
+        fold_content(content, filled, meter);
+    }
+    for attr in meter.each(el.attributes.iter_mut()) {
+        fold_attribute(attr, filled, meter);
+    }
+    if let FaceDecl::Running { slant: Some(slant), .. } = &mut el.face {
+        fold_attribute(slant, filled, meter);
+    }
+    for attr in meter.each(el.face_from.iter_mut()) {
+        fold_attribute(attr, filled, meter);
+    }
+    if let Some(disabled) = &mut el.disabled {
+        fold_shown(disabled, filled, meter);
+    }
+    if let Some(shared) = &mut el.shared_element {
+        fold_shown(shared, filled, meter);
+    }
+    if let Some(status_bar) = &mut el.status_bar {
+        fold_shown(status_bar, filled, meter);
+    }
+    if let Some(home_bar) = &mut el.home_bar {
+        fold_shown(home_bar, filled, meter);
+    }
+    for press in [
+        &mut el.press,
+        &mut el.swiperight,
+        &mut el.swipeleft,
+        &mut el.swipeup,
+        &mut el.swipedown,
+        &mut el.animationend,
+        &mut el.animationcue,
+        &mut el.transitionend,
+        &mut el.blur,
+    ] {
+        if let Some(press) = press {
+            fold_press(press, filled, meter);
+        }
+    }
+    if let Some(focus) = &mut el.focus {
+        fold_content(focus, filled, meter);
+    }
+    if let Some(overlay) = &mut el.overlay
+        && let Some(dismiss) = &mut overlay.dismiss
+    {
+        fold_press(dismiss, filled, meter);
+    }
+    if let Some(input) = &mut el.input {
+        fold_content(&mut input.value, filled, meter);
+        if let Some(placeholder) = &mut input.placeholder {
+            fold_content(placeholder, filled, meter);
+        }
+        if let Some(change) = &mut input.change {
+            fold_press(change, filled, meter);
+        }
+        if let Some(submit) = &mut input.submit {
+            fold_press(submit, filled, meter);
+        }
+    }
+    if let Some(scroll) = &mut el.scroll {
+        if let Some(index) = &mut scroll.index {
+            fold_content(index, filled, meter);
+        }
+        if let Some(scroll_to) = &mut scroll.scroll_to {
+            fold_content(scroll_to, filled, meter);
+        }
+        if let Some(change) = &mut scroll.change {
+            fold_press(change, filled, meter);
+        }
+    }
+    if let Some(toggle) = &mut el.toggle {
+        fold_content(&mut toggle.checked, filled, meter);
+        if let Some(change) = &mut toggle.change {
+            fold_press(change, filled, meter);
+        }
+    }
+    if let Some(slider) = &mut el.slider {
+        fold_content(&mut slider.value, filled, meter);
+        fold_content(&mut slider.min, filled, meter);
+        fold_content(&mut slider.max, filled, meter);
+        if let Some(step) = &mut slider.step {
+            fold_content(step, filled, meter);
+        }
+        if let Some(change) = &mut slider.change {
+            fold_press(change, filled, meter);
+        }
+    }
+    if let Some(progress) = &mut el.progress {
+        fold_content(&mut progress.value, filled, meter);
+        fold_content(&mut progress.max, filled, meter);
+    }
+    if let Some(select) = &mut el.select {
+        fold_content(&mut select.value, filled, meter);
+        if let Some(placeholder) = &mut select.placeholder {
+            fold_content(placeholder, filled, meter);
+        }
+        if let Some(change) = &mut select.change {
+            fold_press(change, filled, meter);
+        }
+    }
+    if let Some(option) = &mut el.option {
+        fold_content(&mut option.value, filled, meter);
+        fold_content(&mut option.label, filled, meter);
+    }
+    if let Some(choices) = &mut el.picture_choices {
+        fold_expr(&mut choices.expr, filled, meter);
+    }
+    if let Some(runtime) = &mut el.runtime_picture {
+        fold_expr(&mut runtime.expr, filled, meter);
+    }
+    if let Some(video) = &mut el.video {
+        match &mut video.source {
+            crate::checked::VideoSource::Choices(expr, _) | crate::checked::VideoSource::Runtime(expr) => {
+                fold_expr(expr, filled, meter);
+            }
+            crate::checked::VideoSource::One(_) | crate::checked::VideoSource::Empty => {}
+        }
+        if let Some(crate::checked::VideoPoster::Choices(expr, _) | crate::checked::VideoPoster::Runtime(expr)) = &mut video.poster {
+            fold_expr(expr, filled, meter);
+        }
+        for shown in [
+            &mut video.paused,
+            &mut video.muted,
+            &mut video.looping,
+            &mut video.volume,
+            &mut video.playback_rate,
+            &mut video.current_time,
+        ] {
+            if let Some(shown) = shown {
+                fold_shown(shown, filled, meter);
+            }
+        }
+        for press in [
+            &mut video.ended,
+            &mut video.pause,
+            &mut video.playing,
+            &mut video.timeupdate,
+            &mut video.durationchange,
+        ] {
+            if let Some(press) = press {
+                fold_press(press, filled, meter);
+            }
+        }
+    }
+    if let Some(canvas) = &mut el.canvas {
+        for input in meter.each(canvas.inputs.iter_mut()) {
+            if let crate::checked::CanvasInputValue::Value(shown) = &mut input.value {
+                fold_shown(shown, filled, meter);
+            }
+        }
+        for ev in meter.each(canvas.events.iter_mut()) {
+            if let Some(action) = &mut ev.action {
+                fold_press(action, filled, meter);
+            }
+        }
+    }
+    if let Some(shader) = &mut el.shader {
+        for opt in [&mut shader.paused, &mut shader.time_scale, &mut shader.resolution_scale, &mut shader.depth] {
+            if let Some(shown) = opt {
+                fold_shown(shown, filled, meter);
+            }
+        }
+        for input in meter.each(shader.inputs.iter_mut()) {
+            match &mut input.value {
+                crate::checked::ShaderInputValue::Value(shown) => fold_shown(shown, filled, meter),
+                crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                    fold_expr(expr, filled, meter);
+                }
+                crate::checked::ShaderInputValue::Vec(_)
+                | crate::checked::ShaderInputValue::Image(_)
+                | crate::checked::ShaderInputValue::Video(_) => {}
+            }
+        }
+    }
+    for effect in meter.each(el.shader_effects.iter_mut()) {
+        for opt in [
+            &mut effect.enabled,
+            &mut effect.max_sample_offset,
+            &mut effect.paused,
+            &mut effect.time_scale,
+            &mut effect.resolution_scale,
+        ] {
+            if let Some(shown) = opt {
+                fold_shown(shown, filled, meter);
+            }
+        }
+        for input in meter.each(effect.inputs.iter_mut()) {
+            match &mut input.value {
+                crate::checked::ShaderInputValue::Value(shown) => fold_shown(shown, filled, meter),
+                crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                    fold_expr(expr, filled, meter);
+                }
+                crate::checked::ShaderInputValue::Vec(_)
+                | crate::checked::ShaderInputValue::Image(_)
+                | crate::checked::ShaderInputValue::Video(_) => {}
+            }
+        }
+    }
+    if let Some(paint) = &mut el.shader_paint {
+        for opt in [&mut paint.opacity, &mut paint.paused, &mut paint.time_scale] {
+            if let Some(shown) = opt {
+                fold_shown(shown, filled, meter);
+            }
+        }
+        for input in meter.each(paint.inputs.iter_mut()) {
+            match &mut input.value {
+                crate::checked::ShaderInputValue::Value(shown) => fold_shown(shown, filled, meter),
+                crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                    fold_expr(expr, filled, meter);
+                }
+                crate::checked::ShaderInputValue::Vec(_)
+                | crate::checked::ShaderInputValue::Image(_)
+                | crate::checked::ShaderInputValue::Video(_) => {}
+            }
+        }
+    }
+    if let Some(model) = &mut el.model3d {
+        for opt in [
+            &mut model.yaw,
+            &mut model.pitch,
+            &mut model.distance,
+            &mut model.fov,
+            &mut model.orbit,
+            &mut model.auto_rotate,
+            &mut model.exposure,
+            &mut model.clip,
+            &mut model.clip_time,
+            &mut model.paused,
+            &mut model.shadow,
+        ] {
+            if let Some(shown) = opt {
+                fold_shown(shown, filled, meter);
+            }
+        }
+    }
+    if let Some(scene3d) = &mut el.scene3d {
+        for opt in [
+            &mut scene3d.paused,
+            &mut scene3d.time_scale,
+            &mut scene3d.exposure,
+            &mut scene3d.resolution_scale,
+        ] {
+            if let Some(shown) = opt {
+                fold_shown(shown, filled, meter);
+            }
+        }
+        if let Some(crate::checked::Scene3dEnvironment::Bound(expr)) = &mut scene3d.environment {
+            fold_expr(expr, filled, meter);
+        }
+        for input in meter.each(scene3d.inputs.iter_mut()) {
+            if let crate::checked::Scene3dInputValue::Value(shown) = &mut input.value {
+                fold_shown(shown, filled, meter);
+            }
+        }
+        for ev in meter.each(scene3d.events.iter_mut()) {
+            if let Some(action) = &mut ev.action {
+                fold_press(action, filled, meter);
+            }
+        }
+    }
+    if let Some(app) = &mut el.app {
+        for attr in meter.each(app.data_attrs.iter_mut()) {
+            fold_shown(&mut attr.value, filled, meter);
+        }
+        for ev in meter.each(app.events.iter_mut()) {
+            fold_press(&mut ev.press, filled, meter);
+        }
+    }
+    if let Some(svg) = &mut el.svg {
+        for part in meter.each(svg.parts.iter_mut()) {
+            fold_element(part, filled, matched_exprs, meter);
+        }
+    }
+    if let Some(drawn) = &mut el.part {
+        for part in meter.each(drawn.parts.iter_mut()) {
+            fold_element(part, filled, matched_exprs, meter);
+        }
+    }
+    fold_nodes(&mut el.children, filled, matched_exprs, meter);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn specialize_slots_in_nodes(
+    program: &Checked,
+    meter: &Meter,
+    owner: &ComponentDecl,
+    slot_specs: &BTreeMap<Option<String>, SlotSpec>,
+    base_components: usize,
+    extra: &mut Vec<ComponentDecl>,
+    matched_exprs: &mut Vec<Option<Expr>>,
+    info: &mut LoweredInfo,
+    nodes: &mut Vec<ViewNode>,
+    in_use_children: bool,
+    in_for: u32,
+    spec_depth: usize,
+    direct_slot_uses: &mut Vec<(Span, ComponentId)>,
+    forward_use_spans: &mut Vec<Span>,
+    folded_ifs: &mut Vec<(Span, Option<u32>)>,
+    flipped_ifs: &mut Vec<Span>,
+) -> bool {
+    let mut replaced = false;
+    let input = core::mem::take(nodes);
+    let mut out = Vec::with_capacity(input.len());
+    for node in meter.each(input) {
+        match node {
+            ViewNode::Children { span, slot, mut fallback } => {
+                let slot_key = slot.as_ref().map(|n| n.text.clone());
+                if let Some(spec) = slot_specs.get(&slot_key) {
+                    meter.charge(spec.fill_name.len().saturating_add(spec.forward_fills.len()));
+                    out.push(ViewNode::Use(UseDecl {
+                        span,
+                        name: Name {
+                            span,
+                            text: spec.fill_name.clone(),
+                        },
+                        component: spec.fill_id,
+                        id: None,
+                        shared_element: None,
+                        fills: spec.forward_fills.clone(),
+                        attributes: Vec::new(),
+                        scheme: None,
+                        server: false,
+                        children: if spec.has_children {
+                            vec![ViewNode::Children { span, slot: None, fallback: Vec::new() }]
+                        } else {
+                            Vec::new()
+                        },
+                        named_slots: Vec::new(),
+                        slot_fill: None,
+                        slot_target: Some(spec.fill_id),
+                        named_slot_targets: Vec::new(),
+                        placement_carrier: false,
+                    }));
+                    if !in_use_children {
+                        direct_slot_uses.push((span, spec.fill_id));
+                    }
+                    replaced = true;
+                } else if !fallback.is_empty() {
+                    if specialize_slots_in_nodes(
+                        program,
+                        meter,
+                        owner,
+                        slot_specs,
+                        base_components,
+                        extra,
+                        matched_exprs,
+                        info,
+                        &mut fallback,
+                        in_use_children,
+                        in_for,
+                        spec_depth,
+                        direct_slot_uses,
+                        forward_use_spans,
+                        folded_ifs,
+                        flipped_ifs,
+                    ) {
+                        replaced = true;
+                    }
+                    out.extend(meter.each(fallback));
+                }
+            }
+            ViewNode::Element(mut el) => {
+                if specialize_slots_in_nodes(
+                    program,
+                    meter,
+                    owner,
+                    slot_specs,
+                    base_components,
+                    extra,
+                    matched_exprs,
+                    info,
+                    &mut el.children,
+                    in_use_children,
+                    in_for,
+                    spec_depth,
+                    direct_slot_uses,
+                    forward_use_spans,
+                    folded_ifs,
+                    flipped_ifs,
+                ) {
+                    replaced = true;
+                }
+                out.push(ViewNode::Element(el));
+            }
+            ViewNode::Use(mut used) => {
+                let mut had = specialize_slots_in_nodes(
+                    program,
+                    meter,
+                    owner,
+                    slot_specs,
+                    base_components,
+                    extra,
+                    matched_exprs,
+                    info,
+                    &mut used.children,
+                    true,
+                    in_for,
+                    spec_depth,
+                    direct_slot_uses,
+                    forward_use_spans,
+                    folded_ifs,
+                    flipped_ifs,
+                );
+                let mut kept_named = Vec::new();
+                for mut sf in meter.each(core::mem::take(&mut used.named_slots)) {
+                    if specialize_slots_in_nodes(
+                        program,
+                        meter,
+                        owner,
+                        slot_specs,
+                        base_components,
+                        extra,
+                        matched_exprs,
+                        info,
+                        &mut sf.nodes,
+                        true,
+                        in_for,
+                        spec_depth,
+                        direct_slot_uses,
+                        forward_use_spans,
+                        folded_ifs,
+                        flipped_ifs,
+                    ) {
+                        had = true;
+                    }
+                    if !sf.nodes.is_empty() {
+                        kept_named.push(sf);
+                    }
+                }
+                used.named_slots = kept_named;
+                if had {
+                    if !in_use_children {
+                        forward_use_spans.push(used.span);
+                    }
+                    replaced = true;
+                }
+                out.push(ViewNode::Use(used));
+            }
+            ViewNode::For(mut row) => {
+                let had = if row.inline {
+                    specialize_slots_in_nodes(
+                        program,
+                        meter,
+                        owner,
+                        slot_specs,
+                        base_components,
+                        extra,
+                        matched_exprs,
+                        info,
+                        &mut row.body,
+                        true,
+                        in_for.saturating_add(1),
+                        spec_depth,
+                        direct_slot_uses,
+                        forward_use_spans,
+                        folded_ifs,
+                        flipped_ifs,
+                    )
+                } else {
+                    let mut h = specialize_slots_in_nodes(
+                        program,
+                        meter,
+                        owner,
+                        slot_specs,
+                        base_components,
+                        extra,
+                        matched_exprs,
+                        info,
+                        &mut row.row.children,
+                        true,
+                        in_for,
+                        spec_depth,
+                        direct_slot_uses,
+                        forward_use_spans,
+                        folded_ifs,
+                        flipped_ifs,
+                    );
+                    let mut kept_named = Vec::new();
+                    for mut sf in meter.each(core::mem::take(&mut row.row.named_slots)) {
+                        if specialize_slots_in_nodes(
+                            program,
+                            meter,
+                            owner,
+                            slot_specs,
+                            base_components,
+                            extra,
+                            matched_exprs,
+                            info,
+                            &mut sf.nodes,
+                            true,
+                            in_for,
+                            spec_depth,
+                            direct_slot_uses,
+                            forward_use_spans,
+                            folded_ifs,
+                            flipped_ifs,
+                        ) {
+                            h = true;
+                        }
+                        if !sf.nodes.is_empty() {
+                            kept_named.push(sf);
+                        }
+                    }
+                    row.row.named_slots = kept_named;
+                    h
+                };
+                if had {
+                    if !in_use_children {
+                        forward_use_spans.push(row.span);
+                    }
+                    replaced = true;
+                }
+                out.push(ViewNode::For(row));
+            }
+            ViewNode::If { span, keep, written, condition, then, otherwise } => match condition.kind {
+                ExprKind::Boolean(true) => {
+                    folded_ifs.push((span, Some(0)));
+                    let mut branch = vec![*then];
+                    if specialize_slots_in_nodes(
+                        program,
+                        meter,
+                        owner,
+                        slot_specs,
+                        base_components,
+                        extra,
+                        matched_exprs,
+                        info,
+                        &mut branch,
+                        in_use_children,
+                        in_for,
+                        spec_depth,
+                        direct_slot_uses,
+                        forward_use_spans,
+                        folded_ifs,
+                        flipped_ifs,
+                    ) {
+                        replaced = true;
+                    }
+                    out.extend(meter.each(branch));
+                }
+                ExprKind::Boolean(false) => {
+                    if let Some(other) = otherwise {
+                        folded_ifs.push((span, Some(1)));
+                        let mut branch = vec![*other];
+                        if specialize_slots_in_nodes(
+                            program,
+                            meter,
+                            owner,
+                            slot_specs,
+                            base_components,
+                            extra,
+                            matched_exprs,
+                            info,
+                            &mut branch,
+                            in_use_children,
+                            in_for,
+                            spec_depth,
+                            direct_slot_uses,
+                            forward_use_spans,
+                            folded_ifs,
+                            flipped_ifs,
+                        ) {
+                            replaced = true;
+                        }
+                        out.extend(meter.each(branch));
+                    } else {
+                        folded_ifs.push((span, None));
+                    }
+                }
+                _ => {
+                    let mut then_nodes = vec![*then];
+                    let mut then_direct = Vec::new();
+                    let mut then_fwd = Vec::new();
+                    let mut then_folded = Vec::new();
+                    let mut then_flipped = Vec::new();
+                    let then_rep = specialize_slots_in_nodes(
+                        program,
+                        meter,
+                        owner,
+                        slot_specs,
+                        base_components,
+                        extra,
+                        matched_exprs,
+                        info,
+                        &mut then_nodes,
+                        in_use_children,
+                        in_for,
+                        spec_depth,
+                        &mut then_direct,
+                        &mut then_fwd,
+                        &mut then_folded,
+                        &mut then_flipped,
+                    );
+                    let mut else_nodes = otherwise.map(|o| vec![*o]).unwrap_or_default();
+                    let mut else_direct = Vec::new();
+                    let mut else_fwd = Vec::new();
+                    let mut else_folded = Vec::new();
+                    let mut else_flipped = Vec::new();
+                    let else_rep = if !else_nodes.is_empty() {
+                        specialize_slots_in_nodes(
+                            program,
+                            meter,
+                            owner,
+                            slot_specs,
+                            base_components,
+                            extra,
+                            matched_exprs,
+                            info,
+                            &mut else_nodes,
+                            in_use_children,
+                            in_for,
+                            spec_depth,
+                            &mut else_direct,
+                            &mut else_fwd,
+                            &mut else_folded,
+                            &mut else_flipped,
+                        )
+                    } else {
+                        false
+                    };
+                    replaced |= then_rep || else_rep;
+                    match (then_nodes.is_empty(), else_nodes.is_empty()) {
+                        (true, true) => {
+                            folded_ifs.push((span, None));
+                        }
+                        (true, false) => {
+                            flipped_ifs.push(span);
+                            let packed = pack_branch_node(
+                                program,
+                                meter,
+                                owner,
+                                span,
+                                base_components,
+                                extra,
+                                matched_exprs,
+                                info,
+                                else_nodes,
+                                in_use_children,
+                                in_for,
+                                spec_depth,
+                                else_direct,
+                                else_fwd,
+                                else_folded,
+                                else_flipped,
+                                direct_slot_uses,
+                                forward_use_spans,
+                                folded_ifs,
+                                flipped_ifs,
+                            );
+                            let negated = Expr {
+                                span: condition.span,
+                                ty: Ty::Boolean,
+                                kind: ExprKind::Not(Box::new(condition)),
+                            };
+                            out.push(ViewNode::If {
+                                span,
+                                keep,
+                                written,
+                                condition: negated,
+                                then: Box::new(packed),
+                                otherwise: None,
+                            });
+                        }
+                        (false, true) => {
+                            let packed = pack_branch_node(
+                                program,
+                                meter,
+                                owner,
+                                span,
+                                base_components,
+                                extra,
+                                matched_exprs,
+                                info,
+                                then_nodes,
+                                in_use_children,
+                                in_for,
+                                spec_depth,
+                                then_direct,
+                                then_fwd,
+                                then_folded,
+                                then_flipped,
+                                direct_slot_uses,
+                                forward_use_spans,
+                                folded_ifs,
+                                flipped_ifs,
+                            );
+                            out.push(ViewNode::If {
+                                span,
+                                keep,
+                                written,
+                                condition,
+                                then: Box::new(packed),
+                                otherwise: None,
+                            });
+                        }
+                        (false, false) => {
+                            let packed_then = pack_branch_node(
+                                program,
+                                meter,
+                                owner,
+                                span,
+                                base_components,
+                                extra,
+                                matched_exprs,
+                                info,
+                                then_nodes,
+                                in_use_children,
+                                in_for,
+                                spec_depth,
+                                then_direct,
+                                then_fwd,
+                                then_folded,
+                                then_flipped,
+                                direct_slot_uses,
+                                forward_use_spans,
+                                folded_ifs,
+                                flipped_ifs,
+                            );
+                            let packed_else = pack_branch_node(
+                                program,
+                                meter,
+                                owner,
+                                span,
+                                base_components,
+                                extra,
+                                matched_exprs,
+                                info,
+                                else_nodes,
+                                in_use_children,
+                                in_for,
+                                spec_depth,
+                                else_direct,
+                                else_fwd,
+                                else_folded,
+                                else_flipped,
+                                direct_slot_uses,
+                                forward_use_spans,
+                                folded_ifs,
+                                flipped_ifs,
+                            );
+                            out.push(ViewNode::If {
+                                span,
+                                keep,
+                                written,
+                                condition,
+                                then: Box::new(packed_then),
+                                otherwise: Some(Box::new(packed_else)),
+                            });
+                        }
+                    }
+                }
+            },
+            ViewNode::Match { span, arm, chosen, mut cases } => {
+                for case in meter.each(cases.iter_mut()) {
+                    let placeholder = Box::new(ViewNode::Children { span: case.span, slot: None, fallback: Vec::new() });
+                    let orig = *core::mem::replace(&mut case.shows, placeholder);
+                    let mut case_nodes = vec![orig];
+                    let mut case_direct = Vec::new();
+                    let mut case_fwd = Vec::new();
+                    let mut case_folded = Vec::new();
+                    let mut case_flipped = Vec::new();
+                    if specialize_slots_in_nodes(
+                        program,
+                        meter,
+                        owner,
+                        slot_specs,
+                        base_components,
+                        extra,
+                        matched_exprs,
+                        info,
+                        &mut case_nodes,
+                        in_use_children,
+                        in_for,
+                        spec_depth,
+                        &mut case_direct,
+                        &mut case_fwd,
+                        &mut case_folded,
+                        &mut case_flipped,
+                    ) {
+                        replaced = true;
+                    }
+                    case.shows = Box::new(pack_branch_node(
+                        program,
+                        meter,
+                        owner,
+                        case.span,
+                        base_components,
+                        extra,
+                        matched_exprs,
+                        info,
+                        case_nodes,
+                        in_use_children,
+                        in_for,
+                        spec_depth,
+                        case_direct,
+                        case_fwd,
+                        case_folded,
+                        case_flipped,
+                        direct_slot_uses,
+                        forward_use_spans,
+                        folded_ifs,
+                        flipped_ifs,
+                    ));
+                }
+                out.push(ViewNode::Match { span, arm, chosen, cases });
+            }
+        }
+    }
+    *nodes = out;
+    replaced
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_branch_node(
+    program: &Checked,
+    meter: &Meter,
+    owner: &ComponentDecl,
+    span: Span,
+    base_components: usize,
+    extra: &mut Vec<ComponentDecl>,
+    matched_exprs: &mut Vec<Option<Expr>>,
+    info: &mut LoweredInfo,
+    mut nodes: Vec<ViewNode>,
+    in_use_children: bool,
+    in_for: u32,
+    spec_depth: usize,
+    sub_direct: Vec<(Span, ComponentId)>,
+    sub_fwd: Vec<Span>,
+    sub_folded: Vec<(Span, Option<u32>)>,
+    sub_flipped: Vec<Span>,
+    direct_slot_uses: &mut Vec<(Span, ComponentId)>,
+    forward_use_spans: &mut Vec<Span>,
+    folded_ifs: &mut Vec<(Span, Option<u32>)>,
+    flipped_ifs: &mut Vec<Span>,
+) -> ViewNode {
+    if nodes.len() == 1 {
+        direct_slot_uses.extend(meter.each(sub_direct));
+        forward_use_spans.extend(meter.each(sub_fwd));
+        folded_ifs.extend(meter.each(sub_folded));
+        flipped_ifs.extend(meter.each(sub_flipped));
+        return nodes.pop().unwrap();
+    }
+    let mut cap = Capture {
+        meter,
+        caller: owner,
+        prop_base: 0,
+        props: Vec::new(),
+        fills: Vec::new(),
+        values: BTreeMap::new(),
+        actions: BTreeMap::new(),
+        bound_matched: HashSet::new(),
+        capture_params_below: (in_for as usize).saturating_mul(2),
+        has_children: false,
+    };
+    cap.rewrite_nodes(&mut nodes, matched_exprs);
+    let provisional_name = format!("{}$fb_{}", owner.name.text, extra.len());
+    meter.charge(provisional_name.len().saturating_add(1));
+    let mut synth = ComponentDecl {
+        file: owner.file,
+        span,
+        name: Name {
+            span,
+            text: provisional_name,
+        },
+        root: false,
+        explicitly_exported: false,
+        transferable: None,
+        slot: cap.has_children.then_some(span),
+        slots: Vec::new(),
+        uses_has_slot: false,
+        slot_fill: None,
+        slot_uses: Vec::new(),
+        props: cap.props,
+        states: Vec::new(),
+        derives: Vec::new(),
+        mutations: Vec::new(),
+        reads: Vec::new(),
+        value_order: Vec::new(),
+        actions: Vec::new(),
+        router: None,
+        hearings: Vec::new(),
+        tasks: Vec::new(),
+        view: Vec::new(),
+        host_tags: Vec::new(),
+        recording: None,
+        tests: Vec::new(),
+        animator: None,
+    };
+    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, info, &mut nodes, 0, spec_depth);
+    let mut slot_uses = sub_direct;
+    if !sub_fwd.is_empty() {
+        collect_forwarded_slot_uses(meter, &nodes, &sub_fwd, &mut slot_uses);
+    }
+    let synth_index = base_components.saturating_add(extra.len());
+    let final_name = format!("{}$fb_{}", owner.name.text, extra.len());
+    meter.charge(final_name.len().saturating_add(1));
+    synth.name.text = final_name.clone();
+    synth.slot_uses = slot_uses;
+    synth.view = nodes;
+    let has_slot_uses = !synth.slot_uses.is_empty();
+    extra.push(synth);
+    let fb_id = ComponentId(synth_index);
+    info.specialized.insert(fb_id);
+    for (s, a) in meter.each(sub_folded) {
+        info.folded_ifs.insert((fb_id, s), a);
+    }
+    for s in meter.each(sub_flipped) {
+        info.flipped_ifs.insert((fb_id, s));
+    }
+    if has_slot_uses && !in_use_children {
+        direct_slot_uses.push((span, fb_id));
+    }
+    ViewNode::Use(UseDecl {
+        span,
+        name: Name { span, text: final_name },
+        component: fb_id,
+        id: None,
+        shared_element: None,
+        fills: cap.fills,
+        attributes: Vec::new(),
+        scheme: None,
+        server: false,
+        children: if cap.has_children {
+            vec![ViewNode::Children { span, slot: None, fallback: Vec::new() }]
+        } else {
+            Vec::new()
+        },
+        named_slots: Vec::new(),
+        slot_fill: None,
+        slot_target: None,
+        named_slot_targets: Vec::new(),
+        placement_carrier: false,
+    })
 }
 
 /// Wraps each direct `ViewNode::Children` in a `transferable` slotted
@@ -607,6 +2763,8 @@ fn wrap_transferable_children(
         explicitly_exported: false,
         transferable: None,
         slot: Some(span),
+        slots: Vec::new(),
+        uses_has_slot: false,
         slot_fill: Some(None),
         slot_uses: Vec::new(),
         props: Vec::new(),
@@ -619,7 +2777,7 @@ fn wrap_transferable_children(
         router: None,
         hearings: Vec::new(),
         tasks: Vec::new(),
-        view: vec![ViewNode::Children { span }],
+        view: vec![ViewNode::Children { span, slot: None, fallback: Vec::new() }],
         host_tags: Vec::new(),
         recording: None,
         tests: Vec::new(),
@@ -656,7 +2814,7 @@ fn wrap_transferable_nodes(
                     wrap_transferable_nodes(meter, file, name_text, base_components, fwd_id, extra, core::slice::from_mut(&mut case.shows), carrier_uses);
                 }
             }
-            ViewNode::Children { span } => {
+            ViewNode::Children { span, .. } => {
                 let span = *span;
                 let ctx_index = base_components.saturating_add(extra.len());
                 let ctx_name = format!("{name_text}$slot_ctx_{}", extra.len());
@@ -672,6 +2830,8 @@ fn wrap_transferable_nodes(
                     explicitly_exported: false,
                     transferable: None,
                     slot: Some(span),
+                    slots: Vec::new(),
+                    uses_has_slot: false,
                     slot_fill: None,
                     slot_uses: Vec::new(),
                     props: Vec::new(),
@@ -684,7 +2844,7 @@ fn wrap_transferable_nodes(
                     router: None,
                     hearings: Vec::new(),
                     tasks: Vec::new(),
-                    view: vec![ViewNode::Children { span }],
+                    view: vec![ViewNode::Children { span, slot: None, fallback: Vec::new() }],
                     host_tags: Vec::new(),
                     recording: None,
                     tests: Vec::new(),
@@ -703,8 +2863,10 @@ fn wrap_transferable_nodes(
                     scheme: None,
                     server: false,
                     children: Vec::new(),
+                    named_slots: Vec::new(),
                     slot_fill: Some((fwd_id, Vec::new())),
                     slot_target: None,
+                    named_slot_targets: Vec::new(),
                     placement_carrier: true,
                 });
             }
@@ -930,7 +3092,8 @@ fn charge_expr_clone(meter: &Meter, root: &Expr) -> bool {
                 | Call::ReadFailed(_)
                 | Call::ReadFailure(_)
                 | Call::Current(_)
-                | Call::Env(_) => {}
+                | Call::Env(_)
+                | Call::HasSlot(_) => {}
             },
             ExprKind::Number(_)
             | ExprKind::Boolean(_)
@@ -1463,6 +3626,9 @@ fn charge_view_nodes_clone(meter: &Meter, nodes: &[ViewNode]) -> bool {
                     }
                 }
                 stack.extend(meter.each(&used.children));
+                for slot_fill in meter.each(&used.named_slots) {
+                    stack.extend(meter.each(&slot_fill.nodes));
+                }
             }
             ViewNode::For(row) => {
                 if !charge_expr_clone(meter, &row.list) || !charge_expr_clone(meter, &row.key) {
@@ -1482,6 +3648,9 @@ fn charge_view_nodes_clone(meter: &Meter, nodes: &[ViewNode]) -> bool {
                     stack.extend(meter.each(&row.body));
                 } else {
                     stack.extend(meter.each(&row.row.children));
+                    for slot_fill in meter.each(&row.row.named_slots) {
+                        stack.extend(meter.each(&slot_fill.nodes));
+                    }
                 }
             }
             ViewNode::If { condition, then, otherwise, .. } => {
@@ -1501,7 +3670,9 @@ fn charge_view_nodes_clone(meter: &Meter, nodes: &[ViewNode]) -> bool {
                     stack.push(&case.shows);
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                stack.extend(meter.each(fallback));
+            }
         }
         if meter.out() {
             return false;
@@ -1535,6 +3706,9 @@ struct SlotPlacementSig {
 /// - two or more `children` placements have differing color, scheme, or parent
 ///   layout contexts (`row` vs `column` for `spacer`, `stack` floating, etc.).
 fn receiver_needs_specialization(program: &Checked, meter: &Meter, receiver: usize) -> bool {
+    if receiver_uses_enhanced_slots(program, meter, receiver) {
+        return true;
+    }
     let mut visited = Vec::new();
     let mut placements = Vec::new();
     collect_receiver_placements(program, meter, receiver, &mut visited, &mut placements);
@@ -1791,12 +3965,20 @@ fn nodes_have_children_placeholder(meter: &Meter, nodes: &[ViewNode]) -> bool {
         match node {
             ViewNode::Children { .. } => return true,
             ViewNode::Element(el) => stack.extend(meter.each(&el.children)),
-            ViewNode::Use(used) => stack.extend(meter.each(&used.children)),
+            ViewNode::Use(used) => {
+                stack.extend(meter.each(&used.children));
+                for slot_fill in meter.each(&used.named_slots) {
+                    stack.extend(meter.each(&slot_fill.nodes));
+                }
+            }
             ViewNode::For(row) => {
                 if row.inline {
                     stack.extend(meter.each(&row.body));
                 } else {
                     stack.extend(meter.each(&row.row.children));
+                    for slot_fill in meter.each(&row.row.named_slots) {
+                        stack.extend(meter.each(&slot_fill.nodes));
+                    }
                 }
             }
             ViewNode::If { then, otherwise, .. } => {
@@ -1830,7 +4012,7 @@ fn replace_children_with_use(
     let mut replaced = false;
     for node in meter.each(nodes.iter_mut()) {
         match node {
-            ViewNode::Children { span } => {
+            ViewNode::Children { span, .. } => {
                 let span = *span;
                 meter.charge(fill_name.len().saturating_add(forward_fills.len()));
                 *node = ViewNode::Use(UseDecl {
@@ -1847,12 +4029,14 @@ fn replace_children_with_use(
                     scheme: None,
                     server: false,
                     children: if forward_children {
-                        vec![ViewNode::Children { span }]
+                        vec![ViewNode::Children { span, slot: None, fallback: Vec::new() }]
                     } else {
                         Vec::new()
                     },
+                    named_slots: Vec::new(),
                     slot_fill: None,
                     slot_target: Some(fill_id),
+                    named_slot_targets: Vec::new(),
                     placement_carrier: false,
                 });
                 if !in_use_children {
@@ -1866,7 +4050,12 @@ fn replace_children_with_use(
                 }
             }
             ViewNode::Use(used) => {
-                let had = replace_children_with_use(meter, &mut used.children, fill_id, fill_name, forward_fills, forward_children, true, direct_slot_uses, forward_use_spans);
+                let mut had = replace_children_with_use(meter, &mut used.children, fill_id, fill_name, forward_fills, forward_children, true, direct_slot_uses, forward_use_spans);
+                for slot_fill in meter.each(used.named_slots.iter_mut()) {
+                    if replace_children_with_use(meter, &mut slot_fill.nodes, fill_id, fill_name, forward_fills, forward_children, true, direct_slot_uses, forward_use_spans) {
+                        had = true;
+                    }
+                }
                 if had {
                     if !in_use_children {
                         forward_use_spans.push(used.span);
@@ -1878,7 +4067,13 @@ fn replace_children_with_use(
                 let had = if row.inline {
                     replace_children_with_use(meter, &mut row.body, fill_id, fill_name, forward_fills, forward_children, true, direct_slot_uses, forward_use_spans)
                 } else {
-                    replace_children_with_use(meter, &mut row.row.children, fill_id, fill_name, forward_fills, forward_children, true, direct_slot_uses, forward_use_spans)
+                    let mut h = replace_children_with_use(meter, &mut row.row.children, fill_id, fill_name, forward_fills, forward_children, true, direct_slot_uses, forward_use_spans);
+                    for slot_fill in meter.each(row.row.named_slots.iter_mut()) {
+                        if replace_children_with_use(meter, &mut slot_fill.nodes, fill_id, fill_name, forward_fills, forward_children, true, direct_slot_uses, forward_use_spans) {
+                            h = true;
+                        }
+                    }
+                    h
                 };
                 if had {
                     if !in_use_children {
@@ -1929,6 +4124,7 @@ fn collect_slot_target_uses(
             ViewNode::Element(el) => stack.extend(meter.each(&el.children)),
             ViewNode::Use(used) => {
                 if used.slot_target.is_some()
+                    || !used.named_slot_targets.is_empty()
                     || carries_slot_target(used.component)
                     || used.slot_fill.as_ref().is_some_and(|(fill, _)| carries_slot_target(*fill))
                 {
@@ -1937,6 +4133,7 @@ fn collect_slot_target_uses(
             }
             ViewNode::For(row) => {
                 if row.row.slot_target.is_some()
+                    || !row.row.named_slot_targets.is_empty()
                     || carries_slot_target(row.row.component)
                     || row.row.slot_fill.as_ref().is_some_and(|(fill, _)| carries_slot_target(*fill))
                 {
@@ -2144,8 +4341,11 @@ impl<'a> Capture<'a> {
                         self.bound_matched.remove(&id);
                     }
                 }
-                ViewNode::Children { .. } => {
+                ViewNode::Children { fallback, .. } => {
                     self.has_children = true;
+                    if !fallback.is_empty() {
+                        self.rewrite_nodes(fallback, matched_exprs);
+                    }
                 }
             }
         }
@@ -2436,6 +4636,9 @@ impl<'a> Capture<'a> {
             self.rewrite_shown(shared);
         }
         self.rewrite_nodes(&mut used.children, matched_exprs);
+        for slot_fill in self.meter.each(used.named_slots.iter_mut()) {
+            self.rewrite_nodes(&mut slot_fill.nodes, matched_exprs);
+        }
     }
 
     fn rewrite_attribute(&mut self, attr: &mut AttributeDecl) {
@@ -2685,7 +4888,8 @@ impl<'a> Capture<'a> {
                 | Call::ReadFailed(_)
                 | Call::ReadFailure(_)
                 | Call::Current(_)
-                | Call::Env(_) => false,
+                | Call::Env(_)
+                | Call::HasSlot(_) => false,
             },
         }
     }

@@ -570,6 +570,8 @@ impl Walk<'_> {
             host_tags: _,
             recording: _,
             slot: _,
+            slots: _,
+            uses_has_slot: _,
             slot_fill: _,
             slot_uses: _,
         } = component;
@@ -920,7 +922,11 @@ impl Walk<'_> {
                     self.node(at, component, &case.shows);
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                for child in fallback {
+                    self.node(at, component, child);
+                }
+            }
         }
     }
 
@@ -938,8 +944,10 @@ impl Walk<'_> {
             scheme: _,
             server: _,
             children,
+            named_slots,
             slot_fill: _,
             slot_target: _,
+            named_slot_targets: _,
             placement_carrier: _,
         } = used;
         if let Some(shared) = shared_element {
@@ -962,6 +970,11 @@ impl Walk<'_> {
         }
         for child in children {
             self.node(&at, component, child);
+        }
+        for slot_fill in named_slots {
+            for child in &slot_fill.nodes {
+                self.node(&at, component, child);
+            }
         }
     }
 
@@ -1354,7 +1367,7 @@ impl Walk<'_> {
                     self.expr(at, field);
                 }
             }
-            Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_) | Call::Env(_) => {}
+            Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_) | Call::Env(_) | Call::HasSlot(_) => {}
             Call::BuiltinLength(of)
             | Call::BuiltinAbs(of)
             | Call::BuiltinParseInt(of)
@@ -1551,7 +1564,8 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
                 | Call::ReadFailed(_)
                 | Call::ReadFailure(_)
                 | Call::Current(_)
-                | Call::Env(_) => {}
+                | Call::Env(_)
+                | Call::HasSlot(_) => {}
             },
         }
     }
@@ -1849,6 +1863,8 @@ impl Shower<'_> {
             ExprKind::Call(Call::ReadFailure(read)) => format!("failure(read:{})", self.component.reads[*read].name.text),
             ExprKind::Call(Call::Current(read)) => format!("current(read:{})", self.component.reads[*read].name.text),
             ExprKind::Call(Call::Env(field)) => format!("env({field:?})"),
+            ExprKind::Call(Call::HasSlot(Some(name))) => format!("has_slot({name})"),
+            ExprKind::Call(Call::HasSlot(None)) => "has_slot()".to_string(),
             ExprKind::Call(Call::BuiltinLength(of)) => format!("length({})", self.expr(of)),
             ExprKind::Call(Call::BuiltinAbs(of)) => format!("abs({})", self.expr(of)),
             ExprKind::Call(Call::BuiltinParseDigits { text, width }) => format!("parse_digits({}, {})", self.expr(text), self.expr(width)),

@@ -305,3 +305,75 @@ component App
         dyn_bundle.module_js
     );
 }
+
+#[test]
+fn named_slots_fallbacks_and_has_slot_emit_clean_web_dom() {
+    let header = Header {
+        app: "acme",
+        experience: "paywall",
+        version: 1,
+    };
+    let main_src = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component PlanRow
+  props
+    title: string
+  slot
+  slot leading
+  slot badge
+  view
+    column padding=(has_slot(badge) ? 12 : 16)
+      row
+        children leading
+          text "FallbackLead"
+        text title
+        if has_slot(badge)
+          box id="badge_chrome" padding=4
+            children badge
+        children
+
+component Home
+  view
+    column
+      PlanRow(title="Annual")
+        slot leading
+          text "CrownLead"
+        slot badge
+          text "Save 40%"
+        text "Yearly"
+      PlanRow(title="Monthly")
+        text "Flexible"
+"##;
+    let checked = primer_compile::check(&[("main.pr", main_src)], "main")
+        .unwrap_or_else(|r| panic!("named slots web app check failed: {r:#?}"));
+    let plan = emit(&checked, &header).unwrap_or_else(|r| panic!("emit failed: {r:#?}"));
+    let bundle = compile_plan(&plan).expect("web dom compile succeeds for named slots");
+    assert!(
+        bundle.module_js.contains("CrownLead")
+            && bundle.module_js.contains("Save 40%")
+            && bundle.module_js.contains("FallbackLead")
+            && bundle.module_js.contains("Yearly")
+            && bundle.module_js.contains("Flexible"),
+        "Web DOM module must emit both filled named slots and omitted fallback:\n{}",
+        bundle.module_js
+    );
+    // `badge_chrome` should appear ONLY once (in the Annual specialization, not Monthly).
+    let badge_chrome_occurrences = bundle.module_js.matches("id: \"badge_chrome\"").count();
+    assert_eq!(
+        badge_chrome_occurrences, 1,
+        "Web DOM module must emit badge_chrome only in the filled specialization (got {badge_chrome_occurrences}):\n{}",
+        bundle.module_js
+    );
+}

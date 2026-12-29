@@ -8,7 +8,7 @@ pub(crate) const ORDER: u32 = 450;
 pub const VIEW_CHILDREN_FORM: Kind = Kind {
     id: "view.children_form",
     unit: Unit::Place,
-    rule: "`children` stands alone on its line in a view: it takes no words after it, no attributes, and no lines beneath it.",
+    rule: "`children` (or `children <name>`) takes no attributes or call arguments; optional indented lines beneath it provide default fallback content.",
     fix: "Write `children` alone on its line; wrap it in a `column` or `row` to style or lay out what is passed.",
     wrong: wrong(main!("\
 routes nav

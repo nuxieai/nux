@@ -830,6 +830,7 @@ impl<'p> Emit<'p> {
             }
             Call::Router(call) => self.router_call(code, cx, call)?,
             Call::Env(field) => code.i(Instr::Env(*field)),
+            Call::HasSlot(_) => code.constant(Value::Bool(false), ty),
             Call::BuiltinLength(list) => {
                 self.expr(code, cx, list)?;
                 code.i(Instr::Call(Builtin::Length.number()));

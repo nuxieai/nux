@@ -488,7 +488,8 @@ fn summarize_primer_file(file: &File, peers: &[(&str, &File)], out: &mut PrimerS
             | WalkKind::ThemeColor
             | WalkKind::Keyframes
             | WalkKind::Frame
-            | WalkKind::Haptic => {}
+            | WalkKind::Haptic
+            | WalkKind::Slot => {}
         }
     }
 }

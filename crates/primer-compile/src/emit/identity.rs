@@ -108,6 +108,7 @@ mod tag {
     pub(super) const BUILTIN_PARSE_DIGITS: u8 = 71;
     pub(super) const BUILTIN_PARSE_INT: u8 = 72;
     pub(super) const BUILTIN_PARSE_NUMBER: u8 = 73;
+    pub(super) const HAS_SLOT: u8 = 74;
 }
 
 fn put(out: &mut Vec<u8>, tag: u8) {
@@ -387,6 +388,16 @@ impl<'p> Emit<'p> {
                 Call::Env(field) => {
                     put(out, tag::ENV);
                     id(out, field.index());
+                }
+                Call::HasSlot(slot) => {
+                    put(out, tag::HAS_SLOT);
+                    match slot {
+                        None => put(out, tag::ABSENT),
+                        Some(name) => {
+                            put(out, tag::PRESENT);
+                            text(out, name);
+                        }
+                    }
                 }
                 Call::BuiltinLength(of) => {
                     put(out, tag::BUILTIN_LENGTH);

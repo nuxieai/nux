@@ -1179,3 +1179,60 @@ component Grid
         "expected call with parenthesized expression arg to stay 1-per-line:\n{fmt_mixed}"
     );
 }
+
+#[test]
+fn formats_named_slots_fallbacks_and_has_slot_idempotently() {
+    let src = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component PlanRow
+  props
+    title: string
+  slot
+  slot   leading
+  slot badge
+  view
+    column padding=(has_slot(badge) ? 12 : 16)
+      children   leading
+        text \"Fallback\"
+      text title
+      if has_slot(badge)
+        box
+          children badge
+      children
+
+component Home
+  view
+    PlanRow(title=\"Annual\")
+      slot   leading
+        text \"Lead\"
+      slot badge
+        text \"Save 40%\"
+      text \"Billed yearly\"
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains("  slot leading\n  slot badge\n"),
+        "expected normalized named slot declarations:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("      children leading\n        text \"Fallback\"\n"),
+        "expected normalized children fallback block:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("      slot leading\n        text \"Lead\"\n"),
+        "expected normalized call-site slot block:\n{formatted}"
+    );
+}

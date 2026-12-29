@@ -497,18 +497,22 @@ pub enum CheckedStep {
     /// `id`-bearing forwarding `Use` sites inside the receiver along that placement.
     UseSlot {
         span: Span,
+        /// `None` for the unnamed default `slot`, or `Some(name)` for `slot <name>`.
+        slot: Option<String>,
         receiver_keys: Vec<((FileId, Span), RowKeyLiteral)>,
         receiver_uses: Vec<(FileId, Span)>,
     },
     /// Descend through a `ViewNode::For` loop into one keyed row (`key=...`).
-    /// When `into_slot` is true, descends into `row.row.children` via the row's
-    /// slot fill rather than into `row.row.component`'s own `view`, with
-    /// `receiver_keys` / `receiver_uses` identifying the matched `children`
-    /// placement inside `row.row.component`.
+    /// When `into_slot` is true, descends into `row.row.children` (or named
+    /// `slot`) via the row's slot fill rather than into `row.row.component`'s
+    /// own `view`, with `receiver_keys` / `receiver_uses` identifying the
+    /// matched `children` placement inside `row.row.component`.
     ForRow {
         span: Span,
         key: RowKeyLiteral,
         into_slot: bool,
+        /// When `into_slot` is true: `None` for default `slot`, or `Some(name)` for `slot <name>`.
+        slot: Option<String>,
         receiver_keys: Vec<((FileId, Span), RowKeyLiteral)>,
         receiver_uses: Vec<(FileId, Span)>,
     },

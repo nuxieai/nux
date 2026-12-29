@@ -50,11 +50,15 @@ pub(super) enum Step {
     ForBody(usize),
     /// The line at this position of a slotted `use`'s `children` fill.
     SlotChild(usize),
+    /// The line at `line` inside named slot `slot_idx` of a slotted `use`.
+    NamedSlotChild(usize, usize),
+    /// The line at this position of a `children`'s default fallback nodes.
+    FallbackChild(usize),
 }
 
 impl Step {
     fn is_boundary(&self) -> bool {
-        matches!(self, Self::ForBody(_) | Self::SlotChild(_))
+        matches!(self, Self::ForBody(_) | Self::SlotChild(_) | Self::NamedSlotChild(_, _))
     }
 }
 
@@ -170,6 +174,13 @@ impl<'a> Checker<'a> {
                     self.place_of(child, at, found);
                     at.pop();
                 }
+                for (slot_idx, slot_fill) in self.meter.each(used.named_slots.iter().enumerate()) {
+                    for (line, child) in self.meter.each(slot_fill.nodes.iter().enumerate()) {
+                        at.push(Step::NamedSlotChild(slot_idx, line));
+                        self.place_of(child, at, found);
+                        at.pop();
+                    }
+                }
             }
             ViewNode::For(row) => {
                 if row.inline {
@@ -186,6 +197,13 @@ impl<'a> Checker<'a> {
                         at.push(Step::SlotChild(line));
                         self.row_id_of(child, row.row.component.0, at, found);
                         at.pop();
+                    }
+                    for (slot_idx, slot_fill) in self.meter.each(row.row.named_slots.iter().enumerate()) {
+                        for (line, child) in self.meter.each(slot_fill.nodes.iter().enumerate()) {
+                            at.push(Step::NamedSlotChild(slot_idx, line));
+                            self.row_id_of(child, row.row.component.0, at, found);
+                            at.pop();
+                        }
                     }
                 }
             }
@@ -206,7 +224,13 @@ impl<'a> Checker<'a> {
                     at.pop();
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                for (line, child) in self.meter.each(fallback.iter().enumerate()) {
+                    at.push(Step::FallbackChild(line));
+                    self.place_of(child, at, found);
+                    at.pop();
+                }
+            }
         }
     }
 
@@ -240,6 +264,13 @@ impl<'a> Checker<'a> {
                     self.row_id_of(child, owner, at, found);
                     at.pop();
                 }
+                for (slot_idx, slot_fill) in self.meter.each(used.named_slots.iter().enumerate()) {
+                    for (line, child) in self.meter.each(slot_fill.nodes.iter().enumerate()) {
+                        at.push(Step::NamedSlotChild(slot_idx, line));
+                        self.row_id_of(child, owner, at, found);
+                        at.pop();
+                    }
+                }
             }
             ViewNode::For(row) => {
                 if row.inline {
@@ -256,6 +287,13 @@ impl<'a> Checker<'a> {
                         at.push(Step::SlotChild(line));
                         self.row_id_of(child, owner, at, found);
                         at.pop();
+                    }
+                    for (slot_idx, slot_fill) in self.meter.each(row.row.named_slots.iter().enumerate()) {
+                        for (line, child) in self.meter.each(slot_fill.nodes.iter().enumerate()) {
+                            at.push(Step::NamedSlotChild(slot_idx, line));
+                            self.row_id_of(child, owner, at, found);
+                            at.pop();
+                        }
                     }
                 }
             }
@@ -276,7 +314,13 @@ impl<'a> Checker<'a> {
                     at.pop();
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                for (line, child) in self.meter.each(fallback.iter().enumerate()) {
+                    at.push(Step::FallbackChild(line));
+                    self.row_id_of(child, owner, at, found);
+                    at.pop();
+                }
+            }
         }
     }
 
@@ -682,6 +726,13 @@ impl<'a> Checker<'a> {
                     self.players_of(child, at, players);
                     at.pop();
                 }
+                for (slot_idx, slot_fill) in self.meter.each(used.named_slots.iter().enumerate()) {
+                    for (line, child) in self.meter.each(slot_fill.nodes.iter().enumerate()) {
+                        at.push(Step::NamedSlotChild(slot_idx, line));
+                        self.players_of(child, at, players);
+                        at.pop();
+                    }
+                }
             }
             ViewNode::For(row) => {
                 if row.inline {
@@ -696,9 +747,22 @@ impl<'a> Checker<'a> {
                         self.players_of(child, at, players);
                         at.pop();
                     }
+                    for (slot_idx, slot_fill) in self.meter.each(row.row.named_slots.iter().enumerate()) {
+                        for (line, child) in self.meter.each(slot_fill.nodes.iter().enumerate()) {
+                            at.push(Step::NamedSlotChild(slot_idx, line));
+                            self.players_of(child, at, players);
+                            at.pop();
+                        }
+                    }
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                for (line, child) in self.meter.each(fallback.iter().enumerate()) {
+                    at.push(Step::FallbackChild(line));
+                    self.players_of(child, at, players);
+                    at.pop();
+                }
+            }
         }
     }
 
@@ -1115,8 +1179,13 @@ pub(super) fn element_at<'v>(view: &'v [ViewNode], at: &[Step]) -> Option<&'v El
             (ViewNode::If { otherwise: Some(otherwise), .. }, Step::Otherwise) => otherwise,
             (ViewNode::Match { cases, .. }, Step::Case(case)) => &cases.get(*case)?.shows,
             (ViewNode::Use(used), Step::SlotChild(line)) => used.children.get(*line)?,
+            (ViewNode::Use(used), Step::NamedSlotChild(slot_idx, line)) => used.named_slots.get(*slot_idx)?.nodes.get(*line)?,
             (ViewNode::For(row), Step::ForBody(line)) if row.inline => row.body.get(*line)?,
             (ViewNode::For(row), Step::SlotChild(line)) if !row.inline => row.row.children.get(*line)?,
+            (ViewNode::For(row), Step::NamedSlotChild(slot_idx, line)) if !row.inline => {
+                row.row.named_slots.get(*slot_idx)?.nodes.get(*line)?
+            }
+            (ViewNode::Children { fallback, .. }, Step::FallbackChild(line)) => fallback.get(*line)?,
             _ => return None,
         };
     }
@@ -1149,6 +1218,7 @@ pub(super) fn element_at_mut<'v>(view: &'v mut [ViewNode], at: &[Step]) -> Optio
             (ViewNode::If { otherwise: Some(otherwise), .. }, Step::Otherwise) => otherwise,
             (ViewNode::Match { cases, .. }, Step::Case(case)) => &mut cases.get_mut(*case)?.shows,
             (ViewNode::Use(used), Step::SlotChild(line)) => used.children.get_mut(*line)?,
+            (ViewNode::Use(used), Step::NamedSlotChild(slot_idx, line)) => used.named_slots.get_mut(*slot_idx)?.nodes.get_mut(*line)?,
             (ViewNode::For(row), Step::ForBody(line)) => {
                 if !row.inline {
                     return None;
@@ -1161,6 +1231,13 @@ pub(super) fn element_at_mut<'v>(view: &'v mut [ViewNode], at: &[Step]) -> Optio
                 }
                 row.row.children.get_mut(*line)?
             }
+            (ViewNode::For(row), Step::NamedSlotChild(slot_idx, line)) => {
+                if row.inline {
+                    return None;
+                }
+                row.row.named_slots.get_mut(*slot_idx)?.nodes.get_mut(*line)?
+            }
+            (ViewNode::Children { fallback, .. }, Step::FallbackChild(line)) => fallback.get_mut(*line)?,
             _ => return None,
         };
     }

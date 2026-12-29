@@ -290,6 +290,17 @@ pub struct FactDecl {
     pub server: bool,
 }
 
+/// One slot declared by a component (`slot` or `slot <name>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotDecl {
+    /// `None` for the unnamed default `slot`, or `Some(name)` for `slot <name>`.
+    pub name: Option<String>,
+    pub span: Span,
+    /// Whether any `children` placement for this slot in the component's view
+    /// specifies default fallback nodes.
+    pub has_fallback: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComponentDecl {
     pub file: FileId,
@@ -305,8 +316,14 @@ pub struct ComponentDecl {
     /// ([`crate::emit::moves`]). A page's mark is refused
     /// (`transferable.page`).
     pub transferable: Option<Span>,
-    /// Where it declares `slot`, when it takes child elements from its use sites.
+    /// Where it declares the unnamed default `slot`, when it takes direct
+    /// child elements from its use sites.
     pub slot: Option<Span>,
+    /// All slots declared by this component (unnamed default slot and named
+    /// `slot <name>` declarations), in declaration order.
+    pub slots: Vec<SlotDecl>,
+    /// Whether any expression in this component calls `has_slot(...)`.
+    pub uses_has_slot: bool,
     /// Present when this component was synthesized as a slot fill during slot
     /// lowering (`emit/slots.rs`):
     /// - `Some(Some(receiver))`: mounted via `RegionKind::Children` in `receiver`

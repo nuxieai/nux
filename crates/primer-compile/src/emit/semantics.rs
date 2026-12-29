@@ -689,10 +689,13 @@ fn pushed_node<'e>(
         ViewNode::Element(element) => pending.push(Pending::Element(element, parent, veil.clone(), texts.clone())),
         ViewNode::Use(used) => {
             if let Some(renders) = renders_children
-                && !used.children.is_empty()
+                && (!used.children.is_empty() || !used.named_slots.is_empty())
                 && renders(used.component.0)
             {
                 pushed(meter, pending, &used.children, parent, veil, texts, renders_children);
+                for slot_fill in meter.each(&used.named_slots) {
+                    pushed(meter, pending, &slot_fill.nodes, parent, veil, texts, renders_children);
+                }
             } else {
                 pending.push(Pending::Use(used, veil.clone(), texts.clone()));
             }
@@ -701,10 +704,13 @@ fn pushed_node<'e>(
             if row.inline {
                 pushed(meter, pending, &row.body, parent, veil, texts, renders_children);
             } else if let Some(renders) = renders_children
-                && !row.row.children.is_empty()
+                && (!row.row.children.is_empty() || !row.row.named_slots.is_empty())
                 && renders(row.row.component.0)
             {
                 pushed(meter, pending, &row.row.children, parent, veil, texts, renders_children);
+                for slot_fill in meter.each(&row.row.named_slots) {
+                    pushed(meter, pending, &slot_fill.nodes, parent, veil, texts, renders_children);
+                }
             } else {
                 pending.push(Pending::Use(&row.row, veil.clone(), texts.clone()));
             }

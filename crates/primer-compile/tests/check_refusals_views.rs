@@ -1596,4 +1596,211 @@ component Earth
     clean(&[("main.pr", main), ("scripts/globe.luau", luau)]);
 }
 
+#[test]
+fn named_slots_refusals_cover_all_diagnostics() {
+    let shell = |body: &str| {
+        format!(
+            r#"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+{body}
+"#
+        )
+    };
+
+    // 1. `slot.twice` — duplicate default slot and duplicate named slot.
+    let dup_default = shell(
+        r#"component Card
+  slot
+  slot
+  view
+    children
+
+component Home
+  view
+    Card"#,
+    );
+    refused_nth(&dup_default, "slot.twice", "slot", 1);
+
+    let dup_named = shell(
+        r#"component Card
+  slot leading
+  slot leading
+  view
+    children leading
+
+component Home
+  view
+    Card"#,
+    );
+    refused_nth(&dup_named, "slot.twice", "slot leading", 1);
+
+    // 2. `slot.root` — named slot on root component.
+    let root_named = r#"routes nav
+  home "/"
+
+event client started()
+
+component App
+  slot leading
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text "Hi"
+"#;
+    refused(root_named, "slot.root", "slot leading");
+
+    // 3. `slot.name_conflict` — collides with prop, state, or action (both orders).
+    let conflict_prop_first = shell(
+        r#"component Card
+  props
+    leading: string
+  slot leading
+  view
+    text leading
+
+component Home
+  view
+    Card(leading="hi")"#,
+    );
+    refused_nth(&conflict_prop_first, "slot.name_conflict", "leading", 1);
+
+    let conflict_slot_first = shell(
+        r#"component Card
+  slot badge
+  state badge = "new"
+  view
+    text badge
+
+component Home
+  view
+    Card"#,
+    );
+    refused(&conflict_slot_first, "slot.name_conflict", "badge");
+
+    // 4. `view.children_no_slot` — `children <name>` for undeclared slot.
+    let missing_named_slot = shell(
+        r#"component Card
+  slot
+  view
+    children leading
+
+component Home
+  view
+    Card"#,
+    );
+    refused(&missing_named_slot, "view.children_no_slot", "children");
+
+    // 5. `view.children_twice` — same named slot twice in one branch refused,
+    //    mutually exclusive `if`/`else` branches allowed.
+    let twice_same_branch = shell(
+        r#"component Card
+  slot leading
+  view
+    row
+      children leading
+      children leading
+
+component Home
+  view
+    Card"#,
+    );
+    refused_nth(&twice_same_branch, "view.children_twice", "children leading", 1);
+
+    let exclusive_branches = shell(
+        r#"component Card
+  props
+    compact: boolean = false
+  slot leading
+  view
+    if compact
+      children leading
+    else
+      row
+        children leading
+
+component Home
+  view
+    Card
+      slot leading
+        text "Icon""#,
+    );
+    clean(&[("main.pr", &exclusive_branches)]);
+
+    // 6. `view.slot_unknown` — unknown `slot <name>` at use site AND in `has_slot(<name>)`.
+    let unknown_use_slot = shell(
+        r#"component Card
+  slot leading
+  view
+    children leading
+
+component Home
+  view
+    Card
+      slot badge
+        text "New""#,
+    );
+    refused(&unknown_use_slot, "view.slot_unknown", "badge");
+
+    let unknown_has_slot = shell(
+        r#"component Card
+  slot leading
+  view
+    if has_slot(badge)
+      text "Has badge"
+    children leading
+
+component Home
+  view
+    Card"#,
+    );
+    refused(&unknown_has_slot, "view.slot_unknown", "badge");
+
+    // 7. `view.slot_twice` — duplicate `slot <name>` block on the same use.
+    let slot_twice_use = shell(
+        r#"component Card
+  slot leading
+  view
+    children leading
+
+component Home
+  view
+    Card
+      slot leading
+        text "A"
+      slot leading
+        text "B""#,
+    );
+    refused_nth(&slot_twice_use, "view.slot_twice", "slot leading", 2);
+
+    // 8. `view.slot_outside_use` — `slot <name>` directly inside a layout element.
+    let slot_outside = shell(
+        r#"component Home
+  view
+    column
+      slot leading
+        text "Nope""#,
+    );
+    refused(&slot_outside, "view.slot_outside_use", "slot");
+}
+
+
 
