@@ -208,6 +208,11 @@ pub(crate) fn check_extern_rows(t: &Tables, meter: &mut Meter, limits: PlanLimit
             return meter.fail(Table::Reads, row, "position", Problem::OutOfOrder);
         }
         before = read.position;
+        if let Some(retry) = read.retry
+            && !retry.is_valid()
+        {
+            return meter.fail(Table::Reads, row, "retry", Problem::OutOfRange);
+        }
     }
     if t.prepared.len() > limits.max_reads as usize {
         return meter.fail(Table::Prepared, limits.max_reads as usize, "size", Problem::TooLarge);

@@ -465,13 +465,51 @@ pub struct RefreshRow {
     pub read: ReadId,
 }
 
+/// Exponential backoff retry policy on a `resource` read:
+/// `retry=backoff(<max_attempts>, base=<base_ms>, max=<max_ms>)`.
+///
+/// Bounds validated by compiler and loader:
+/// - `1 <= max_attempts <= 10`
+/// - `1 <= base_ms <= 60_000` (1ms..=60s)
+/// - `base_ms <= max_ms <= 300_000` (base..=5m)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadRetry {
+    pub max_attempts: u8,
+    pub base_ms: i64,
+    pub max_ms: i64,
+}
+
+impl ReadRetry {
+    /// Whether all fields fall within the v1 literal bounds.
+    pub const fn is_valid(self) -> bool {
+        self.max_attempts >= crate::limits::MIN_RETRY_ATTEMPTS
+            && self.max_attempts <= crate::limits::MAX_RETRY_ATTEMPTS
+            && self.base_ms >= crate::limits::MIN_RETRY_BASE_MS
+            && self.base_ms <= crate::limits::MAX_RETRY_BASE_MS
+            && self.max_ms >= self.base_ms
+            && self.max_ms <= crate::limits::MAX_RETRY_MAX_MS
+    }
+
+    /// Deterministic backoff delay in milliseconds for retry `attempt`
+    /// (`1 <= attempt <= max_attempts`): `min(base_ms * 2^(attempt - 1), max_ms)`
+    /// computed with saturating `i128` arithmetic.
+    pub fn delay_ms(self, attempt: u8) -> i64 {
+        let shift = u32::from(attempt.saturating_sub(1)).min(62);
+        let factor = 1i128.checked_shl(shift).unwrap_or(i128::MAX);
+        let scaled = i128::from(self.base_ms).saturating_mul(factor);
+        let capped = scaled.min(i128::from(self.max_ms));
+        i64::try_from(capped).unwrap_or(self.max_ms)
+    }
+}
+
 /// A row of `reads`: a value of the root asked of a source. The record
 /// keeps facts: the latest answer and the arguments it answers, the latest
 /// failure and the arguments it failed for, the ask out and its arguments,
-/// and whether a refresh is owed. Whether the read is current, pending or
-/// failed is worked out from those facts and its `when` and arguments as
-/// they are, never kept. It reads as an optional of its answer type
-/// ([`Tables::read_answer`]): none before an answer.
+/// whether a refresh is owed, and any active backoff retry state. Whether
+/// the read is current, pending or failed is worked out from those facts
+/// and its `when` and arguments as they are, never kept. It reads as an
+/// optional of its answer type ([`Tables::read_answer`]): none before an
+/// answer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadRow {
     pub name: StrId,
@@ -497,6 +535,8 @@ pub struct ReadRow {
     /// none: `resource headline: Headline = assigned("headline")`. Read
     /// through [`Tables::read_answer`], never alone.
     pub answer: Option<TypeId>,
+    /// Optional declarative retry policy (`retry=backoff(...)`).
+    pub retry: Option<ReadRetry>,
 }
 
 /// How an answer arrives from a host, by its type

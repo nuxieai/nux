@@ -1059,3 +1059,58 @@ fn two_rows_of_one_name_load_and_need_the_name_performed_once() {
         })
     );
 }
+
+#[test]
+fn read_retry_validates_bounds_dumps_and_computes_deterministic_backoff() {
+    use primer_plan::ReadRetry;
+
+    let policy = ReadRetry {
+        max_attempts: 3,
+        base_ms: 500,
+        max_ms: 5_000,
+    };
+    assert!(policy.is_valid());
+    assert_eq!(policy.delay_ms(1), 500);
+    assert_eq!(policy.delay_ms(2), 1_000);
+    assert_eq!(policy.delay_ms(3), 2_000);
+
+    let capped = ReadRetry {
+        max_attempts: 10,
+        base_ms: 60_000,
+        max_ms: 300_000,
+    };
+    assert!(capped.is_valid());
+    assert_eq!(capped.delay_ms(1), 60_000);
+    assert_eq!(capped.delay_ms(2), 120_000);
+    assert_eq!(capped.delay_ms(3), 240_000);
+    assert_eq!(capped.delay_ms(4), 300_000);
+    assert_eq!(capped.delay_ms(10), 300_000);
+
+    // Valid policy loads, dumps, and round-trips through bytes.
+    let mut a = asked();
+    let taken = a.taken;
+    a.b.read_retry(taken, policy);
+    let tables = a.b.finish();
+    let plan = Plan::load(tables.clone(), &asking_host()).expect("valid ReadRetry loads");
+    assert_eq!(plan.tables().reads[0].retry, Some(policy));
+    assert!(plan.dump().contains("retry=backoff(3,base=500,max=5000)"), "{}", plan.dump());
+    let encoded = primer_plan::encode_plan(&tables).expect("encodes");
+    assert_eq!(primer_plan::decode_plan(&encoded).expect("decodes"), tables);
+
+    // Every out-of-bounds combination is refused by the loader.
+    let bad_cases = [
+        ReadRetry { max_attempts: 0, base_ms: 500, max_ms: 5_000 },
+        ReadRetry { max_attempts: 11, base_ms: 500, max_ms: 5_000 },
+        ReadRetry { max_attempts: 1, base_ms: 0, max_ms: 5_000 },
+        ReadRetry { max_attempts: 1, base_ms: -1, max_ms: 5_000 },
+        ReadRetry { max_attempts: 1, base_ms: 60_001, max_ms: 100_000 },
+        ReadRetry { max_attempts: 1, base_ms: 5_000, max_ms: 4_999 },
+        ReadRetry { max_attempts: 1, base_ms: 500, max_ms: 300_001 },
+    ];
+    for bad in bad_cases {
+        assert!(!bad.is_valid(), "{bad:?} must be invalid");
+        let mut t = asked().b.finish();
+        t.reads[0].retry = Some(bad);
+        expect(&refused_asking(t), Table::Reads, 0, "retry", None, Problem::OutOfRange);
+    }
+}

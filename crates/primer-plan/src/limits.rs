@@ -287,6 +287,14 @@ pub const MAX_OUT: u32 = 32;
 /// The rows of `prepared` are bounded by it too: at most one for each read.
 pub const MAX_READS: u32 = 32;
 
+/// Declarative resource retry policy bounds (`retry=backoff(N, base=..., max=...)`).
+/// Enforced by both the compiler and the plan loader (`load_externs.rs`).
+pub const MIN_RETRY_ATTEMPTS: u8 = 1;
+pub const MAX_RETRY_ATTEMPTS: u8 = 10;
+pub const MIN_RETRY_BASE_MS: i64 = 1;
+pub const MAX_RETRY_BASE_MS: i64 = 60_000;
+pub const MAX_RETRY_MAX_MS: i64 = 300_000;
+
 /// The most a record knows: one unit for `here`, `clear`, each resource and
 /// each host fact, plus the size of each value held. The loader refuses a
 /// plan whose new record would know more.
@@ -317,7 +325,7 @@ pub const MAX_RECORD_SIZE: u32 = MAX_STATE_SIZE
     + MAX_EVENT_SIZE
     + MAX_MUTATIONS * (1 + 2 * MAX_VALUE_SIZE)
     + MAX_OUT * (1 + MAX_VALUE_SIZE)
-    + MAX_READS * (1 + 5 * MAX_VALUE_SIZE)
+    + MAX_READS * (1 + 6 * MAX_VALUE_SIZE)
     + 1
     + MAX_VALUE_SIZE;
 
@@ -508,7 +516,7 @@ impl PlanLimits {
     pub const fn max_record_size(self) -> u32 {
         let one_val = 1u32.saturating_add(self.max_value_size);
         let two_vals = 1u32.saturating_add(2u32.saturating_mul(self.max_value_size));
-        let five_vals = 1u32.saturating_add(5u32.saturating_mul(self.max_value_size));
+        let six_vals = 1u32.saturating_add(6u32.saturating_mul(self.max_value_size));
         MAX_STATE_SIZE
             .saturating_add(MAX_PRESENTED)
             .saturating_add(MAX_SENDS)
@@ -519,7 +527,7 @@ impl PlanLimits {
             .saturating_add(MAX_EVENT_SIZE)
             .saturating_add(MAX_MUTATIONS.saturating_mul(two_vals))
             .saturating_add(MAX_OUT.saturating_mul(one_val))
-            .saturating_add(self.max_reads.saturating_mul(five_vals))
+            .saturating_add(self.max_reads.saturating_mul(six_vals))
             .saturating_add(1)
             .saturating_add(self.max_value_size)
     }

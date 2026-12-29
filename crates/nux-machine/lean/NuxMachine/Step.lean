@@ -721,10 +721,10 @@ def Record.setState (r : Record) (st : State) : Record :=
 for a record never stepped. -/
 def Record.clock (r : Record) : Int := r.now.getD 0
 
-/-- Whether it awaits anything: a send into a mutation out or waiting, or a
-read's ask out. -/
+/-- Whether it awaits anything: a send into a mutation out or waiting, a
+read's ask out, or a read's scheduled retry backoff deadline. -/
 def Record.awaits (r : Record) : Bool :=
-  r.mutations.any MutationRecord.pending || r.reads.any (·.out.isSome)
+  r.mutations.any MutationRecord.pending || r.reads.any (fun x => x.out.isSome || x.retryAt.isSome)
 
 /-- A record that has not started: each slot at its starting value, knowing
 `known`, every task idle, and the derives worked out at its clock (`now`, or
@@ -1193,7 +1193,7 @@ def finish (s : Stepping side) (reason : Ending) : Stepping side :=
     | _ => (s.note .ended).emit (.end reason)
   let tasks := s.record.tasks.map fun k => { k with state := .idle, key := none }
   let mutations := s.record.mutations.map fun x => { x with out := [], waiting := [] }
-  let reads := s.record.reads.map ReadRecord.dropOut
+  let reads := s.record.reads.map (fun x => x.dropOut.clearRetry)
   let r := { s.record with
     ended := some reason, derives := [], marks := [], seen := [], owed := {}, heldExposures := [],
     mutations, reads, asking := [], «open» := false, given := false }
@@ -1422,18 +1422,28 @@ def apply (p : Plan) (s : Stepping side) : (r : Ready) → r.allowedOn side = tr
   | .refresh q, _ => s.refreshRead q
 
 /-- The look for read `q`: its facts catch up with its arguments as the
-last pass worked them out. An ask out for other arguments, or while its
-`when` is false, is dropped; a read that is pending with nothing out asks,
-a call under a new id, on the side that can. -/
+last pass worked them out. An ask out or active retry generation for other
+arguments, or while its `when` is false, is dropped; a read in backoff waits
+until `now ≥ retryAt`, then clears `retryAt` and dispatches the next attempt
+preserving `retryAttempts` and `retryFor`. -/
 def lookAt (p : Plan) (s : Stepping side) (q : Nat) : Stepping side :=
   match p.reads[q]?, s.record.reads[q]? with
   | some row, some x =>
     let args := (s.record.asking[q]?).join
     let x := if x.out.isSome && x.outFor != args then x.dropOut else x
+    let x := if x.hasRetryState && x.retryFor != args then x.clearRetry else x
     let s := { s with record := { s.record with reads := s.record.reads.set q x } }
     match args with
     | none => s
     | some args =>
+      let (wait, x, s) := match x.retryAt with
+        | some due =>
+          if s.now < due then (true, x, s)
+          else
+            let x := { x with retryAt := none }
+            (false, x, { s with record := { s.record with reads := s.record.reads.set q x } })
+        | none => (false, x, s)
+      if wait then s else
       let place := (p.externs[row.source]?.map (·.place)).getD .client
       if x.out.isNone && (x.status (some args)).pending && (side.isClient || place.isServer) then
         let fields := match args with
@@ -1881,6 +1891,7 @@ def schedule (p : Plan) (s : Stepping side) : Except FaultCode (Option Int) := d
     | .quiet _ _ h => pure h
     | .fires .. => pure none
   let moments := s.record.owed.deadlines p s.record.entry s.record.«open» ++ [s.record.horizon, hExit]
+    ++ s.record.reads.map (·.retryAt)
     ++ (p.tasks.toList.zip s.record.tasks).flatMap (fun (row, k) => match k.state with
       | .armed at_ due => [nextDue row at_ due k.fired]
       | _ => []) ++ [hTasks]
@@ -1975,23 +1986,42 @@ def eventAction (p : Plan) (s : Stepping side) (found : Found) (values : List Va
   | .reply m position reply => replied p s m position reply
   | .asked q reply =>
     -- The ask leaves what is out, and what the read holds for the
-    -- arguments it was made with is `ReadRecord.landed`'s to say. When those
-    -- are the read's arguments now, a refresh owed is settled. Nothing runs.
+    -- arguments it was made with is `ReadRecord.landed`'s to say (or a
+    -- scheduled backoff retry on retryable failure within `maxAttempts`).
     let asking := (s.record.asking[q]?).join
+    let retryPolicy := (p.reads[q]?).bind (·.retry)
     let land := fun (x : ReadRecord) =>
       let asked := x.outFor
       let x := { x with out := none, outFor := none }
-      let x := if asked.isSome && asked == asking then { x with refresh := false } else x
+      let sameAsking := asked.isSome && asked == asking
       -- An answer that is not of the read's type is a failure with the
       -- code `shape`.
       let value := fun parts => (p.readAnswer? q).bind fun ty =>
         if p.admitAs parts ty then p.answerValue? ty parts else none
-      match reply with
-      | .value fields =>
-        match value fields with
-        | some v => x.landed asked (.ok v)
-        | none => x.landed asked (.error Failure.shape)
-      | .failure f => x.landed asked (.error f)
+      let resolved : Except Failure Value := match reply with
+        | .value fields =>
+          match value fields with
+          | some v => .ok v
+          | none => .error Failure.shape
+        | .failure f => .error f
+      match resolved with
+      | .ok v =>
+        let x := if sameAsking then { x with refresh := false } else x
+        x.clearRetry.landed asked (.ok v)
+      | .error f =>
+        let priorAttempts := if x.retryFor == asked then x.retryAttempts else 0
+        let nextRetry : Option (Nat × Int) := retryPolicy.bind fun policy =>
+          if sameAsking && f.isRetryable && priorAttempts < policy.maxAttempts then
+            let attempt := priorAttempts + 1
+            let due := saturateI64 (s.now + policy.delayMs attempt)
+            if due > s.now then some (attempt, due) else none
+          else none
+        match nextRetry with
+        | some (attempt, due) =>
+          { x with retryAttempts := attempt, retryAt := some due, retryFor := asked }
+        | none =>
+          let x := if sameAsking then { x with refresh := false } else x
+          x.clearRetry.landed asked (.error f)
     let s := { s with record := { s.record with reads := s.record.reads.modify q land } }
     let s := s.flushHeldExposures q
     match rework p s with
@@ -2002,14 +2032,14 @@ def eventAction (p : Plan) (s : Stepping side) (found : Found) (values : List Va
   | .navigate action location => runAction p s action (.values [location])
   | .refreshed answers =>
     -- Each answer for the arguments its read has now drops the ask out,
-    -- settles a refresh owed, and lands for those arguments as a reply to
-    -- an ask lands; one for other arguments is skipped. Then the derives
-    -- are worked out once and exit is checked. Nothing runs.
+    -- clears retry state, settles a refresh owed, and lands for those
+    -- arguments as a reply to an ask lands; one for other arguments is
+    -- skipped. Then the derives are worked out once and exit is checked.
     let s := answers.foldl (fun s (q, args, reply) =>
       let asking := (s.record.asking[q]?).join
       if asking != some (.record args) then s else
       let land := fun (x : ReadRecord) =>
-        let x := { x with out := none, outFor := none, refresh := false }
+        let x := { x.clearRetry with out := none, outFor := none, refresh := false }
         let value := fun parts => (p.readAnswer? q).bind fun ty =>
           if p.admitAs parts ty then p.answerValue? ty parts else none
         match reply with
@@ -2174,6 +2204,7 @@ def Record.resetUnsaved (p : Plan) (r : Record) : Except Unit Record := do
         fun _ => () with
     | .quiet ks again _ => if !again.isEmpty || ks != r.tasks then throw ()
     | .fires .. => throw ()
+    if r.reads.any (fun x => x.retryAt.any (· ≤ r.clock)) then throw ()
     let wake ← (Stepping.schedule p s).mapError fun _ => ()
     pure { r with wake }
   | _, _ => pure { r with wake := none }

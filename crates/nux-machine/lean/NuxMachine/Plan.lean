@@ -384,6 +384,23 @@ structure MutationRow where
   /-- The reads an answer landing lets go, so they ask again. -/
   refreshes : List Nat := []
 
+/-- Exponential backoff retry policy on a read row (`retry=backoff(...)`). -/
+structure ReadRetry where
+  maxAttempts : Nat
+  baseMs : Int
+  maxMs : Int
+  deriving BEq, Repr
+
+namespace ReadRetry
+
+/-- Deterministic backoff delay in milliseconds for retry `attempt`
+(`1 ≤ attempt ≤ maxAttempts`): `min(baseMs * 2^(attempt - 1), maxMs)`. -/
+def delayMs (r : ReadRetry) (attempt : Nat) : Int :=
+  let shift := min (attempt - 1) 62
+  min (r.baseMs * (2 ^ shift : Int)) r.maxMs
+
+end ReadRetry
+
 /-- A row of `reads`: a read that asks a source. -/
 structure ReadRow where
   name : Nat
@@ -399,6 +416,8 @@ structure ReadRow where
   /-- Its own answer type, only when its source declares none: read
   through `readAnswer?`. -/
   answer : Option Nat := none
+  /-- Optional declarative retry policy (`retry=backoff(...)`). -/
+  retry : Option ReadRetry := none
 
 /-- A row of `resources`: typed data coming in. -/
 structure ResourceRow where

@@ -25,7 +25,7 @@ use crate::refusals::{
 };
 use crate::syntax::{
     Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element, ElementTarget,
-    EnumDecl, EnumVariant, Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, IfCaseHead, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Need, NeedsClause, Node, Nodes, Operation, OperationCase, OperationStep, OperationSteps, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
+    EnumDecl, EnumVariant, Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, IfCaseHead, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Need, NeedsClause, Node, Nodes, Operation, OperationCase, OperationStep, OperationSteps, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RetryClause, RouteSurface, RouteTable, Preview,
      Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, TagEvent, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
     StepCase, ThenAt, TypeAlias, Typed, Unit, Use, UseName, VariantField, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
 };
@@ -2773,6 +2773,7 @@ impl Reader<'_> {
                 let name = cursor.name("the mutation's name")?;
                 cursor.expect(words::COLON)?;
                 let is = cursor.a_type()?;
+                let mut retry = if cursor.is_word(words::RETRY) { Some(retry_clause(&mut cursor)?) } else { None };
                 let at = cursor.here();
                 let mode = if cursor.eat_word(words::LATEST) {
                     Some(ModeAt { mode: Mode::Latest, span: cursor.since(at) })
@@ -2783,12 +2784,18 @@ impl Reader<'_> {
                 } else {
                     None
                 };
+                if retry.is_none() && cursor.is_word(words::RETRY) {
+                    retry = Some(retry_clause(&mut cursor)?);
+                }
                 let mut refreshes = Vec::new();
                 if cursor.eat_word(words::REFRESHES) {
                     refreshes.push(cursor.name("a resource of the root to ask again")?);
                     while cursor.eat(words::COMMA) {
                         refreshes.push(cursor.name("a resource of the root to ask again")?);
                     }
+                }
+                if retry.is_none() && cursor.is_word(words::RETRY) {
+                    retry = Some(retry_clause(&mut cursor)?);
                 }
                 let at = cursor.here();
                 let then = if cursor.eat_word(words::THEN) {
@@ -2797,6 +2804,9 @@ impl Reader<'_> {
                 } else {
                     None
                 };
+                if retry.is_none() && cursor.is_word(words::RETRY) {
+                    retry = Some(retry_clause(&mut cursor)?);
+                }
                 let at = cursor.here();
                 let else_action = if cursor.eat_word(words::ELSE) {
                     let action = cursor.name("the action that runs when a send fails")?;
@@ -2804,9 +2814,12 @@ impl Reader<'_> {
                 } else {
                     None
                 };
+                if retry.is_none() && cursor.is_word(words::RETRY) {
+                    retry = Some(retry_clause(&mut cursor)?);
+                }
                 cursor.finish()?;
                 childless(line, &format!("a `{}`", words::MUTATION))?;
-                Member::Mutation(Mutation { span, name, is, mode, refreshes, then, else_action, comments: noted(line) })
+                Member::Mutation(Mutation { span, name, is, mode, refreshes, then, else_action, retry, comments: noted(line) })
             }
             words::ACTION => {
                 cursor.expect_word(words::ACTION)?;
@@ -4215,13 +4228,26 @@ fn beneath(line: &Line, members: bool, names: &mut Vec<Name>) -> bool {
 /// `resource`, a name, then `=`, or `:` with a `=` later on the line. A
 /// value a host hands in has no `=`.
 fn asks(cursor: &Cursor) -> bool {
-    cursor.is_word(words::RESOURCE) && cursor.name_follows() && (cursor.mark_ahead(2, words::EQUALS) || (cursor.mark_ahead(2, words::COLON) && cursor.mark_later(3, words::EQUALS)))
+    cursor.is_word(words::RESOURCE)
+        && cursor.name_follows()
+        && (cursor.mark_ahead(2, words::EQUALS)
+            || (cursor.mark_ahead(2, words::COLON) && cursor.asked_equals_after_type(3)))
 }
 
-/// `resource taken = check(name=name) [when name != ""] [transient]`, or
-/// with the answer's type after the name, `resource headline: Headline =
-/// assigned("headline")`: a read of a source, which the checker holds to
-/// the root.
+/// `retry=backoff(<attempts>, base=<duration>, max=<duration>)` on a `resource`
+/// (or mistakenly on a `mutation` / handed-in `resource`).
+fn retry_clause(cursor: &mut Cursor) -> Read<Box<RetryClause>> {
+    let start = cursor.here();
+    cursor.expect_word(words::RETRY)?;
+    cursor.expect(words::EQUALS)?;
+    let policy = cursor.term()?;
+    Ok(Box::new(RetryClause { span: cursor.since(start), policy }))
+}
+
+/// `resource taken = check(name=name) [when name != ""] [retry=backoff(...)]
+/// [transient]`, or with the answer's type after the name, `resource
+/// headline: Headline = assigned("headline")`: a read of a source, which the
+/// checker holds to the root.
 fn asked(mut cursor: Cursor, line: &Line) -> Read<Asked> {
     cursor.expect_word(words::RESOURCE)?;
     let name = cursor.name("the resource's name")?;
@@ -4234,6 +4260,19 @@ fn asked(mut cursor: Cursor, line: &Line) -> Read<Asked> {
         return Err(Refused::new(SYNTAX_EXPECTED, cursor.since(start), message));
     }
     let when = if cursor.eat_word(words::WHEN) { Some(cursor.expression()?) } else { None };
+    let retry = if cursor.is_word(words::RETRY) { Some(retry_clause(&mut cursor)?) } else { None };
+    if retry.is_some() && cursor.is_word(words::RETRY) {
+        let at = cursor.wrong();
+        return Err(Refused::new(SYNTAX_TWICE, at, format!("`{}=` is written twice on this `{}`", words::RETRY, words::RESOURCE)));
+    }
+    if retry.is_some() && when.is_none() && cursor.is_word(words::WHEN) {
+        let at = cursor.wrong();
+        return Err(Refused::new(
+            SYNTAX_EXPECTED,
+            at,
+            format!("write `{} …` before `{}=…` on a `{}`'s line", words::WHEN, words::RETRY, words::RESOURCE),
+        ));
+    }
     let (transient, persist) = last_words(&mut cursor)?;
     if let Some(at) = transient.filter(|_| when.is_none() && cursor.is_word(words::WHEN)) {
         let message = format!(
@@ -4244,10 +4283,19 @@ fn asked(mut cursor: Cursor, line: &Line) -> Read<Asked> {
         );
         return Err(Refused::new(SYNTAX_EXPECTED, at, message));
     }
+    if let Some(at) = transient.filter(|_| cursor.is_word(words::RETRY)) {
+        let message = format!(
+            "`{}` is the last word on a `{}`'s line: write `{}=…` before it",
+            words::TRANSIENT,
+            words::RESOURCE,
+            words::RETRY
+        );
+        return Err(Refused::new(SYNTAX_EXPECTED, at, message));
+    }
     persist_last(&cursor, &persist, PERSIST_RESOURCE)?;
     cursor.finish()?;
     childless(line, &format!("a `{}`", words::RESOURCE))?;
-    Ok(Asked { span: line.block(), name, is, call, when, transient, persist, comments: noted(line) })
+    Ok(Asked { span: line.block(), name, is, call, when, retry, transient, persist, comments: noted(line) })
 }
 
 /// Reads an indented `needs` line (`needs a, b`) or block (`needs` with one
@@ -4365,8 +4413,21 @@ fn split_trailing_needs(text: &str, origin: Pos) -> (&str, Option<(&str, Pos)>) 
                 prev_space = false;
             }
             '=' if depth == 0 && matches!(mode, NeedsSplitAfter::Colon) => {
-                // `resource name[: Type] = source(...)` is an asked resource, not a handed-in resource.
-                return (text, None);
+                // `resource name: Type retry=backoff(...) needs server` is a
+                // handed-in resource with a misplaced `retry=` clause; keep
+                // scanning so trailing `needs` still splits and the checker
+                // reports `resource.retry`.
+                let before_eq = text.get(..byte_idx).unwrap_or("").trim_end_matches([' ', '\t']);
+                let is_retry_clause = ready
+                    && before_eq.strip_suffix(words::RETRY).is_some_and(|prefix| {
+                        prefix.ends_with([' ', '\t', '\n'])
+                            && !prefix.trim_end_matches([' ', '\t', '\n']).ends_with(':')
+                    });
+                if !is_retry_clause {
+                    // `resource name[: Type] = source(...)` is an asked resource, not a handed-in resource.
+                    return (text, None);
+                }
+                prev_space = false;
             }
             '\n' => {
                 line = line.saturating_add(1);
@@ -4653,9 +4714,13 @@ fn handed_in(mut cursor: Cursor, line: &Line, inline_needs: NeedsClause) -> Read
     let name = cursor.name("the resource's name")?;
     cursor.expect(words::COLON)?;
     let is = cursor.a_type()?;
-    // `transient`, which only a resource that asks a source takes, and
-    // `persist`, which only a state takes: read, for the checker to refuse.
+    // `retry=`, `transient`, which only a resource that asks a source takes,
+    // and `persist`, which only a state takes: read, for the checker to refuse.
+    let mut retry = if cursor.is_word(words::RETRY) { Some(retry_clause(&mut cursor)?) } else { None };
     let (transient, persist) = last_words(&mut cursor)?;
+    if retry.is_none() && cursor.is_word(words::RETRY) {
+        retry = Some(retry_clause(&mut cursor)?);
+    }
     persist_last(&cursor, &persist, PERSIST_RESOURCE)?;
     let mut needs = inline_needs;
     cursor.finish()?;
@@ -4673,7 +4738,7 @@ fn handed_in(mut cursor: Cursor, line: &Line, inline_needs: NeedsClause) -> Read
     } else {
         childless(line, &format!("a `{}`", words::RESOURCE))?;
     }
-    Ok(Resource { span: line.block(), place, name, is, transient, persist, needs, comments: noted(line) })
+    Ok(Resource { span: line.block(), place, name, is, retry, transient, persist, needs, comments: noted(line) })
 }
 
 /// The words last on a `resource`'s line, in any order: `transient`, once,

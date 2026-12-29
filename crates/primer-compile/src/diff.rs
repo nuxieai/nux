@@ -4123,6 +4123,12 @@ impl<'a> Extractor<'a> {
         }
         let mut metadata = BTreeMap::new();
         metadata.insert("transient".to_owned(), read.transient.to_string());
+        if let Some(retry) = read.retry {
+            metadata.insert(
+                "retry".to_owned(),
+                format!("backoff({},base={}ms,max={}ms)", retry.max_attempts, retry.base_ms, retry.max_ms),
+            );
+        }
         if read.server {
             metadata.insert("server".to_owned(), "true".to_owned());
         }

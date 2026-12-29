@@ -3471,3 +3471,171 @@ component Screen
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "Wave B1 end-to-end failures:\n{}", failures.join("\n\n"));
 }
+
+#[test]
+fn wave_c2a_resource_retry_stories_cover_deadlines_exhaustion_cancellation_terminal_and_resume() {
+    let main_pr = r#"
+shape Catalog
+  label: string
+
+source fetch_catalog(region: string): Catalog  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state region = "us"
+  state online = true
+  resource catalog = fetch_catalog(region) when online retry=backoff(2, base=500ms, max=5s)
+  derive status = pending(catalog) ? "loading" : (failed(catalog) ? "failed" : catalog.label)
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action switch_eu
+    region = "eu"
+
+  action go_offline
+    online = false
+
+  action go_online
+    online = true
+
+  action reload
+    refresh catalog
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(
+          status=status,
+          switch_eu=switch_eu,
+          go_offline=go_offline,
+          go_online=go_online,
+          reload=reload
+        )
+
+component Home
+  props
+    status: string
+    switch_eu: action
+    go_offline: action
+    go_online: action
+    reload: action
+  view
+    column
+      text status id="status"
+      button id="eu" press=switch_eu
+        text "EU"
+      button id="offline" press=go_offline
+        text "Offline"
+      button id="online" press=go_online
+        text "Online"
+      button id="reload" press=reload
+        text "Reload"
+"#;
+
+    let test_pr = r#"
+test "retry backoff boundaries and recovery"
+  event opened
+  expect called fetch_catalog region="us"
+  expect text "status" == "loading"
+  fetch_catalog fails "offline"
+  // Still pending during backoff wait (not failed yet)
+  expect text "status" == "loading"
+  clock + 499ms
+  expect not called fetch_catalog
+  clock + 1ms
+  expect called fetch_catalog region="us"
+  fetch_catalog fails "timeout"
+  expect text "status" == "loading"
+  clock + 999ms
+  expect not called fetch_catalog
+  clock + 1ms
+  expect called fetch_catalog region="us"
+  fetch_catalog answers label="Recovered US"
+  expect text "status" == "Recovered US"
+
+test "retry exhaustion exposes final failure"
+  event opened
+  expect called fetch_catalog region="us"
+  fetch_catalog fails "offline"
+  clock + 500ms
+  expect called fetch_catalog region="us"
+  fetch_catalog fails "offline"
+  clock + 1s
+  expect called fetch_catalog region="us"
+  fetch_catalog fails "error"
+  expect text "status" == "failed"
+  clock + 5s
+  expect not called fetch_catalog
+
+test "terminal refused fails immediately without retrying"
+  event opened
+  expect called fetch_catalog region="us"
+  fetch_catalog fails "refused"
+  expect text "status" == "failed"
+  clock + 5s
+  expect not called fetch_catalog
+
+test "arg change, when false, and refresh cancel backoff cleanly"
+  event opened
+  expect called fetch_catalog region="us"
+  fetch_catalog fails "offline"
+  // Arg change cancels backoff and dispatches fresh attempt immediately
+  tap "eu"
+  expect called fetch_catalog region="eu"
+  fetch_catalog fails "offline"
+  // `when` false cancels backoff; clock advancing past 500ms does not fire
+  tap "offline"
+  clock + 2s
+  expect not called fetch_catalog
+  // `when` true starts fresh attempt
+  tap "online"
+  expect called fetch_catalog region="eu"
+  fetch_catalog fails "offline"
+  // Explicit refresh cancels backoff immediately
+  tap "reload"
+  expect called fetch_catalog region="eu"
+  fetch_catalog answers label="EU Live"
+  expect text "status" == "EU Live"
+
+test "app closes and app opens catches up overdue retry"
+  event opened
+  expect called fetch_catalog region="us"
+  fetch_catalog fails "offline"
+  app closes
+  clock + 2s
+  app opens
+  expect called fetch_catalog region="us"
+  fetch_catalog answers label="After Resume"
+  expect text "status" == "After Resume"
+"#;
+
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("Wave C2a retry stories refused:\n{}", r.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "wave-c2a-retry");
+    let failures: Vec<String> = tested
+        .iter()
+        .filter_map(|t| t.failure.as_ref().map(ToString::to_string))
+        .collect();
+    assert!(
+        passed(&tested),
+        "Wave C2a retry story failures:\n{}",
+        failures.join("\n\n")
+    );
+}

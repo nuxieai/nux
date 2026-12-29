@@ -243,6 +243,7 @@ mod move_zero_box;
 mod mutation_else_params;
 mod mutation_not_root;
 mod mutation_parallel_else;
+mod mutation_retry;
 mod mutation_then_parallel;
 mod mutation_then_params;
 mod mutation_type;
@@ -328,6 +329,7 @@ mod records_shape;
 mod resource_cycle;
 mod resource_not_root;
 mod resource_place;
+mod resource_retry;
 mod resource_shape_differs;
 mod resource_shape_missing;
 mod response_not_submitted;
@@ -805,6 +807,7 @@ pub mod public {
     pub use super::mutation_else_params::MUTATION_ELSE_PARAMS;
     pub use super::mutation_not_root::MUTATION_NOT_ROOT;
     pub use super::mutation_parallel_else::MUTATION_PARALLEL_ELSE;
+    pub use super::mutation_retry::MUTATION_RETRY;
     pub use super::mutation_then_parallel::MUTATION_THEN_PARALLEL;
     pub use super::mutation_then_params::MUTATION_THEN_PARAMS;
     pub use super::mutation_type::MUTATION_TYPE;
@@ -890,6 +893,7 @@ pub mod public {
     pub use super::resource_cycle::RESOURCE_CYCLE;
     pub use super::resource_not_root::RESOURCE_NOT_ROOT;
     pub use super::resource_place::RESOURCE_PLACE;
+    pub use super::resource_retry::RESOURCE_RETRY;
     pub use super::resource_shape_differs::RESOURCE_SHAPE_DIFFERS;
     pub use super::resource_shape_missing::RESOURCE_SHAPE_MISSING;
     pub use super::response_not_submitted::RESPONSE_NOT_SUBMITTED;
@@ -1368,6 +1372,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(mutation_else_params::ORDER), mutation_else_params::MUTATION_ELSE_PARAMS),
     (Some(mutation_not_root::ORDER), mutation_not_root::MUTATION_NOT_ROOT),
     (Some(mutation_parallel_else::ORDER), mutation_parallel_else::MUTATION_PARALLEL_ELSE),
+    (Some(mutation_retry::ORDER), mutation_retry::MUTATION_RETRY),
     (Some(mutation_then_parallel::ORDER), mutation_then_parallel::MUTATION_THEN_PARALLEL),
     (Some(mutation_then_params::ORDER), mutation_then_params::MUTATION_THEN_PARAMS),
     (Some(mutation_type::ORDER), mutation_type::MUTATION_TYPE),
@@ -1453,6 +1458,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(resource_cycle::ORDER), resource_cycle::RESOURCE_CYCLE),
     (Some(resource_not_root::ORDER), resource_not_root::RESOURCE_NOT_ROOT),
     (Some(resource_place::ORDER), resource_place::RESOURCE_PLACE),
+    (Some(resource_retry::ORDER), resource_retry::RESOURCE_RETRY),
     (Some(resource_shape_differs::ORDER), resource_shape_differs::RESOURCE_SHAPE_DIFFERS),
     (Some(resource_shape_missing::ORDER), resource_shape_missing::RESOURCE_SHAPE_MISSING),
     (Some(response_not_submitted::ORDER), response_not_submitted::RESPONSE_NOT_SUBMITTED),
@@ -2016,6 +2022,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/mutation_else_params.rs", mutation_else_params::MUTATION_ELSE_PARAMS),
     ("src/refusals/kinds/mutation_not_root.rs", mutation_not_root::MUTATION_NOT_ROOT),
     ("src/refusals/kinds/mutation_parallel_else.rs", mutation_parallel_else::MUTATION_PARALLEL_ELSE),
+    ("src/refusals/kinds/mutation_retry.rs", mutation_retry::MUTATION_RETRY),
     ("src/refusals/kinds/mutation_then_parallel.rs", mutation_then_parallel::MUTATION_THEN_PARALLEL),
     ("src/refusals/kinds/mutation_then_params.rs", mutation_then_params::MUTATION_THEN_PARAMS),
     ("src/refusals/kinds/mutation_type.rs", mutation_type::MUTATION_TYPE),
@@ -2101,6 +2108,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/resource_cycle.rs", resource_cycle::RESOURCE_CYCLE),
     ("src/refusals/kinds/resource_not_root.rs", resource_not_root::RESOURCE_NOT_ROOT),
     ("src/refusals/kinds/resource_place.rs", resource_place::RESOURCE_PLACE),
+    ("src/refusals/kinds/resource_retry.rs", resource_retry::RESOURCE_RETRY),
     ("src/refusals/kinds/resource_shape_differs.rs", resource_shape_differs::RESOURCE_SHAPE_DIFFERS),
     ("src/refusals/kinds/resource_shape_missing.rs", resource_shape_missing::RESOURCE_SHAPE_MISSING),
     ("src/refusals/kinds/response_not_submitted.rs", response_not_submitted::RESPONSE_NOT_SUBMITTED),
@@ -3042,6 +3050,7 @@ const _: () = {
     let _: u32 = mutation_else_params::ORDER;
     let _: u32 = mutation_not_root::ORDER;
     let _: u32 = mutation_parallel_else::ORDER;
+    let _: u32 = mutation_retry::ORDER;
     let _: u32 = mutation_then_parallel::ORDER;
     let _: u32 = mutation_then_params::ORDER;
     let _: u32 = mutation_type::ORDER;
@@ -3157,6 +3166,7 @@ const _: () = {
     let _: u32 = resource_cycle::ORDER;
     let _: u32 = resource_not_root::ORDER;
     let _: u32 = resource_place::ORDER;
+    let _: u32 = resource_retry::ORDER;
     let _: u32 = resource_shape_differs::ORDER;
     let _: u32 = resource_shape_missing::ORDER;
     let _: u32 = response_not_submitted::ORDER;

@@ -5177,3 +5177,63 @@ component Screen
         ev.params[0].ty
     );
 }
+
+#[test]
+fn wave_c2a_resource_retry_emits_retry_policy_object_on_declared_reads() {
+    let pr = "\
+routes nav
+  home \"/\"
+
+shape Catalog
+  count: number
+
+source fetch_catalog(region: string): Catalog  needs server
+
+event client opened()
+
+component App
+  state online = true
+  state region = \"us\"
+  resource catalog = fetch_catalog(region) when online retry=backoff(3, base=500ms, max=5s)
+  resource plain = fetch_catalog(region)
+  on opened
+    start
+  action start
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        Home
+
+component Home
+  view
+    column
+      text \"ok\"
+";
+    let header = Header {
+        app: "retry-web-dom",
+        experience: "retry-web-dom",
+        version: 1,
+    };
+    let plan = primer_compile::compile(&[("main.pr", pr)], "main", &header)
+        .unwrap_or_else(|r| panic!("compile failed:\n{}", r.text(&[("main.pr", pr)])));
+    let bundle = compile_plan(&plan).expect("compile_plan");
+
+    assert!(
+        bundle.module_js.contains("name: \"catalog\"")
+            && bundle
+                .module_js
+                .contains(", retry: { maxAttempts: 3, baseMs: 500, maxMs: 5000 }"),
+        "expected retry policy emitted on `catalog` read:\n{}",
+        bundle.module_js
+    );
+    let plain_line = bundle
+        .module_js
+        .lines()
+        .find(|line| line.contains("name: \"plain\""))
+        .expect("expected `plain` read line");
+    assert!(
+        !plain_line.contains("retry:"),
+        "read without retry= must omit retry property: {plain_line}"
+    );
+}

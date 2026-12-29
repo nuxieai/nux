@@ -211,7 +211,7 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
     let new_mutations = adapt_mutations(old_plan, new_plan, record);
 
     // 4. Reads (matched by name)
-    let new_reads = adapt_reads(old_t, new_plan, record);
+    let new_reads = adapt_reads(old_t, new_plan, record, move_now);
 
     // 5. Derives' fact stamps (matched by name)
     let new_stamps = adapt_stamps(old_t, new_t, record);
@@ -260,6 +260,14 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
     let mut rework_budget = Budget::for_limits(new_limits);
     let reworked = state.rework(new_t, Some(env), true, &mut rework_budget);
     rework_budget.finish(reworked)?;
+    // Drop retry state for any read whose evaluated arguments changed or whose
+    // `when` turned false under the new plan.
+    for (idx, read) in state.reads.iter_mut().enumerate() {
+        let asking = state.asking.get(idx).and_then(|a| a.as_ref().map(|(v, _)| v));
+        if read.has_retry_state() && read.retry_for.as_ref() != asking {
+            read.clear_retry();
+        }
+    }
 
     // 10. Recompute `wake` against `new_plan`
     let mut exit_budget = Budget::for_limits(new_limits);
@@ -267,6 +275,9 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
     let (_, exit_horizon) = exit_budget.finish(exited)?;
     let later = |m: Option<Moment>| m.filter(|m| *m > move_now);
     let mut wake = earliest(later(state.horizon), later(exit_horizon));
+    for read in &state.reads {
+        wake = earliest(wake, later(read.retry_at));
+    }
     for deadline in new_owed.deadlines(new_t, Some(new_entry), false) {
         if let Some(deadline) = deadline {
             wake = earliest(wake, Some(deadline.max(move_now)));
@@ -1441,7 +1452,7 @@ fn adapt_mutations(old_plan: &Plan, new_plan: &Plan, record: &Record) -> Vec<Mut
     out
 }
 
-fn adapt_reads(old_t: &Tables, new_plan: &Plan, record: &Record) -> Vec<ReadRecord> {
+fn adapt_reads(old_t: &Tables, new_plan: &Plan, record: &Record, move_now: Moment) -> Vec<ReadRecord> {
     let new_t = new_plan.tables();
     let max_value_size = new_plan.limits().max_value_size;
     let mut out = Vec::with_capacity(new_t.reads.len());
@@ -1514,6 +1525,26 @@ fn adapt_reads(old_t: &Tables, new_plan: &Plan, record: &Record) -> Vec<ReadReco
             }
         }
         rec.refresh = old_rec.refresh;
+        // Adapt retry state only when the new read keeps a retry policy, the
+        // carried attempt count fits within the new `max_attempts`, and
+        // `retry_for` adapts cleanly. Stale `retry_at <= move_now` is dropped
+        // so the moved record remains settled and dispatches promptly.
+        if let Some(new_policy) = new_row.retry
+            && old_rec.retry_attempts > 0
+            && old_rec.retry_attempts <= new_policy.max_attempts
+            && let Some(old_retry_for) = &old_rec.retry_for
+        {
+            let mut ignored = Vec::new();
+            if let Some(new_args) =
+                adapt_value(old_t, old_source.params, new_t, new_source.params, old_retry_for, name, &mut ignored)
+                && new_args.measure_with(max_value_size).is_some()
+                && matches!(&new_args, Value::Record(fields) if new_t.fits_fields_with(fields, new_source.params, max_value_size))
+            {
+                rec.retry_attempts = old_rec.retry_attempts;
+                rec.retry_for = Some(new_args);
+                rec.retry_at = old_rec.retry_at.filter(|at| *at > move_now);
+            }
+        }
         out.push(rec);
     }
     out

@@ -545,8 +545,10 @@ def lifecycleHolds (p : Plan) (r : Record) : Bool :=
   | true, false, false, true, true, _ => 4 - unshown ≤ c && c ≤ maxOpenCounter
   | true, false, false, false, false, true => 1 ≤ c && c ≤ maxOpenCounter
   | true, false, false, true, false, true => 3 - unshown ≤ c && c ≤ maxOpenCounter
-  | true, true, false, false, false, false => idle && r.heldExposures.isEmpty && 2 ≤ c && c ≤ maxCounter
-  | true, true, false, true, false, false => idle && r.heldExposures.isEmpty && 4 - unshown ≤ c && c ≤ maxCounter
+  | true, true, false, false, false, false =>
+    idle && r.heldExposures.isEmpty && r.reads.all (fun x => !x.hasRetryState) && 2 ≤ c && c ≤ maxCounter
+  | true, true, false, true, false, false =>
+    idle && r.heldExposures.isEmpty && r.reads.all (fun x => !x.hasRetryState) && 4 - unshown ≤ c && c ≤ maxCounter
   | _, _, _, _, _, _ => false
 
 /-- Whether a record's ending is one a step of its plan could leave
@@ -761,8 +763,12 @@ def Loads (p : Plan) (r : Record) : Prop :=
   numbersHold r = true ∧
   r.mutations.length = p.mutations.size ∧
   r.reads.length = p.reads.size ∧
-  r.reads.all (fun x => x.value.isSome == x.answers.isSome && x.failure.isSome == x.failedFor.isSome &&
-    x.out.isSome == x.outFor.isSome) = true ∧
+  (∀ (i : Nat) (row : ReadRow) (x : ReadRecord), p.reads[i]? = some row → r.reads[i]? = some x →
+    x.value.isSome == x.answers.isSome && x.failure.isSome == x.failedFor.isSome &&
+    x.out.isSome == x.outFor.isSome && !(x.out.isSome && x.retryAt.isSome) &&
+    (!x.hasRetryState || (row.retry.any fun pol =>
+      x.retryAttempts > 0 && x.retryAttempts ≤ pol.maxAttempts && x.retryFor.isSome)) &&
+    x.retryAt.all (fun due => r.now.any (· < due)) = true) ∧
   r.tasks.length = p.tasks.size ∧
   (∀ (i : Nat) (row : TaskRow) (k : TaskRecord), p.tasks[i]? = some row → r.tasks[i]? = some k →
     taskHolds p r.now row k = true) ∧

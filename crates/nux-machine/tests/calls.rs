@@ -2771,3 +2771,303 @@ fn mode_drop_ignores_repeat_sends_preserves_first_answer_handles_two_sends_and_c
     assert_ne!(after_reset_id, retry_id);
     assert_eq!(Record::load(&plan, s8.record.save()).unwrap(), s8.record);
 }
+
+#[test]
+fn resource_retry_schedule_boundaries_exhaustion_cancellation_terminal_and_move_version() {
+    use nux_machine::move_record;
+    use primer_plan::{ReadRetry, RowId};
+
+    let build_retry_plan = |version: u32, retry: Option<ReadRetry>, arg_suffix: &str| {
+        let mut b = Builder::new("app", "retry_machine", version);
+        let text = b.text();
+        let boolean = b.boolean();
+        let free_ty = b.shape(&[("free", boolean)]);
+        let maybe_free = b.optional(free_ty);
+        let failure_ty = b.failure_type();
+        let maybe_failure = b.optional(failure_ty);
+        let name = b.slot("name", text, |e| {
+            e.text("");
+        });
+        let online = b.slot("online", boolean, |e| {
+            e.boolean(true);
+        });
+        let check = b.declare_source("check", &[("name", text)], Place::Server, free_ty);
+        let taken = b.read("taken", check, 1, |e| {
+            if arg_suffix.is_empty() {
+                e.slot(name);
+            } else {
+                e.text(arg_suffix);
+            }
+        });
+        b.read_when(taken, |e| {
+            e.and(
+                |e| {
+                    e.slot(online);
+                },
+                |e| {
+                    e.slot(name).text("").not_equal();
+                },
+            );
+        });
+        if let Some(policy) = retry {
+            b.read_retry(taken, policy);
+        }
+        let d_busy = b.derive("busy", boolean, |e| {
+            e.read_pending(taken);
+        });
+        let d_broke = b.derive("broke", boolean, |e| {
+            e.read_failed(taken);
+        });
+        let d_fresh = b.derive("fresh", boolean, |e| {
+            e.read_current(taken);
+        });
+        let d_shown = b.derive("shown", maybe_free, |e| {
+            e.read_value(taken);
+        });
+        let d_why = b.derive("why", maybe_failure, |e| {
+            e.read_failure(taken, failure_ty);
+        });
+        let main = b.component("Main");
+        let route = b.route("main", main, Presentation::Push);
+        let open = b.action("open", &[], &[], |e| {
+            e.go(route, false);
+        });
+        let a_type_a = b.action("type_a", &[], &[name], |e| {
+            e.text("a").store(name);
+        });
+        let a_type_b = b.action("type_b", &[], &[name], |e| {
+            e.text("b").store(name);
+        });
+        let a_offline = b.action("offline", &[], &[online], |e| {
+            e.boolean(false).store(online);
+        });
+        let a_online = b.action("online", &[], &[online], |e| {
+            e.boolean(true).store(online);
+        });
+        let a_refresh = b.action("refresh", &[], &[], |e| {
+            e.refresh(taken);
+        });
+        let a_dismiss = b.action("dismiss", &[], &[], |e| {
+            e.dismiss_with(None);
+        });
+        let a_exit = b.action("leave", &[], &[], |e| {
+            e.exit();
+        });
+        let h_a = b.handler(main, "a", &[], a_type_a, &[]);
+        let h_b = b.handler(main, "b", &[], a_type_b, &[]);
+        let h_off = b.handler(main, "off", &[], a_offline, &[]);
+        let h_on = b.handler(main, "on", &[], a_online, &[]);
+        let h_ref = b.handler(main, "ref", &[], a_refresh, &[]);
+        let h_dismiss = b.handler(main, "dismiss", &[], a_dismiss, &[]);
+        let h_exit = b.handler(main, "exit", &[], a_exit, &[]);
+        b.entry(open, &[]);
+        let provides = Provides::nothing().performing([("check", Place::Server)]);
+        let plan = Plan::load(b.finish(), &provides).unwrap();
+        (plan, check, (d_busy, d_broke, d_fresh, d_shown, d_why), (h_a, h_b, h_off, h_on, h_ref, h_dismiss, h_exit))
+    };
+
+    let policy = ReadRetry {
+        max_attempts: 3,
+        base_ms: 500,
+        max_ms: 1_500,
+    };
+    let (plan, check, (d_busy, d_broke, d_fresh, d_shown, d_why), (h_a, h_b, h_off, h_on, h_ref, h_dismiss, h_exit)) =
+        build_retry_plan(1, Some(policy), "");
+
+    let run_step = |plan: &Plan, record: Record, now: i64, kind: EventKind| -> StepResult {
+        let res = step(
+            plan,
+            record.clone(),
+            View::default(),
+            Event {
+                now: Moment(now),
+                side: Side::Client,
+                plan: plan.name(),
+                generation: record.generation(),
+                kind,
+            },
+        );
+        assert_eq!(Record::load(plan, res.record.save()).as_ref().ok(), Some(&res.record));
+        res
+    };
+    let press_at = |plan: &Plan, record: Record, now: i64, handler: HandlerId| -> StepResult {
+        let instance = record.presented().last().unwrap().instance;
+        run_step(
+            plan,
+            record,
+            now,
+            EventKind::Scene {
+                instance,
+                path: vec![],
+                heard: Heard::Handler(handler),
+                values: vec![],
+            },
+        )
+    };
+
+    // 1. Exact virtual-clock backoff boundaries (+500ms, +1000ms, +1500ms capped) and exhaustion.
+    let rec = Record::new(&plan, RecordId(101)).unwrap();
+    let s0 = run_step(&plan, rec, 1_000, EventKind::Start { entry: EntryId(0), fields: vec![] });
+    let s1 = press_at(&plan, s0.record, 1_000, h_a);
+    let call0 = calls_of(&s1.effects, check)[0].0;
+
+    // Initial failure (Offline) -> schedules retry 1 at 1_000 + 500 = 1_500.
+    let s2 = run_step(&plan, s1.record, 1_000, EventKind::Reply { call: call0, reply: failed(FailureCode::Offline) });
+    assert_eq!(s2.record.reads()[0].retry_attempts, 1);
+    assert_eq!(s2.record.reads()[0].retry_at, Some(Moment(1_500)));
+    assert_eq!(s2.record.reads()[0].out, None);
+    assert_eq!(s2.record.wake(), Some(Moment(1_500)));
+    assert_eq!(s2.record.state().derives()[d_busy.index()], Value::Bool(true));
+    assert_eq!(s2.record.state().derives()[d_broke.index()], Value::Bool(false));
+    assert_eq!(s2.record.state().derives()[d_why.index()], Value::None);
+
+    // 1ms before deadline (1_499): must NOT dispatch yet.
+    let s2b = run_step(&plan, s2.record, 1_499, EventKind::Wake);
+    assert!(calls_of(&s2b.effects, check).is_empty());
+    assert_eq!(s2b.record.reads()[0].retry_at, Some(Moment(1_500)));
+
+    // Exact deadline (1_500): dispatches retry 1 preserving retry_attempts = 1.
+    let s3 = run_step(&plan, s2b.record, 1_500, EventKind::Wake);
+    let call1 = calls_of(&s3.effects, check)[0].0;
+    assert_ne!(call1, call0);
+    assert_eq!(s3.record.reads()[0].retry_attempts, 1);
+    assert_eq!(s3.record.reads()[0].retry_at, None);
+    assert_eq!(s3.record.reads()[0].out, Some(call1));
+
+    // Retry 1 fails (Timeout) -> retry 2 at 1_500 + 1_000 = 2_500.
+    let s4 = run_step(&plan, s3.record, 1_500, EventKind::Reply { call: call1, reply: failed(FailureCode::Timeout) });
+    assert_eq!(s4.record.reads()[0].retry_attempts, 2);
+    assert_eq!(s4.record.reads()[0].retry_at, Some(Moment(2_500)));
+    assert_eq!(s4.record.wake(), Some(Moment(2_500)));
+    let s5 = run_step(&plan, s4.record, 2_500, EventKind::Wake);
+    let call2 = calls_of(&s5.effects, check)[0].0;
+
+    // Retry 2 fails (Error) -> retry 3 capped at max_ms = 1_500 -> 2_500 + 1_500 = 4_000.
+    let s6 = run_step(&plan, s5.record, 2_500, EventKind::Reply { call: call2, reply: failed(FailureCode::Error) });
+    assert_eq!(s6.record.reads()[0].retry_attempts, 3);
+    assert_eq!(s6.record.reads()[0].retry_at, Some(Moment(4_000)));
+    let s7 = run_step(&plan, s6.record, 4_000, EventKind::Wake);
+    let call3 = calls_of(&s7.effects, check)[0].0;
+
+    // Retry 3 fails -> retries exhausted (max_attempts = 3), exposes failure!
+    let s8 = run_step(&plan, s7.record, 4_000, EventKind::Reply { call: call3, reply: failed(FailureCode::Offline) });
+    assert_eq!(s8.record.reads()[0].retry_attempts, 0);
+    assert_eq!(s8.record.reads()[0].retry_at, None);
+    assert_eq!(s8.record.reads()[0].retry_for, None);
+    assert_eq!(s8.record.state().derives()[d_busy.index()], Value::Bool(false));
+    assert_eq!(s8.record.state().derives()[d_broke.index()], Value::Bool(true));
+    assert!(matches!(s8.record.state().derives()[d_why.index()], Value::Some(_)));
+    assert_eq!(s8.record.wake(), None);
+
+    // 2. Terminal failures (`Refused` and `Shape`) fail immediately with 0 retries.
+    for code in [FailureCode::Refused, FailureCode::Shape] {
+        let r = Record::new(&plan, RecordId(102)).unwrap();
+        let r = run_step(&plan, r, 1_000, EventKind::Start { entry: EntryId(0), fields: vec![] }).record;
+        let r_a = press_at(&plan, r, 1_000, h_a);
+        let cid = calls_of(&r_a.effects, check)[0].0;
+        let r_f = run_step(&plan, r_a.record, 1_000, EventKind::Reply { call: cid, reply: failed(code) });
+        assert_eq!(r_f.record.reads()[0].retry_attempts, 0, "terminal {code:?} must not retry");
+        assert_eq!(r_f.record.reads()[0].retry_at, None);
+        assert_eq!(r_f.record.state().derives()[d_broke.index()], Value::Bool(true));
+        assert_eq!(r_f.record.state().derives()[d_busy.index()], Value::Bool(false));
+    }
+
+    // 3. Cancellation on arg change, `when` false, explicit `refresh`, and retained last-good value.
+    let r = Record::new(&plan, RecordId(103)).unwrap();
+    let r = run_step(&plan, r, 1_000, EventKind::Start { entry: EntryId(0), fields: vec![] }).record;
+    let r_a = press_at(&plan, r, 1_000, h_a);
+    let cid = calls_of(&r_a.effects, check)[0].0;
+    // Answer OK first so we have a retained last-good value `free=true`.
+    let r_ok = run_step(&plan, r_a.record, 1_000, EventKind::Reply { call: cid, reply: free(true) });
+    assert_eq!(r_ok.record.state().derives()[d_shown.index()], shown(true));
+    assert_eq!(r_ok.record.state().derives()[d_fresh.index()], Value::Bool(true));
+
+    // Explicit `refresh` -> fails offline -> enters backoff while RETAINING last-good value and staying pending!
+    let r_ref = press_at(&plan, r_ok.record, 2_000, h_ref);
+    let ref_call = calls_of(&r_ref.effects, check)[0].0;
+    let r_wait = run_step(&plan, r_ref.record, 2_000, EventKind::Reply { call: ref_call, reply: failed(FailureCode::Offline) });
+    assert_eq!(r_wait.record.reads()[0].retry_attempts, 1);
+    assert_eq!(r_wait.record.reads()[0].retry_at, Some(Moment(2_500)));
+    assert_eq!(r_wait.record.state().derives()[d_shown.index()], shown(true));
+    assert_eq!(r_wait.record.state().derives()[d_busy.index()], Value::Bool(true));
+    assert_eq!(r_wait.record.state().derives()[d_broke.index()], Value::Bool(false));
+    assert_eq!(r_wait.record.state().derives()[d_why.index()], Value::None);
+
+    // Explicit `refresh` during backoff cancels backoff and immediately dispatches fresh attempt (retry_attempts = 0)!
+    let r_ref2 = press_at(&plan, r_wait.record, 2_100, h_ref);
+    let ref2_call = calls_of(&r_ref2.effects, check)[0].0;
+    assert_eq!(r_ref2.record.reads()[0].retry_attempts, 0);
+    assert_eq!(r_ref2.record.reads()[0].retry_at, None);
+    let r_wait2 = run_step(&plan, r_ref2.record, 2_100, EventKind::Reply { call: ref2_call, reply: failed(FailureCode::Offline) });
+    assert_eq!(r_wait2.record.reads()[0].retry_at, Some(Moment(2_600)));
+
+    // Arg change `a -> b` during backoff cancels retry and dispatches immediately for `b`!
+    let r_b = press_at(&plan, r_wait2.record, 2_200, h_b);
+    let b_call = calls_of(&r_b.effects, check)[0].0;
+    assert_eq!(calls_of(&r_b.effects, check)[0].1, vec![Value::text("b")]);
+    assert_eq!(r_b.record.reads()[0].retry_attempts, 0);
+    assert_eq!(r_b.record.reads()[0].retry_at, None);
+    let r_b_wait = run_step(&plan, r_b.record, 2_200, EventKind::Reply { call: b_call, reply: failed(FailureCode::Offline) });
+    assert_eq!(r_b_wait.record.reads()[0].retry_at, Some(Moment(2_700)));
+
+    // `when` turns false (`online = false`) during backoff -> cancels retry completely.
+    let r_off = press_at(&plan, r_b_wait.record, 2_300, h_off);
+    assert_eq!(r_off.record.reads()[0].retry_attempts, 0);
+    assert_eq!(r_off.record.reads()[0].retry_at, None);
+    assert_eq!(r_off.record.reads()[0].retry_for, None);
+    assert_eq!(r_off.record.wake(), None);
+    // Turning `when` back true starts fresh with retry_attempts = 0.
+    let r_on = press_at(&plan, r_off.record, 2_400, h_on);
+    let on_call = calls_of(&r_on.effects, check)[0].0;
+    assert_eq!(r_on.record.reads()[0].retry_attempts, 0);
+    let r_on_wait = run_step(&plan, r_on.record, 2_400, EventKind::Reply { call: on_call, reply: failed(FailureCode::Offline) });
+
+    // 4. Liveness: dismissing the screen while `retry_at.is_some()` keeps record alive (Step 10),
+    //    while `exit` (teardown) clears retry state cleanly.
+    let r_dismissed = press_at(&plan, r_on_wait.record.clone(), 2_500, h_dismiss);
+    assert!(r_dismissed.record.presented().is_empty());
+    assert!(r_dismissed.record.ended().is_none(), "active retry_at must keep record alive");
+    assert_eq!(r_dismissed.record.wake(), Some(Moment(2_900)));
+
+    let r_ended = press_at(&plan, r_on_wait.record.clone(), 2_500, h_exit);
+    assert!(r_ended.record.ended().is_some());
+    assert!(!r_ended.record.reads()[0].has_retry_state());
+
+    // 5. `Record::load` rejects invalid/forged retry state fail-closed.
+    let mut forged = r_on_wait.record.save();
+    forged.reads[0].retry_at = Some(Moment(2_400)); // <= now (2_400) -> unsettled!
+    assert!(Record::load(&plan, forged).is_err());
+    let mut overlap = r_on_wait.record.save();
+    overlap.reads[0].out = Some(Id { record: RecordId(103), generation: 0, counter: 1 });
+    overlap.reads[0].out_for = Some(Value::Record(vec![Value::text("b")]));
+    assert!(Record::load(&plan, overlap).is_err(), "out && retry_at must be rejected");
+    let mut over_max = r_on_wait.record.save();
+    over_max.reads[0].retry_attempts = 4; // > max_attempts (3)
+    assert!(Record::load(&plan, over_max).is_err());
+
+    // 6. `move_version` adaptation:
+    //    - Preserves retry state when policy still allows `retry_attempts` and args match.
+    let (plan_v2_keep, ..) = build_retry_plan(2, Some(ReadRetry { max_attempts: 3, base_ms: 500, max_ms: 5_000 }), "");
+    let moved_keep = move_record(&plan, &plan_v2_keep, &r_on_wait.record, Moment(2_450)).expect("move preserving retry");
+    assert_eq!(moved_keep.record.reads()[0].retry_attempts, 1);
+    assert_eq!(moved_keep.record.reads()[0].retry_at, Some(Moment(2_900)));
+    assert_eq!(moved_keep.record.wake(), Some(Moment(2_900)));
+
+    //    - Resets retry state when new plan removes `retry=`.
+    let (plan_v2_none, ..) = build_retry_plan(2, None, "");
+    let moved_none = move_record(&plan, &plan_v2_none, &r_on_wait.record, Moment(2_450)).expect("move dropping retry policy");
+    assert!(!moved_none.record.reads()[0].has_retry_state());
+
+    //    - Drops stale retry state when `max_attempts` shrinks below carried `retry_attempts`.
+    let mut rec_at_2 = r_on_wait.record.save();
+    rec_at_2.reads[0].retry_attempts = 2;
+    let rec_at_2 = Record::load(&plan, rec_at_2).unwrap();
+    let (plan_v2_shrink, ..) = build_retry_plan(2, Some(ReadRetry { max_attempts: 1, base_ms: 500, max_ms: 5_000 }), "");
+    let moved_shrink = move_record(&plan, &plan_v2_shrink, &rec_at_2, Moment(2_450)).expect("move shrinking max_attempts");
+    assert!(!moved_shrink.record.reads()[0].has_retry_state());
+
+    //    - Resets retry state when evaluated arguments change under the new plan.
+    let (plan_v2_args, ..) = build_retry_plan(2, Some(policy), "_v2");
+    let moved_args = move_record(&plan, &plan_v2_args, &r_on_wait.record, Moment(2_450)).expect("move with changed read args");
+    assert!(!moved_args.record.reads()[0].has_retry_state());
+}

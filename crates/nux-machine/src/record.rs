@@ -1505,9 +1505,11 @@ impl Record {
     }
 }
 
-/// Whether a record with these mutations and reads awaits a reply.
+/// Whether a record with these mutations and reads awaits a reply or a
+/// scheduled read retry backoff deadline.
 fn awaits(mutations: &[MutationRecord], reads: &[ReadRecord]) -> bool {
-    mutations.iter().any(MutationRecord::pending) || reads.iter().any(|read| read.out.is_some())
+    mutations.iter().any(MutationRecord::pending)
+        || reads.iter().any(|read| read.out.is_some() || read.retry_at.is_some())
 }
 
 /// The size a send's fields count for: as the record holding them would
@@ -1658,7 +1660,7 @@ fn reads_hold(t: &Tables, reads: &[ReadRecord], budget: &mut Budget) -> bool {
     let max_val = budget.max_value_size();
     for (at, record) in reads.iter().enumerate() {
         let read = ReadId(u32::try_from(at).unwrap_or(u32::MAX));
-        let (Some(source), Some(answer)) = (t.read_source(read), t.read_answer(read)) else {
+        let (Some(row), Some(source), Some(answer)) = (t.reads.get(at), t.read_source(read), t.read_answer(read)) else {
             return false;
         };
         let together = record.value.is_some() == record.answers.is_some()
@@ -1666,6 +1668,21 @@ fn reads_hold(t: &Tables, reads: &[ReadRecord], budget: &mut Budget) -> bool {
             && record.out.is_some() == record.out_for.is_some();
         if !together {
             return false;
+        }
+        // Invariant: never overlap an in-flight call with a scheduled retry deadline.
+        if record.out.is_some() && record.retry_at.is_some() {
+            return false;
+        }
+        if record.has_retry_state() {
+            let Some(policy) = row.retry else {
+                return false;
+            };
+            if record.retry_attempts == 0
+                || record.retry_attempts > policy.max_attempts
+                || record.retry_for.is_none()
+            {
+                return false;
+            }
         }
         if let Some(value) = &record.value {
             let Some(measure) = value
@@ -1678,7 +1695,10 @@ fn reads_hold(t: &Tables, reads: &[ReadRecord], budget: &mut Budget) -> bool {
                 return false;
             }
         }
-        for arguments in [&record.answers, &record.failed_for, &record.out_for].into_iter().flatten() {
+        for arguments in [&record.answers, &record.failed_for, &record.out_for, &record.retry_for]
+            .into_iter()
+            .flatten()
+        {
             let Some(measure) = arguments.measure_with(max_val) else {
                 return false;
             };
@@ -1839,7 +1859,7 @@ fn as_made(read: &ReadRecord) -> bool {
         (None, Some(failure)) => failure.code == FailureCode::Shape && read.answers.is_none() && read.failed_for.is_some(),
         (Some(_), Some(_)) => false,
     };
-    left && read.out.is_none() && read.out_for.is_none() && !read.refresh
+    left && read.out.is_none() && read.out_for.is_none() && !read.refresh && !read.has_retry_state()
 }
 
 /// Whether a saved record's lifecycle fields go together: a state some run of
@@ -2000,8 +2020,16 @@ fn lifecycle_holds(saved: &Saved, shows: bool, router: bool) -> bool {
         (true, false, false, true, true, _) => (4 - unshown..=MAX_OPEN_COUNTER).contains(&counter),
         (true, false, false, false, false, true) => (1..=MAX_OPEN_COUNTER).contains(&counter),
         (true, false, false, true, false, true) => (3 - unshown..=MAX_OPEN_COUNTER).contains(&counter),
-        (true, true, false, false, false, false) => idle && saved.held_exposures.is_empty() && (2..=MAX_COUNTER).contains(&counter),
-        (true, true, false, true, false, false) => idle && saved.held_exposures.is_empty() && (4 - unshown..=MAX_COUNTER).contains(&counter),
+        (true, true, false, false, false, false) => {
+            idle && saved.held_exposures.is_empty()
+                && saved.reads.iter().all(|read| !read.has_retry_state())
+                && (2..=MAX_COUNTER).contains(&counter)
+        }
+        (true, true, false, true, false, false) => {
+            idle && saved.held_exposures.is_empty()
+                && saved.reads.iter().all(|read| !read.has_retry_state())
+                && (4 - unshown..=MAX_COUNTER).contains(&counter)
+        }
         _ => false,
     }
 }
@@ -2137,12 +2165,22 @@ pub(crate) fn schedule(
     };
     let later = |m: Option<Moment>| m.filter(|m| *m > env.now);
     let mut wake = earliest(later(state.horizon), later(exit_horizon));
+    let mut reads_quiet = true;
+    for read in &state.reads {
+        if let Some(retry_at) = read.retry_at {
+            if retry_at <= env.now {
+                reads_quiet = false;
+            } else {
+                wake = earliest(wake, Some(retry_at));
+            }
+        }
+    }
     for deadline in owed.deadlines(t, Some(entry), open) {
         wake = earliest(wake, later(deadline));
     }
     Ok(Schedule {
         wake: earliest(wake, tasks::wake_of(env.now, task_horizon, &t.tasks, tasks)),
-        settled: !exits && tasks_quiet,
+        settled: !exits && tasks_quiet && reads_quiet,
     })
 }
 

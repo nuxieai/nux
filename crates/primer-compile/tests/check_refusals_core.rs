@@ -1668,3 +1668,167 @@ test \"covers aliases and nested fields\"
     };
     assert_eq!(state_count.kind, SymbolKind::State);
 }
+
+#[test]
+fn wave_c2a_resource_retry_validation_bounds_and_eligibility_refusals() {
+    use primer_compile::{Header, compile};
+    use primer_plan::ReadRetry;
+
+    const HEADER: Header<'static> = Header {
+        app: "app",
+        experience: "retry-refusals",
+        version: 1,
+    };
+
+    // 1. Valid resource retry compiles and emits `ReadRetry` onto `ReadRow`,
+    //    while `retry` and `backoff` remain contextual identifiers elsewhere.
+    let ok_src = r#"
+shape Catalog
+  count: number
+
+source fetch_catalog(region: string): Catalog  needs server
+
+event client opened()
+
+component App
+  state retry = true
+  state backoff = 1
+  state region = "us"
+  resource catalog = fetch_catalog(region) when retry retry=backoff(3, base=500ms, max=5s) transient
+  resource max_bounds = fetch_catalog(region) retry=backoff(10, base=60s, max=5m)
+  resource min_bounds = fetch_catalog(region) retry=backoff(1, base=1ms, max=1ms)
+  on opened
+    noop
+  action noop
+"#;
+    let plan = compile(&[("main.pr", ok_src)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("expected valid retry resources to compile:\n{}", r.text(&[("main.pr", ok_src)])));
+    assert_eq!(
+        plan.tables().reads[0].retry,
+        Some(ReadRetry { max_attempts: 3, base_ms: 500, max_ms: 5_000 })
+    );
+    assert_eq!(
+        plan.tables().reads[1].retry,
+        Some(ReadRetry { max_attempts: 10, base_ms: 60_000, max_ms: 300_000 })
+    );
+    assert_eq!(
+        plan.tables().reads[2].retry,
+        Some(ReadRetry { max_attempts: 1, base_ms: 1, max_ms: 1 })
+    );
+
+    let refuse_id = |src: &str, expected_id: &str| {
+        let Err(refused) = compile(&[("main.pr", src)], "main", &HEADER) else {
+            panic!("expected `{expected_id}` refusal, but compiled:\n{src}");
+        };
+        assert!(
+            refused.refusals.iter().any(|r| r.id == expected_id),
+            "expected `{expected_id}`, got {:?} for:\n{src}",
+            refused.refusals
+        );
+    };
+
+    // 2. Refuse retry= on mutation.
+    refuse_id(
+        r#"
+shape Receipt
+  ok: boolean
+component App
+  mutation bought: Receipt retry=backoff(3, base=500ms, max=5s)
+"#,
+        "mutation.retry",
+    );
+
+    // 3. Refuse retry= on handed-in resource.
+    refuse_id(
+        r#"
+shape Profile
+  name: string
+resource profile: Profile retry=backoff(3, base=500ms, max=5s) needs server
+component App
+"#,
+        "resource.retry",
+    );
+
+    // 4. Refuse retry= on count(...).
+    refuse_id(
+        r#"
+use count from "nuxie/person"
+component App
+  resource shown = count("offer_shown") retry=backoff(3, base=500ms, max=5s)
+"#,
+        "count.not_asked",
+    );
+
+    // 4b. Refuse retry= on assigned(...).
+    refuse_id(
+        r#"
+use assigned from "nuxie/experiments"
+component App
+  resource arm: enum<"a", "b"> = assigned("exp") retry=backoff(3, base=500ms, max=5s)
+"#,
+        "assigned.not_fixed",
+    );
+
+    // 5. Refuse retry= on publish-time nuxie/media read.
+    refuse_id(
+        r#"
+use picture from "nuxie/media"
+component App
+  resource hero = picture(model="xai/grok-imagine-image-2.0", prompt="quiet lake") retry=backoff(2, base=500ms, max=5s)
+"#,
+        "media.asset_fixed",
+    );
+
+    // 6. Refuse invalid bounds, non-literal args, duplicate args, missing args, unknown strategy.
+    let bad_clauses = [
+        "retry=backoff(0, base=500ms, max=5s)",
+        "retry=backoff(11, base=500ms, max=5s)",
+        "retry=backoff(-1, base=500ms, max=5s)",
+        "retry=backoff(1.5, base=500ms, max=5s)",
+        "retry=backoff(n, base=500ms, max=5s)",
+        "retry=backoff(3, base=0ms, max=5s)",
+        "retry=backoff(3, base=61s, max=5m)",
+        "retry=backoff(3, base=5s, max=4s)",
+        "retry=backoff(3, base=500ms, max=6m)",
+        "retry=backoff(3, base=500ms, base=1s, max=5s)",
+        "retry=backoff(3, base=500ms, max=5s, max=10s)",
+        "retry=backoff(3, base=500ms)",
+        "retry=backoff(3, max=5s)",
+        "retry=backoff(base=500ms, max=5s)",
+        "retry=backoff(3, base=500ms, max=5s, jitter=1s)",
+        "retry=linear(3, base=500ms, max=5s)",
+        "retry=3",
+    ];
+    for clause in bad_clauses {
+        let src = format!(
+            r#"
+shape Catalog
+  count: number
+source fetch_catalog(): Catalog  needs server
+component App
+  state n = 3
+  resource catalog = fetch_catalog() {clause}
+"#
+        );
+        refuse_id(&src, "resource.retry");
+    }
+
+    // 7. Ordering mistakes (`transient` before `retry=`, `retry=` before `when`, duplicate `retry=`).
+    for (clause, expected_id) in [
+        ("transient retry=backoff(3, base=500ms, max=5s)", "syntax.expected"),
+        ("retry=backoff(3, base=500ms, max=5s) when ok", "syntax.expected"),
+        ("retry=backoff(1, base=100ms, max=1s) retry=backoff(2, base=100ms, max=1s)", "syntax.twice"),
+    ] {
+        let src = format!(
+            r#"
+shape Catalog
+  count: number
+source fetch_catalog(): Catalog  needs server
+component App
+  state ok = true
+  resource catalog = fetch_catalog() {clause}
+"#
+        );
+        refuse_id(&src, expected_id);
+    }
+}

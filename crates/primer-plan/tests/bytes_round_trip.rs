@@ -20,7 +20,7 @@ use primer_plan::{
     EngineEventRow, EntryRow, EntrySurface, EnumValueRow, EnvField, EventArgumentRow, ExitRow, ExternRow, FactCall, FactId, FactRef, FactRow,
     FeatureRow, FieldId, FieldRow, Fill, Format, RuleKind, RuleRow, Frequency, HandedRow, HandlerRow, Header, Home, InputRow, Instr, Mode, MutationId,
     MutationRow, Number, ObjectArmRow, ObjectId, On, OwnSlotRow, PLAN_FORMAT_VERSION, PathParamRow, Place, Plan, PlanGoal, PlanKind, PreparedRow,
-    Presentation, PropRow, PropType, Provides, ReadId, ReadRow, RefreshRow, RegionKind, RegionRow, ResourceId, ResourceRow,
+    Presentation, PropRow, PropType, Provides, ReadId, ReadRetry, ReadRow, RefreshRow, RegionKind, RegionRow, ResourceId, ResourceRow,
     RouteId, RoutePropRow, RouteRow, RouteSurface, Router, RouterOp, Rows, Schedule, Shows, SlotFill, SlotId, SlotRow, StackPropRow, StackRouteId,
     StackRouteRow, StrId, Swipe, SwipeControlRow, SwipeDisabled, SwipeSideRow, IslandRow, Tables, TaskRow, TaskSchedule, TypeId,
     TypeKind, Value, VariantFieldRow, VariantId, VariantRow, When, WriteRow, decode_plan, encode_plan,
@@ -583,7 +583,20 @@ fn every_case() -> Tables {
         .collect();
     t.refreshes = vec![RefreshRow { mutation: MutationId(0), read: ReadId(0) }];
     t.reads = vec![
-        ReadRow { name: StrId(0), source: ExternId(2), arguments: code(1, 2, 3), when: Some(code(4, 5, 6)), position: 7, transient: true, answer: None },
+        ReadRow {
+            name: StrId(0),
+            source: ExternId(2),
+            arguments: code(1, 2, 3),
+            when: Some(code(4, 5, 6)),
+            position: 7,
+            transient: true,
+            answer: None,
+            retry: Some(ReadRetry {
+                max_attempts: 3,
+                base_ms: 500,
+                max_ms: 5_000,
+            }),
+        },
         ReadRow {
             name: StrId(1),
             source: ExternId(2),
@@ -592,6 +605,7 @@ fn every_case() -> Tables {
             position: u32::MAX,
             transient: false,
             answer: Some(TypeId(6)),
+            retry: None,
         },
     ];
     t.prepared = vec![PreparedRow { read: ReadId(1) }];

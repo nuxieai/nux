@@ -303,11 +303,39 @@ impl Cursor {
         self.mark_at(ahead, mark)
     }
 
-    /// Whether the mark `mark` is any token from `ahead` tokens on to the
-    /// end of the text.
-    pub fn mark_later(&self, ahead: usize, mark: &str) -> bool {
+    /// Whether a top-level `=` appears from `ahead` tokens onward (after the
+    /// type of `resource name: Type = call(...)`) rather than belonging to a
+    /// `retry=` clause on a handed-in resource (`resource name: Type retry=...`).
+    pub fn asked_equals_after_type(&self, ahead: usize) -> bool {
         let from = self.index.saturating_add(ahead);
-        self.tokens.get(from..).is_some_and(|rest| rest.iter().any(|placed| matches!(&placed.token, Token::Mark(found) if *found == mark)))
+        let Some(rest) = self.tokens.get(from..) else {
+            return false;
+        };
+        let mut depth: usize = 0;
+        for (offset, placed) in rest.iter().enumerate() {
+            match &placed.token {
+                Token::Mark(mark) if *mark == words::OPEN || *mark == words::OPEN_LIST || *mark == words::ENUM_OPEN => {
+                    depth = depth.saturating_add(1);
+                }
+                Token::Mark(mark) if *mark == words::CLOSE || *mark == words::CLOSE_LIST || *mark == words::ENUM_CLOSE => {
+                    depth = depth.saturating_sub(1);
+                }
+                Token::Mark(mark) if depth == 0 && *mark == words::EQUALS => {
+                    let preceded_by_retry_clause = offset > 1
+                        && matches!(
+                            rest.get(offset.saturating_sub(1)).map(|t| &t.token),
+                            Some(Token::Name(name)) if name == words::RETRY
+                        )
+                        && !matches!(
+                            rest.get(offset.saturating_sub(2)).map(|t| &t.token),
+                            Some(Token::Mark(m)) if *m == words::DOT
+                        );
+                    return !preceded_by_retry_clause;
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Whether the `match` next takes its cases in braces: a `{` follows

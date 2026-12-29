@@ -348,4 +348,14 @@ impl FailureCode {
             FailureCode::Error => "error",
         }
     }
+
+    /// Whether this transport/runtime failure code is eligible for declarative
+    /// resource retry (`retry=backoff(...)`). `Refused` and `Shape` are always
+    /// terminal (0 retries).
+    pub const fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            FailureCode::Offline | FailureCode::Timeout | FailureCode::Error
+        )
+    }
 }

@@ -1315,6 +1315,14 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         if let Some(answer) = r.answer {
             w.su(" answer=t", answer.0);
         }
+        // Written only for a read with a retry policy, so a plan with none
+        // keeps its name.
+        if let Some(retry) = r.retry {
+            w.su(" retry=backoff(", u32::from(retry.max_attempts));
+            w.si(",base=", retry.base_ms);
+            w.si(",max=", retry.max_ms);
+            w.s(")");
+        }
         w.nl()?;
     }
     for (i, p) in t.prepared.iter().enumerate() {

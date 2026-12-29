@@ -4553,6 +4553,7 @@ impl<'a> Checker<'a> {
                                 (&resource.name, Item::Broken)
                             } else {
                                 self.transient_handed_in(file, resource);
+                                self.retry_handed_in(file, resource);
                                 self.persist_not_state(file, &resource.persist, ids::PERSIST_RESOURCE, &resource.name.text);
                                 let id = self.resources.len();
                                 self.resources.push(ResourceInfo { file, syntax: resource, side, ty: None, needs: None });
@@ -4943,6 +4944,19 @@ impl<'a> Checker<'a> {
         if let Some(at) = resource.transient {
             let message = format!("`{}` is handed in by a host, not asked of a source, so `{}` keeps nothing", resource.name.text, words::TRANSIENT);
             self.refuse(file, at, ids::TRANSIENT_HANDED_IN, message, ids::TRANSIENT_HANDED_IN.remedy());
+        }
+    }
+
+    /// `retry=` on a resource a host hands in, which is never asked
+    /// (`resource.retry`).
+    fn retry_handed_in(&mut self, file: usize, resource: &syn::Resource) {
+        if let Some(retry) = &resource.retry {
+            let message = format!(
+                "`{}` is handed in by a host, not asked of a source, so `{}=` cannot retry it",
+                resource.name.text,
+                words::RETRY
+            );
+            self.refuse(file, retry.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
         }
     }
 
@@ -7054,6 +7068,15 @@ impl<'a> Checker<'a> {
                 poison()
             };
             let mode = mutation.mode.map(|mode| mode.mode);
+            if let Some(retry) = &mutation.retry {
+                let message = format!(
+                    "`{}` is a `{}` and may cause side effects, so `{}=` is not allowed here",
+                    mutation.name.text,
+                    words::MUTATION,
+                    words::RETRY
+                );
+                self.refuse(file, retry.span, ids::MUTATION_RETRY, message, ids::MUTATION_RETRY.remedy());
+            }
             let (then, then_takes_value) = match mutation.then.as_ref().and_then(|then| self.mutation_then(component, mutation, &ty, then)) {
                 Some((action, takes_value)) => (Some(action), takes_value),
                 None => (None, false),
@@ -8732,11 +8755,17 @@ impl<'a> Checker<'a> {
                 self.count_read_body(cx.file(), asked, arguments);
             }
         }
+        let assigned = source.is_some_and(|source| self.is_assigned(source));
         if let (Some(source), Some(arguments)) = (source, &bound)
-            && self.is_assigned(source)
+            && assigned
         {
             self.assigned_read_body(cx.file(), source, asked, &ty, arguments);
         }
+        let retry = if count || assigned {
+            None
+        } else {
+            asked.retry.as_deref().and_then(|clause| self.check_read_retry(cx.file(), clause))
+        };
         let decl = match (source, bound) {
             (Some(source), Some(arguments)) => {
                 Some(out::ReadDecl {
@@ -8748,6 +8777,7 @@ impl<'a> Checker<'a> {
                     when,
                     server: cx.server,
                     transient: asked.transient.is_some(),
+                    retry,
                     prepared: false,
                     count,
                     media_asset: None,
@@ -8807,6 +8837,197 @@ impl<'a> Checker<'a> {
             let fix = Remedy::here(Written::CountTransient, "Remove `transient`: what her device keeps of a count is its own tracks.");
             self.refuse(file, at, ids::COUNT_NOT_ASKED, message, fix);
         }
+        if let Some(retry) = &asked.retry {
+            let message = format!("`{}=` retries a source ask, and a count is never asked", words::RETRY);
+            self.refuse(file, retry.span, ids::COUNT_NOT_ASKED, message, ids::COUNT_NOT_ASKED.remedy());
+        }
+    }
+
+    /// Validates `retry=backoff(<attempts>, base=<duration>, max=<duration>)`
+    /// with fixed literal bounds (`1..=10`, `1ms <= base <= 60s`,
+    /// `base <= max <= 5m`).
+    fn check_read_retry(&mut self, file: usize, clause: &'a syn::RetryClause) -> Option<primer_plan::ReadRetry> {
+        use primer_plan::limits::{
+            MAX_RETRY_ATTEMPTS, MAX_RETRY_BASE_MS, MAX_RETRY_MAX_MS, MIN_RETRY_ATTEMPTS, MIN_RETRY_BASE_MS,
+        };
+
+        let syn::ExprKind::Call { name, arguments } = &clause.policy.kind else {
+            let message = format!(
+                "expected `{}=backoff(<attempts>, base=<duration>, max=<duration>)`",
+                words::RETRY
+            );
+            self.refuse(file, clause.policy.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+            return None;
+        };
+        if name.text != words::BACKOFF {
+            let message = format!(
+                "unknown retry strategy `{}`; expected `{}(<attempts>, base=<duration>, max=<duration>)`",
+                name.text,
+                words::BACKOFF
+            );
+            self.refuse(file, name.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+            return None;
+        }
+
+        let duration_to_ms = |count: u32, unit: syn::Unit| -> i64 {
+            let factor: i64 = match unit {
+                syn::Unit::Milliseconds => 1,
+                syn::Unit::Seconds => 1_000,
+                syn::Unit::Minutes => 60_000,
+                syn::Unit::Hours => 3_600_000,
+                syn::Unit::Days => 86_400_000,
+            };
+            i64::from(count).saturating_mul(factor)
+        };
+
+        let mut attempts: Option<u8> = None;
+        let mut base: Option<(Span, i64)> = None;
+        let mut max: Option<(Span, i64)> = None;
+        let mut had_error = false;
+
+        for arg in self.meter.each(arguments.iter()) {
+            if let Some(spread) = arg.spread {
+                let message = format!("spread syntax is not allowed inside `{}(...)`", words::BACKOFF);
+                self.refuse(file, spread, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                had_error = true;
+                continue;
+            }
+            match &arg.name {
+                None => {
+                    if attempts.is_some() {
+                        let message = format!(
+                            "`{}(...)` takes one positional attempt count followed by `base=` and `max=`",
+                            words::BACKOFF
+                        );
+                        self.refuse(file, arg.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                        had_error = true;
+                        continue;
+                    }
+                    match &arg.value.kind {
+                        syn::ExprKind::Number(n) if n.is_finite() && n.fract() == 0.0 => {
+                            if *n >= f64::from(MIN_RETRY_ATTEMPTS) && *n <= f64::from(MAX_RETRY_ATTEMPTS) {
+                                attempts = Some(*n as u8);
+                            } else {
+                                let message = format!(
+                                    "retry attempts must be an integer literal from {MIN_RETRY_ATTEMPTS} to {MAX_RETRY_ATTEMPTS}"
+                                );
+                                self.refuse(file, arg.value.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                                had_error = true;
+                            }
+                        }
+                        syn::ExprKind::Negative(inner) if matches!(inner.kind, syn::ExprKind::Number(_)) => {
+                            let message = format!(
+                                "retry attempts must be an integer literal from {MIN_RETRY_ATTEMPTS} to {MAX_RETRY_ATTEMPTS}"
+                            );
+                            self.refuse(file, arg.value.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                            had_error = true;
+                        }
+                        _ => {
+                            let message = format!(
+                                "retry attempts in `{}(...)` must be an integer literal from {MIN_RETRY_ATTEMPTS} to {MAX_RETRY_ATTEMPTS}",
+                                words::BACKOFF
+                            );
+                            self.refuse(file, arg.value.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                            had_error = true;
+                        }
+                    }
+                }
+                Some(named) if named.text == "base" => {
+                    if base.is_some() {
+                        let message = format!("`base=` is written more than once in `{}(...)`", words::BACKOFF);
+                        self.refuse(file, arg.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                        had_error = true;
+                        continue;
+                    }
+                    match &arg.value.kind {
+                        syn::ExprKind::Duration { count, unit } => {
+                            let ms = duration_to_ms(*count, *unit);
+                            if (MIN_RETRY_BASE_MS..=MAX_RETRY_BASE_MS).contains(&ms) {
+                                base = Some((arg.value.span, ms));
+                            } else {
+                                let message = "`base=` must be a duration literal between `1ms` and `60s`".to_owned();
+                                self.refuse(file, arg.value.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                                had_error = true;
+                            }
+                        }
+                        _ => {
+                            let message = "`base=` must be a duration literal between `1ms` and `60s`".to_owned();
+                            self.refuse(file, arg.value.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                            had_error = true;
+                        }
+                    }
+                }
+                Some(named) if named.text == "max" => {
+                    if max.is_some() {
+                        let message = format!("`max=` is written more than once in `{}(...)`", words::BACKOFF);
+                        self.refuse(file, arg.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                        had_error = true;
+                        continue;
+                    }
+                    match &arg.value.kind {
+                        syn::ExprKind::Duration { count, unit } => {
+                            let ms = duration_to_ms(*count, *unit);
+                            if (MIN_RETRY_BASE_MS..=MAX_RETRY_MAX_MS).contains(&ms) {
+                                max = Some((arg.value.span, ms));
+                            } else {
+                                let message = "`max=` must be a duration literal between `base` and `5m`".to_owned();
+                                self.refuse(file, arg.value.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                                had_error = true;
+                            }
+                        }
+                        _ => {
+                            let message = "`max=` must be a duration literal between `base` and `5m`".to_owned();
+                            self.refuse(file, arg.value.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                            had_error = true;
+                        }
+                    }
+                }
+                Some(named) => {
+                    let message = format!(
+                        "unknown argument `{}` in `{}(...)`; expected `{}(<attempts>, base=<duration>, max=<duration>)`",
+                        named.text,
+                        words::BACKOFF,
+                        words::BACKOFF
+                    );
+                    self.refuse(file, arg.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                    had_error = true;
+                }
+            }
+        }
+
+        if had_error {
+            return None;
+        }
+        let (Some(max_attempts), Some((_, base_ms)), Some((max_span, max_ms))) = (attempts, base, max) else {
+            let missing = match (attempts.is_none(), base.is_none(), max.is_none()) {
+                (true, true, true) => "attempts, `base=`, `max=`",
+                (true, true, false) => "attempts, `base=`",
+                (true, false, true) => "attempts, `max=`",
+                (true, false, false) => "attempts",
+                (false, true, true) => "`base=`, `max=`",
+                (false, true, false) => "`base=`",
+                (false, false, true) => "`max=`",
+                (false, false, false) => "",
+            };
+            let message = format!(
+                "`{}(...)` is missing {}; write `{}(<attempts>, base=<duration>, max=<duration>)`",
+                words::BACKOFF,
+                missing,
+                words::BACKOFF
+            );
+            self.refuse(file, clause.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+            return None;
+        };
+        if max_ms < base_ms {
+            let message = "`max=` must be greater than or equal to `base=`".to_owned();
+            self.refuse(file, max_span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+            return None;
+        }
+        Some(primer_plan::ReadRetry {
+            max_attempts,
+            base_ms,
+            max_ms,
+        })
     }
 
     /// Checks a read of `nuxie/experiments`'s `assigned`: fixed literal
@@ -8823,6 +9044,13 @@ impl<'a> Checker<'a> {
                 words::WHEN
             );
             self.refuse(file, when.span, ids::ASSIGNED_NOT_FIXED, message, ids::ASSIGNED_NOT_FIXED.remedy());
+        }
+        if let Some(retry) = &asked.retry {
+            let message = format!(
+                "`{}=` retries a live source ask, but `assigned` is prepared ahead of time from the person's experiment assignment",
+                words::RETRY
+            );
+            self.refuse(file, retry.span, ids::ASSIGNED_NOT_FIXED, message, ids::ASSIGNED_NOT_FIXED.remedy());
         }
         let Some(info) = self.externs.get(source) else { return };
         let [name_param, split_param, holdout_param] =

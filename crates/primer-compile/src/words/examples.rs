@@ -1646,7 +1646,7 @@ component Codes
   mutation previewed: Redeemed  latest
   state applied = false  persist
   state code = \"SPRING\"
-  resource open_code = available(code=Code(text=code))  when code != \"\"  transient
+  resource open_code = available(code=Code(text=code))  when code != \"\"  retry=backoff(3, base=500ms, max=5s)  transient
   derive code_open = current(open_code) and open_code.valid
   resource seats: number = seats_left(code=code)
   derive few_seats = seats < 3
