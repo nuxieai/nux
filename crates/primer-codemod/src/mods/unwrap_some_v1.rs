@@ -304,14 +304,32 @@ pub fn unwrap_some_folder(
 
 /// Converts compiler-verified [`RedundantSome`] spans for one file into
 /// surgical, non-overlapping wrapper edits (handling nested `some(...)`,
-/// parenthesized inner expressions like `some((x).field)`, comments, and
-/// operator-precedence safety).
+/// multiline indented arguments like `some(\n  [...]\n)`, parenthesized inner
+/// expressions like `some((x).field)`, comments, and operator-precedence safety).
 pub(crate) fn build_file_edits(source: &str, items: &[&RedundantSome]) -> Vec<FileEdit> {
+    // Track byte ranges of multiline `some(...)` calls that emit interior line
+    // dedent edits during this pass; any nested `some(...)` inside such a range
+    // is deferred to the next convergence pass so dedent edits never overlap.
+    let mut deferred_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut resolved: Vec<(&RedundantSome, usize, usize)> = items
+        .iter()
+        .filter_map(|item| {
+            let (s, e) = byte_range(source, item.call_span)?;
+            Some((*item, s, e))
+        })
+        .collect();
+    // Process outermost spans first so a multiline outer wrapper claims its
+    // interior before any nested inner wrapper inside it.
+    resolved.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+
     let mut edits = Vec::new();
-    for item in items {
-        let Some((call_start, call_end)) = byte_range(source, item.call_span) else {
+    for (item, call_start, call_end) in resolved {
+        if deferred_ranges
+            .iter()
+            .any(|&(outer_start, outer_end)| call_start >= outer_start && call_end <= outer_end)
+        {
             continue;
-        };
+        }
         let Some(call_slice) = source.get(call_start..call_end) else {
             continue;
         };
@@ -353,7 +371,30 @@ pub(crate) fn build_file_edits(source: &str, items: &[&RedundantSome]) -> Vec<Fi
                 before_has || after_has
             });
 
-        if item.needs_parens || wrapper_has_comment {
+        let lead_ws = arg_raw.len().saturating_sub(arg_raw.trim_start().len());
+        let trail_ws = arg_raw.len().saturating_sub(arg_raw.trim_end().len());
+        let prefix_end_rel = after_open.saturating_add(lead_ws);
+        let suffix_start_rel = before_close.saturating_sub(trail_ws);
+        if prefix_end_rel > suffix_start_rel {
+            continue;
+        }
+        let leading_slice = arg_raw.get(..lead_ws).unwrap_or("");
+        let inner_trimmed = call_slice.get(prefix_end_rel..suffix_start_rel).unwrap_or("");
+        let multiline_wrapper = leading_slice.contains('\n') && inner_trimmed.contains('\n');
+
+        let dedent_edits = if !item.needs_parens && !wrapper_has_comment && multiline_wrapper {
+            plan_multiline_dedent_edits(
+                source,
+                call_start,
+                item.call_span.start,
+                prefix_end_rel,
+                suffix_start_rel,
+            )
+        } else {
+            Some(Vec::new())
+        };
+
+        if item.needs_parens || wrapper_has_comment || dedent_edits.is_none() {
             // Delete only `some` (and any spaces before `(`), keeping `(...)` intact.
             let open_pos = advance_pos(source, call_start, item.call_span.start, open_paren_rel);
             edits.push(
@@ -361,15 +402,9 @@ pub(crate) fn build_file_edits(source: &str, items: &[&RedundantSome]) -> Vec<Fi
                     .with_label("unwrap-some-v1"),
             );
         } else {
-            // Surgical prefix + suffix deletion leaves the inner argument bytes untouched,
-            // so nested `some(...)` calls inside `arg_raw` never overlap!
-            let lead_ws = arg_raw.len().saturating_sub(arg_raw.trim_start().len());
-            let trail_ws = arg_raw.len().saturating_sub(arg_raw.trim_end().len());
-            let prefix_end_rel = after_open.saturating_add(lead_ws);
-            let suffix_start_rel = before_close.saturating_sub(trail_ws);
-            if prefix_end_rel > suffix_start_rel {
-                continue;
-            }
+            // Surgical prefix + suffix deletion leaves the inner argument bytes untouched
+            // (and dedents interior lines for multiline wrappers while deferring nested
+            // `some(...)` calls inside this span to the next convergence pass).
             let prefix_end_pos =
                 advance_pos(source, call_start, item.call_span.start, prefix_end_rel);
             let suffix_start_pos =
@@ -378,6 +413,12 @@ pub(crate) fn build_file_edits(source: &str, items: &[&RedundantSome]) -> Vec<Fi
                 FileEdit::new(Span::new(item.call_span.start, prefix_end_pos), "")
                     .with_label("unwrap-some-v1"),
             );
+            if let Some(interior) = dedent_edits {
+                if !interior.is_empty() {
+                    deferred_ranges.push((call_start, call_end));
+                    edits.extend(interior);
+                }
+            }
             edits.push(
                 FileEdit::new(Span::new(suffix_start_pos, item.call_span.end), "")
                     .with_label("unwrap-some-v1"),
@@ -385,6 +426,86 @@ pub(crate) fn build_file_edits(source: &str, items: &[&RedundantSome]) -> Vec<Fi
         }
     }
     edits
+}
+
+/// Plans non-overlapping leading-space dedent edits for every subsequent line
+/// of a multiline `some(\n  <expr>\n)` argument so removing the outer wrapper
+/// preserves Primer's strict 2-space indentation. Returns `None` (falling back
+/// to keeping parentheses) when dedenting is not provably safe (e.g. template
+/// strings that may span lines, zero indent delta, or a line indented less than
+/// the wrapper delta).
+fn plan_multiline_dedent_edits(
+    source: &str,
+    call_start: usize,
+    call_start_pos: Pos,
+    inner_start_rel: usize,
+    inner_end_rel: usize,
+) -> Option<Vec<FileEdit>> {
+    let inner_abs_start = call_start.checked_add(inner_start_rel)?;
+    let inner_abs_end = call_start.checked_add(inner_end_rel)?;
+    let inner = source.get(inner_abs_start..inner_abs_end)?;
+    if inner.contains('`') {
+        return None;
+    }
+
+    let outer_line_start = source.get(..call_start)?.rfind('\n').map_or(0, |i| i.saturating_add(1));
+    let outer_line = source.get(outer_line_start..call_start)?;
+    let outer_indent = outer_line.bytes().take_while(|&b| b == b' ').count();
+
+    let inner_first_line_start =
+        source.get(..inner_abs_start)?.rfind('\n').map_or(0, |i| i.saturating_add(1));
+    let inner_prefix = source.get(inner_first_line_start..inner_abs_start)?;
+    if !inner_prefix.bytes().all(|b| b == b' ') {
+        return None;
+    }
+    let inner_indent = inner_prefix.len();
+    let delta = inner_indent.checked_sub(outer_indent)?;
+    if delta == 0 {
+        return None;
+    }
+
+    let mut interior_edits = Vec::new();
+    let mut rel = inner_start_rel;
+    let bytes = source.as_bytes();
+    while rel < inner_end_rel {
+        let Some(nl_offset) = source.get(call_start.saturating_add(rel)..inner_abs_end)?.find('\n') else {
+            break;
+        };
+        let line_start_rel = rel.saturating_add(nl_offset).saturating_add(1);
+        rel = line_start_rel;
+        if line_start_rel >= inner_end_rel {
+            break;
+        }
+        let abs_line_start = call_start.saturating_add(line_start_rel);
+        let line_end_abs = source
+            .get(abs_line_start..inner_abs_end)?
+            .find('\n')
+            .map_or(inner_abs_end, |off| abs_line_start.saturating_add(off));
+        let line = source.get(abs_line_start..line_end_abs)?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let spaces = line.bytes().take_while(|&b| b == b' ').count();
+        if spaces < delta {
+            return None;
+        }
+        let start_pos = advance_pos(source, call_start, call_start_pos, line_start_rel);
+        let end_pos = advance_pos(
+            source,
+            call_start,
+            call_start_pos,
+            line_start_rel.saturating_add(delta),
+        );
+        // Guard against unexpected non-space bytes.
+        if bytes
+            .get(abs_line_start..abs_line_start.saturating_add(delta))
+            .is_none_or(|s| !s.iter().all(|&b| b == b' '))
+        {
+            return None;
+        }
+        interior_edits.push(FileEdit::new(Span::new(start_pos, end_pos), "").with_label("unwrap-some-v1"));
+    }
+    Some(interior_edits)
 }
 
 /// Advances a 1-based Primer [`Pos`] starting at `base_byte` by `rel_bytes`
@@ -625,5 +746,64 @@ component App
             "{}",
             deep_report.files[0].after
         );
+    }
+
+    #[test]
+    fn unwrap_some_dedents_multiline_list_and_nested_multiline_wrappers() {
+        let src = "\
+shape Choice
+  id: string
+  label: option<string>
+
+shape TableColumn
+  id: string
+  choices: option<Choice[]>
+
+component App
+  derive col = TableColumn(
+    id=\"status\",
+    choices=some(
+      [
+        Choice(id=\"active\", label=some(\"In it now\")),
+        Choice(id=\"done\", label=some(\"Done\"))
+      ]
+    )
+  )
+  state nested: option<option<string[]>[]> = some(
+    [
+      some(
+        [
+          \"a\",
+          \"b\"
+        ]
+      )
+    ]
+  )
+";
+        let files = vec![("main.pr".to_owned(), src.to_owned())];
+        let report = unwrap_some_folder(&files, "main", CheckOptions::default(), true, false)
+            .unwrap_or_else(|e| panic!("multiline unwrap failed: {e}"));
+        assert_eq!(report.files.len(), 1);
+        let after = &report.files[0].after;
+        assert!(
+            after.contains(
+                "    choices=[\n      Choice(id=\"active\", label=\"In it now\"),\n      Choice(id=\"done\", label=\"Done\")\n    ]"
+            ),
+            "{after}"
+        );
+        assert!(
+            after.contains("  state nested: option<option<string[]>[]> = [\n    [\n      \"a\",\n      \"b\"\n    ]\n  ]"),
+            "{after}"
+        );
+
+        let report2 = unwrap_some_folder(
+            &[("main.pr".to_owned(), after.clone())],
+            "main",
+            CheckOptions::default(),
+            true,
+            false,
+        )
+        .expect("idempotent second pass");
+        assert!(report2.files.is_empty(), "{report2:?}");
     }
 }
