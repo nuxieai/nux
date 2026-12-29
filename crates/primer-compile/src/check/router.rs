@@ -1311,7 +1311,14 @@ impl<'a> Checker<'a> {
     /// no row for.
     pub(super) fn route_named(&mut self, file: usize, name: &str, at: Span) -> Option<usize> {
         let found = self.table.as_ref().and_then(|table| table.by_name.get(name).copied());
-        if found.is_none() {
+        if let Some(route_idx) = found {
+            self.record_quoted_ref(
+                file,
+                at,
+                crate::refs::SymbolId::Route { component: ComponentId(self.root), index: route_idx },
+                crate::refs::RefKind::RouteRef,
+            );
+        } else {
             self.path_unknown(file, name, at);
         }
         found
@@ -1496,6 +1503,7 @@ impl<'a> Checker<'a> {
         let Some(info) = self.components.get(root) else { return };
         let file = info.file;
         let root_syntax: &'a syn::Component = info.syntax;
+        self.meter.note_span(file, root_syntax.span);
         let root_name = &root_syntax.name;
         // An author's own `stack` in reach of the root is what `stack(…)`
         // calls there: no `for` of the root's view is then over the stack.

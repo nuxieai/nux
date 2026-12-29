@@ -1167,3 +1167,23 @@ fn a_long_pattern_above_many_parts_is_paid_for_each_part() {
     let out = refusals.iter().find(|refusal| refusal.id == "limit.work").expect("limit.work");
     assert!(out.message.contains("the `circle` on line"), "{}", out.message);
 }
+
+#[test]
+fn limit_work_reports_active_span_stage_phase_and_top_phases() {
+    use primer_compile::syntax::{Pos, Span};
+    let uses: String = (0..8192).map(|_| "      box class=(open ? A : B)\n".to_string()).collect();
+    let source = format!("{}{}{}", long_length("A", 8192), long_length("B", 8192), presenting("", &uses));
+    let (result, work) = within_budget(main_only(source));
+    assert!(work.exhausted(), "{work:?}");
+    let refusals = result.expect_err("work exhausted").refusals;
+    let out = refusals.iter().find(|r| r.id == "limit.work").expect("limit.work");
+    assert_ne!(
+        out.at,
+        Span::new(Pos::new(1, 1), Pos::new(1, 1)),
+        "expected exact active span rather than whole-file 1:1: {out:#?}"
+    );
+    assert!(out.message.contains("checking"), "expected stage: {}", out.message);
+    assert!(out.message.contains("phase `"), "expected active phase: {}", out.message);
+    assert!(out.message.contains("work units allowed"), "expected spent vs budget: {}", out.message);
+    assert!(out.message.contains("top phases:"), "expected top-spending phases: {}", out.message);
+}

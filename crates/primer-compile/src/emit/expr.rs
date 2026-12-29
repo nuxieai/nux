@@ -56,6 +56,7 @@ impl<'p> Emit<'p> {
 
     /// The value of `expr`, of its own type.
     pub(super) fn expr(&mut self, code: &mut Code<'p>, cx: &Cx<'p>, expr: &'p Expr) -> Gen {
+        self.meter.note_span(cx.file.0, expr.span);
         if self.hoisting == 0 && self.views_name {
             return self.hoisted(code, cx, expr);
         }
@@ -209,13 +210,15 @@ impl<'p> Emit<'p> {
                 );
                 self.refuse_here(ids::PLAN_NO_INSTRUCTION, message, ids::PLAN_NO_INSTRUCTION.remedy())
             }
-            Untyped::PerRun { kind, what, most } => {
+            Untyped::PerRun { kind, what, observed, most } => {
                 // Where the action being written says it: an action run on
                 // a line is blamed on that line, not on its own lines.
                 if let Some(line) = self.line {
                     self.at = line;
                 }
-                let message = format!("one run of this action can make more than {most} {what}, and one run makes at most {most}");
+                let message = format!(
+                    "one run of this action can make {observed} {what}, and one run makes at most {most}"
+                );
                 self.refuse_here(kind, message, kind.remedy())
             }
             Untyped::Time { combined: true } => {

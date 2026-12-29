@@ -216,7 +216,7 @@ use primer_plan::{
     Provides, SceneNames, SlotId, StrId, Table, Tables, TaskId, TaskSchedule,
 };
 
-use crate::check::meter::{self, Meter, Work};
+use crate::check::meter::{self, Meter, Work, WorkPhase};
 use crate::hashed::HashMap;
 use crate::checked::{
     ActionDecl, Argument, AttributeDecl, Checked, ComponentDecl, Content, DeriveDecl, ElementDecl, Expr, FieldDecl, FileId, Fill, Frequency, InputDecl,
@@ -1806,12 +1806,14 @@ fn preview_values(program: &Checked, header: &Header<'_>) -> Result<Vec<Vec<(usi
     };
     let builder = core::mem::replace(&mut emit.b, Builder::new("", "", 0));
     let tables = builder.finish();
+    let table_summary = PlanTableSummary::from_tables(&tables, emit.meter);
     let plan = match Plan::load_for_budget(tables, &Provides::nothing(), program.budget) {
         Ok(plan) => plan,
         Err(LoadError::Malformed(malformed)) if past(malformed.problem).is_some() => {
             let first = program.previews.first().map_or((FileId(0), Span::new(Pos::new(1, 1), Pos::new(1, 1))), |p| (p.file, p.span));
             emit.at = first;
-            let message = too_large(&malformed, past(malformed.problem).unwrap_or_default());
+            let limits = primer_plan::PlanLimits::for_budget(program.budget);
+            let message = too_large(&malformed, past(malformed.problem).unwrap_or_default(), limits, Some(&table_summary), None);
             let _ = emit.refuse_here(ids::LIMIT_PLAN, message, ids::LIMIT_PLAN.remedy());
             return Err(emit.refusals_found());
         }
@@ -1862,6 +1864,8 @@ pub(super) fn emit_recording_artboard(
     let Some(recording_component) = program.components.get(comp_index) else {
         return Ok(recording::RecordingArtboard::default());
     };
+    let _phase = meter.enter_phase(WorkPhase::EmitRecordings);
+    let _scope = meter.enter_span(recording_component.file.0, recording_component.span);
     // Charge the program-sized tables that `Emit::new` and this function
     // allocate per recording before allocating them, so many recordings in one
     // compile cannot multiply unmetered setup work.
@@ -1951,8 +1955,9 @@ pub(super) fn emit_recording_artboard(
     }
     let provides = emit.provides(&tables);
     let limits = primer_plan::PlanLimits::for_budget(program.budget);
+    let table_summary = PlanTableSummary::from_tables(&tables, emit.meter);
     let loaded = nux_machine::load_plan_with_limits(tables, &provides, limits)
-        .map_err(|error| emit.load_refused(&error))?;
+        .map_err(|error| emit.load_refused(&error, Some(&table_summary)))?;
     let plan = primer_plan::encode_plan(loaded.tables()).map_err(|error| {
         let _ = emit.faulted(None, &format!("a recording artboard's plan could not be encoded: {error}"));
         emit.refusals_found()
@@ -1972,13 +1977,22 @@ pub(super) fn emit_recording_artboard(
 
 pub(super) fn out_of_work(program: &Checked, meter: &Meter) -> Refused {
     let root_file = program.components.get(program.root.0).map_or(FileId(0), |root| root.file);
-    let path = program.files.get(root_file.0).map_or("", |file| file.path.as_str());
+    let (file_idx, at) = match meter.exhausted_scope() {
+        Some(scope) if program.files.get(scope.file).is_some() => (scope.file, scope.span),
+        _ => (root_file.0, WHOLE_FILE),
+    };
+    let path = program.files.get(file_idx).map_or("", |file| file.path.as_str());
+    let work = meter.work();
+    let phase = meter.exhausted_phase().label();
+    let top = meter.top_phases_summary(3);
+    let breakdown = if top.is_empty() { String::new() } else { format!(" (top phases: {top})") };
     let message = format!(
-        "writing this program's plan needs more than the {} units of work its {} bytes give it: a plan's builder looks each name up in all the names before it, so very many names, rows or values cost more than the program's size allows",
-        meter.work().budget,
+        "writing this program's plan ran out of work in phase `{phase}` ({} of {} work units allowed for {} bytes{breakdown}): a plan's builder looks each name up in all the names before it, so very many names, rows or values cost more than the program's size allows",
+        work.spent,
+        work.budget,
         program.bytes
     );
-    Refused { ran_out: true, ..ids::alone(ids::LIMIT_WORK, path, WHOLE_FILE, message, ids::LIMIT_WORK.remedy(), Stage::Writing) }
+    Refused { ran_out: true, ..ids::alone(ids::LIMIT_WORK, path, at, message, ids::LIMIT_WORK.remedy(), Stage::Writing) }
 }
 
 impl<'p> Emit<'p> {
@@ -2635,22 +2649,23 @@ impl<'p> Emit<'p> {
             let _ = self.refuse_here(ids::ROOT_PROPS, "the program's root is presented by nothing, so nothing gives it props".to_string(), ids::ROOT_PROPS.remedy());
         }
         self.gather_later(root);
-        let steps: [fn(&mut Self, &'p ComponentDecl); 10] = [
-            Self::root_values,
-            Self::other_components,
-            Self::stack_rows,
-            Self::moved_boxes,
-            Self::action_rows,
-            Self::fills,
-            Self::task_rows,
-            Self::hearing_rows,
-            Self::rest_rows,
-            Self::frame_values,
+        let steps: [(WorkPhase, fn(&mut Self, &'p ComponentDecl)); 10] = [
+            (WorkPhase::EmitValues, Self::root_values),
+            (WorkPhase::EmitComponents, Self::other_components),
+            (WorkPhase::EmitRoutes, Self::stack_rows),
+            (WorkPhase::EmitScene, Self::moved_boxes),
+            (WorkPhase::EmitActions, Self::action_rows),
+            (WorkPhase::EmitRoutes, Self::fills),
+            (WorkPhase::EmitValues, Self::task_rows),
+            (WorkPhase::EmitValues, Self::hearing_rows),
+            (WorkPhase::EmitValues, Self::rest_rows),
+            (WorkPhase::EmitScene, Self::frame_values),
         ];
-        for step in steps { // unmetered: ten parts, each charging its own work
+        for (phase, step) in steps { // unmetered: ten parts, each charging its own work
             if self.meter.out() {
                 return;
             }
+            let _guard = self.meter.enter_phase(phase);
             step(self, root);
         }
     }
@@ -3250,6 +3265,7 @@ impl<'p> Emit<'p> {
     }
 
     fn emit_component(&mut self, index: usize, component: &'p ComponentDecl, used: bool, needs: InheritedNeeds) {
+        let _scope = self.meter.enter_span(component.file.0, component.span);
         self.at = (component.file, component.span);
         self.names(&[component.name.text.as_str()]);
         let id = self.b.component(&component.name.text);
@@ -3668,6 +3684,7 @@ impl<'p> Emit<'p> {
     fn action_rows(&mut self, root: &'p ComponentDecl) {
         let cx = self.root_cx(At::Root);
         for action in self.m().each(&root.actions) {
+            let _scope = self.meter.enter_span(root.file.0, action.span);
             self.at = (root.file, action.span);
             let mut code = Code::new(self.program, self.meter);
             let mut cx = cx.clone();
@@ -4251,7 +4268,8 @@ impl<'p> Emit<'p> {
             Err(LoadError::Malformed(malformed)) if past(malformed.problem).is_some() => {
                 let root = self.root().map_or((FileId(0), Span::new(Pos::new(1, 1), Pos::new(1, 1))), |root| (root.file, root.span));
                 self.at = root;
-                let message = too_large(&malformed, past(malformed.problem).unwrap_or_default());
+                let limits = primer_plan::PlanLimits::for_budget(self.program.budget);
+                let message = too_large(&malformed, past(malformed.problem).unwrap_or_default(), limits, None, None);
                 let _ = self.refuse_here(ids::LIMIT_PLAN, message, ids::LIMIT_PLAN.remedy());
                 return;
             }
@@ -4316,6 +4334,7 @@ impl<'p> Emit<'p> {
 
     /// The tables, loaded, or the refusals.
     fn finish(&mut self) -> Result<Plan, Refused> {
+        let _phase = self.meter.enter_phase(WorkPhase::EmitFinish);
         // What the builder reads as it finishes: each action whose home was
         // set for each action and each op of every body.
         let root = self.root();
@@ -4400,8 +4419,9 @@ impl<'p> Emit<'p> {
         // the compiler keeps no copy of admission's rules.
         let provides = self.provides(&tables);
         let limits = primer_plan::PlanLimits::for_budget(self.program.budget);
+        let table_summary = PlanTableSummary::from_tables(&tables, self.meter);
         nux_machine::load_plan_with_limits(tables, &provides, limits)
-            .map_err(|error| self.load_refused(&error))
+            .map_err(|error| self.load_refused(&error, Some(&table_summary)))
     }
 
     /// What the host provides the plan of `tables`: each send performed,
@@ -4512,7 +4532,7 @@ impl<'p> Emit<'p> {
     /// plan's limits, the program is too large; anything else is a fault
     /// of the emitter's, as the checker and the emitter between them see
     /// to everything the loader holds a plan to.
-    fn load_refused(&self, error: &LoadError) -> Refused {
+    fn load_refused(&self, error: &LoadError, summary: Option<&PlanTableSummary>) -> Refused {
         let program = self.program;
         let root = self.root();
         let root_file = root.map_or(FileId(0), |root| root.file);
@@ -4522,7 +4542,7 @@ impl<'p> Emit<'p> {
             LoadError::Malformed(malformed) if malformed.table == Table::Derives && malformed.problem == Problem::StartTrips => {
                 match self.derive_declared(malformed.row) {
                     Some(declared) => self.derive_cannot_start(&declared),
-                    None => self.past_a_limit(malformed, path, root.map(|root| root.span), "cannot start, as written, when the Experience starts"),
+                    None => self.past_a_limit(malformed, path, root.map(|root| root.span), "cannot start, as written, when the Experience starts", summary),
                 }
             }
             LoadError::Malformed(malformed) => {
@@ -4534,7 +4554,7 @@ impl<'p> Emit<'p> {
                     malformed.problem.describe()
                 );
                 match past(malformed.problem) {
-                    Some(past) => self.past_a_limit(malformed, path, root.map(|root| root.span), past),
+                    Some(past) => self.past_a_limit(malformed, path, root.map(|root| root.span), past, summary),
                     _ => ids::fault_alone(format!("the plan written for this program does not load: {what}"), place, Stage::Writing),
                 }
             }
@@ -4542,11 +4562,73 @@ impl<'p> Emit<'p> {
         }
     }
 
+    /// Maps a plan `(table, row)` back to a user declaration `(file, span, label)` when possible.
+    fn row_attribution(&self, table: Table, row: u32) -> Option<(FileId, Span, String)> {
+        let idx = usize::try_from(row).ok()?;
+        match table {
+            Table::Components => {
+                let comp_idx = self.components.iter().position(|made| *made == Some(ComponentId(row)))?; // unmetered: cold error attribution over emitted components
+                let comp = self.program.components.get(comp_idx)?;
+                Some((comp.file, comp.name.span, format!("component `{}`", comp.name.text)))
+            }
+            Table::Actions => {
+                let root = self.root()?;
+                let action = root.actions.get(idx)?;
+                Some((root.file, action.name.span, format!("action `{}`", action.name.text)))
+            }
+            Table::Derives => {
+                let decl = self.derive_declared(row)?;
+                let kind = if decl.outside { "top-level derive" } else { "derive" };
+                Some((decl.file, decl.name.span, format!("{kind} `{}`", decl.name.text)))
+            }
+            Table::Reads => {
+                let root = self.root()?;
+                let read_idx = self.reads.iter().position(|made| *made == Some(primer_plan::ReadId(row)))?; // unmetered: cold error attribution over root reads
+                let read = root.reads.get(read_idx)?;
+                Some((root.file, read.name.span, format!("resource `{}`", read.name.text)))
+            }
+            Table::Mutations => {
+                let root = self.root()?;
+                let mut_idx = self.mutations.iter().position(|made| *made == primer_plan::MutationId(row))?; // unmetered: cold error attribution over root mutations
+                let decl = root.mutations.get(mut_idx)?;
+                Some((root.file, decl.name.span, format!("mutation `{}`", decl.name.text)))
+            }
+            Table::Slots => {
+                let root = self.root()?;
+                let slot_idx = self.slots.iter().position(|made| *made == SlotId(row))?; // unmetered: cold error attribution over root slots
+                let state = root.states.get(slot_idx)?;
+                Some((root.file, state.name.span, format!("state `{}`", state.name.text)))
+            }
+            Table::Tasks => {
+                let root = self.root()?;
+                let task = root.tasks.get(idx)?;
+                Some((root.file, task.name.span, format!("task `{}`", task.name.text)))
+            }
+            _ => None,
+        }
+    }
+
     /// A plan past one of its limits in `malformed`'s table, refused at the
-    /// root (`root`, in the file at `path`) as a program too large.
-    fn past_a_limit(&self, malformed: &primer_plan::Malformed, path: &str, root: Option<Span>, past: &str) -> Refused {
-        let at = root.unwrap_or(Span::new(Pos::new(1, 1), Pos::new(1, 1)));
-        ids::alone(ids::LIMIT_PLAN, path, at, too_large(malformed, past), ids::LIMIT_PLAN.remedy(), Stage::Writing)
+    /// attributed declaration (or root when unmapped) as a program too large.
+    fn past_a_limit(
+        &self,
+        malformed: &primer_plan::Malformed,
+        default_path: &str,
+        root: Option<Span>,
+        past: &str,
+        summary: Option<&PlanTableSummary>,
+    ) -> Refused {
+        let attribution = self.row_attribution(malformed.table, malformed.row);
+        let (path, at, who) = match attribution {
+            Some((file, span, label)) => {
+                let attributed_path = self.program.files.get(file.0).map_or(default_path, |f| f.path.as_str());
+                (attributed_path, span, Some(label))
+            }
+            None => (default_path, root.unwrap_or(Span::new(Pos::new(1, 1), Pos::new(1, 1))), None),
+        };
+        let limits = primer_plan::PlanLimits::for_budget(self.program.budget);
+        let message = too_large(malformed, past, limits, summary, who.as_deref());
+        ids::alone(ids::LIMIT_PLAN, path, at, message, ids::LIMIT_PLAN.remedy(), Stage::Writing)
     }
 
     /// The `derive` the plan's derive row `row` was written for: one of the
@@ -4634,10 +4716,167 @@ fn past(problem: Problem) -> Option<&'static str> {
     }
 }
 
+#[derive(Default)]
+struct ComponentTableCounts {
+    props: u32,
+    slots: u32,
+    actions: u32,
+    bindings: u32,
+    regions: u32,
+    inputs: u32,
+    engine_events: u32,
+}
+
+#[derive(Default)]
+struct PlanTableSummary {
+    components: Vec<ComponentTableCounts>,
+    reads: u32,
+    prepared: u32,
+    mutations: u32,
+    tasks: u32,
+    stack_route_params: Vec<u32>,
+    stack_route_detents: Vec<u32>,
+    region_arms: Vec<u32>,
+    handler_args: Vec<u32>,
+    engine_event_args: Vec<u32>,
+}
+
+impl PlanTableSummary {
+    fn from_tables(tables: &Tables, meter: &Meter) -> Self {
+        let components = meter
+            .each(&tables.components)
+            .map(|c| ComponentTableCounts {
+                props: c.props.len,
+                slots: c.slots.len,
+                actions: c.actions.len,
+                bindings: c.bindings.len,
+                regions: c.regions.len,
+                inputs: c.inputs.len,
+                engine_events: c.engine_events.len,
+            })
+            .collect();
+        let stack_route_params = meter.each(&tables.stack_routes).map(|r| r.params.len).collect();
+        let stack_route_detents = meter.each(&tables.stack_routes).map(|r| r.detents.len).collect();
+        let region_arms = meter.each(&tables.regions).map(|r| r.arms.len).collect();
+        let handler_args = meter.each(&tables.handlers).map(|h| h.arguments.len).collect();
+        let engine_event_args = meter.each(&tables.engine_events).map(|e| e.arguments.len).collect();
+        Self {
+            components,
+            reads: u32::try_from(tables.reads.len()).unwrap_or(u32::MAX),
+            prepared: u32::try_from(tables.prepared.len()).unwrap_or(u32::MAX),
+            mutations: u32::try_from(tables.mutations.len()).unwrap_or(u32::MAX),
+            tasks: u32::try_from(tables.tasks.len()).unwrap_or(u32::MAX),
+            stack_route_params,
+            stack_route_detents,
+            region_arms,
+            handler_args,
+            engine_event_args,
+        }
+    }
+}
+
+/// Concrete `(observed, limit)` counts for a loader limit failure when known.
+fn plan_limit_numbers(
+    malformed: &primer_plan::Malformed,
+    limits: primer_plan::PlanLimits,
+    summary: Option<&PlanTableSummary>,
+) -> (Option<u32>, Option<u32>) {
+    let row = usize::try_from(malformed.row).ok();
+    match (malformed.table, malformed.field, malformed.problem) {
+        (Table::Components, "props", Problem::TooLarge) => (
+            summary.and_then(|s| row.and_then(|r| s.components.get(r)).map(|c| c.props)),
+            Some(limits.max_props),
+        ),
+        (Table::Components, "slots", Problem::TooLarge) => (
+            summary.and_then(|s| row.and_then(|r| s.components.get(r)).map(|c| c.slots)),
+            Some(limits.max_component_slots),
+        ),
+        (Table::Components, "actions", Problem::TooLarge) => (
+            summary.and_then(|s| row.and_then(|r| s.components.get(r)).map(|c| c.actions)),
+            Some(limits.max_component_actions),
+        ),
+        (Table::Components, "bindings", Problem::TooLarge) => (
+            summary.and_then(|s| row.and_then(|r| s.components.get(r)).map(|c| c.bindings)),
+            Some(limits.max_bindings),
+        ),
+        (Table::Components, "regions", Problem::TooLarge) => {
+            let observed_regions = summary.and_then(|s| row.and_then(|r| s.components.get(r)).map(|c| c.regions));
+            if observed_regions.is_some_and(|n| n > limits.max_regions) {
+                (observed_regions, Some(limits.max_regions))
+            } else {
+                (None, Some(limits.max_instances))
+            }
+        }
+        (Table::Components, "regions", Problem::TooDeep) => (None, Some(limits.max_view_depth)),
+        (Table::Components, "inputs", Problem::TooLarge) => (
+            summary.and_then(|s| row.and_then(|r| s.components.get(r)).map(|c| c.inputs)),
+            Some(limits.max_inputs),
+        ),
+        (Table::Components, "engine_events", Problem::TooLarge) => (
+            summary.and_then(|s| row.and_then(|r| s.components.get(r)).map(|c| c.engine_events)),
+            Some(limits.max_engine_events),
+        ),
+        (Table::Reads, "size", Problem::TooLarge) => (summary.map(|s| s.reads), Some(limits.max_reads)),
+        (Table::Prepared, "size", Problem::TooLarge) => (summary.map(|s| s.prepared), Some(limits.max_reads)),
+        (Table::Mutations, "size", Problem::TooLarge) => (summary.map(|s| s.mutations), Some(primer_plan::limits::MAX_MUTATIONS)),
+        (Table::Tasks, "size", Problem::TooLarge) => (summary.map(|s| s.tasks), Some(primer_plan::limits::MAX_TASKS)),
+        (Table::StackRoutes, "params", Problem::TooLarge) => (
+            summary.and_then(|s| row.and_then(|r| s.stack_route_params.get(r)).copied()),
+            Some(primer_plan::limits::MAX_ROUTE_PARAMS),
+        ),
+        (Table::StackRoutes, "detents", Problem::TooLarge) => (
+            summary.and_then(|s| row.and_then(|r| s.stack_route_detents.get(r)).copied()),
+            Some(primer_plan::limits::MAX_DETENTS),
+        ),
+        (Table::Regions, _, Problem::TooLarge) => (
+            summary.and_then(|s| row.and_then(|r| s.region_arms.get(r)).copied()),
+            Some(primer_plan::limits::MAX_ARMS),
+        ),
+        (Table::Handlers, "arguments", Problem::TooLarge) => (
+            summary.and_then(|s| row.and_then(|r| s.handler_args.get(r)).copied()),
+            Some(primer_plan::limits::MAX_ARGUMENTS),
+        ),
+        (Table::EngineEvents, "arguments", Problem::TooLarge) => (
+            summary.and_then(|s| row.and_then(|r| s.engine_event_args.get(r)).copied()),
+            Some(primer_plan::limits::MAX_ARGUMENTS),
+        ),
+        (Table::Data, "value", Problem::TooLarge) => (None, Some(limits.max_value_size)),
+        (_, "locals", Problem::TooLarge) => (None, Some(u32::from(primer_plan::limits::MAX_LOCALS))),
+        (_, _, Problem::StackTooDeep) => (None, u32::try_from(primer_plan::limits::MAX_STACK).ok()),
+        (_, _, Problem::TooDeep) => (None, Some(primer_plan::limits::MAX_NESTING)),
+        (_, "admission", Problem::TooMuchWork) => (None, Some(primer_plan::limits::MAX_ADMISSION_WORK)),
+        (_, "size", Problem::TooLarge) => (None, Some(limits.max_plan_size)),
+        _ => (None, None),
+    }
+}
+
 /// `limit.plan`'s message for a plan past one of its limits in
-/// `malformed`'s table.
-fn too_large(malformed: &primer_plan::Malformed, past: &str) -> String {
-    format!("this program is larger than one program may be: {} {past}", table_words(malformed.table))
+/// `malformed`'s table, enriched with field, concrete limit, observed count,
+/// and source attribution when available.
+fn too_large(
+    malformed: &primer_plan::Malformed,
+    past: &str,
+    limits: primer_plan::PlanLimits,
+    summary: Option<&PlanTableSummary>,
+    who: Option<&str>,
+) -> String {
+    let (observed, bound) = plan_limit_numbers(malformed, limits, summary);
+    let mut details: Vec<String> = Vec::new();
+    details.push(format!("{:?} row {} field `{}`", malformed.table, malformed.row, malformed.field));
+    if let Some(who) = who {
+        details.push(format!("in {who}"));
+    }
+    match (observed, bound) {
+        (Some(obs), Some(limit)) => details.push(format!("observed {obs}, limit {limit}")),
+        (None, Some(limit)) => details.push(format!("limit {limit}")),
+        (Some(obs), None) => details.push(format!("observed {obs}")),
+        (None, None) => {}
+    }
+    format!(
+        "this program is larger than one program may be: {} {past} ({})",
+        table_words(malformed.table),
+        details.join("; ") // unmetered: at most 3 diagnostic fragments
+    )
 }
 
 /// What the author wrote that becomes the rows of `table`, in the words
@@ -4756,6 +4995,7 @@ fn covered(program: &Checked) {
         file_styles: _,  // preserved for incremental editor lowering (`Lowering::probe_preamble`)
         theme_visible_files: _, // preserved for incremental editor lowering (`Lowering::probe_preamble`)
         token_scopes: _,        // preserved for incremental editor lowering (`Lowering::probe_preamble`)
+        symbols: _,             // optional symbol/reference index for `nux callers` and `nux rename`, never emitted to plan
         targets: _,      // deployment targets used by target-compatibility warnings (`warnings::target_web_only`)
         required_capabilities: _, // statically derived capability IDs carried to `primer-folder` & bundle manifests
         used_library_widgets: _,  // statically derived external-library host widget tags carried to `primer-folder` & bundle manifests

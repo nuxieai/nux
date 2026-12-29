@@ -61,7 +61,7 @@ component Home
     column
       if f24 > 0
         text \"Many\"
-"), "", 0, Stage::Writing),
+"), "f0", 2, Stage::Writing),
     right: main!("\
 derive f0 = 1
 derive f1 = f0 + f0

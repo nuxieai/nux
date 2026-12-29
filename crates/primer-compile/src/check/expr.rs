@@ -298,6 +298,7 @@ impl<'a> Checker<'a> {
     /// optional or a map is refused (`router.value`), at the innermost
     /// value that holds it: a router is handed by itself.
     pub(super) fn used(&mut self, cx: &mut Cx<'a>, expr: &'a syn::Expr, want: Option<Want<'_, 'a>>, used: Use) -> Expr {
+        self.meter.note_span(cx.file(), expr.span);
         if !self.meter.charge(1) {
             return super::poisoned(expr.span);
         }
@@ -1092,6 +1093,12 @@ impl<'a> Checker<'a> {
                 }
             }
             Found::Member(member) => {
+                if let Some(comp_idx) = cx.component()
+                    && !matches!(member, Member::Action(_) | Member::Task(_))
+                {
+                    let sym = self.member_to_symbol(comp_idx, member);
+                    self.record_ref(cx.file(), span, sym, crate::refs::RefKind::Read, Some(name));
+                }
                 let component = cx.component().and_then(|component| self.components.get(component));
                 match member {
                     Member::Prop(prop) => {
@@ -1138,6 +1145,13 @@ impl<'a> Checker<'a> {
             }
             Found::Item(item) => match item {
                 Item::Fact(fact) => {
+                    self.record_ref(
+                        cx.file(),
+                        span,
+                        crate::refs::SymbolId::Fact(out::FactId(fact)),
+                        crate::refs::RefKind::Read,
+                        Some(name),
+                    );
                     let info = self.facts.get(fact);
                     if info.is_some_and(|info| info.server) {
                         cx.server = true;
@@ -1150,6 +1164,13 @@ impl<'a> Checker<'a> {
                     read(ty.unwrap_or_else(poison), Read::Fact(out::FactId(fact)))
                 }
                 Item::Resource(resource) => {
+                    self.record_ref(
+                        cx.file(),
+                        span,
+                        crate::refs::SymbolId::HostResource(out::ResourceId(resource)),
+                        crate::refs::RefKind::Read,
+                        Some(name),
+                    );
                     if self.is_app_resource(resource) {
                         if matches!(cx.site(), Site::Steps(_)) {
                             self.steps_reach(cx, span, &format!("`{name}`, which asks where the person is,"));
@@ -1516,6 +1537,13 @@ impl<'a> Checker<'a> {
                     return super::poisoned(span);
                 };
                 let ty = info.and_then(|info| info.fields.get(index)).map_or_else(poison, |field| field.ty.clone());
+                self.record_ref(
+                    cx.file(),
+                    name.span,
+                    crate::refs::SymbolId::ShapeField { shape: *shape, index },
+                    crate::refs::RefKind::Read,
+                    None,
+                );
                 (out::Field::Shape { shape: *shape, index }, ty)
             }
             Ty::Entry => match self.entry_field(cx, name) {
@@ -2000,8 +2028,26 @@ impl<'a> Checker<'a> {
             return super::poisoned(span);
         }
         match found {
-            Found::Item(Item::Function(function)) => self.function_call(cx, span, function, arguments),
-            Found::Item(Item::Shape(shape)) => self.shape_literal(cx, span, shape, arguments),
+            Found::Item(Item::Function(function)) => {
+                self.record_ref(
+                    cx.file(),
+                    name.span,
+                    crate::refs::SymbolId::Function(out::FunctionId(function)),
+                    crate::refs::RefKind::Call,
+                    Some(text),
+                );
+                self.function_call(cx, span, function, arguments)
+            }
+            Found::Item(Item::Shape(shape)) => {
+                self.record_ref(
+                    cx.file(),
+                    name.span,
+                    crate::refs::SymbolId::Shape(out::ShapeId(shape)),
+                    crate::refs::RefKind::Construct,
+                    Some(text),
+                );
+                self.shape_literal(cx, span, shape, arguments)
+            }
             Found::Item(Item::Broken) => super::poisoned(span),
             // `pending`, `failed` and `failure` are the language's only
             // where nothing called so is in reach.
@@ -2326,6 +2372,15 @@ impl<'a> Checker<'a> {
         }
         match found {
             Found::Member(Member::Read(asked)) => {
+                if let Some(comp_idx) = cx.component() {
+                    self.record_ref(
+                        cx.file(),
+                        only.value.span,
+                        crate::refs::SymbolId::Resource { component: out::ComponentId(comp_idx), index: asked },
+                        crate::refs::RefKind::Read,
+                        Some(name),
+                    );
+                }
                 // Whether it is waiting, has failed or is current follows
                 // what its `when` and arguments read, as its answer does.
                 if cx.component().and_then(|component| self.components.get(component)).and_then(|info| info.read_server.get(asked)).copied().unwrap_or(false) {
@@ -2345,6 +2400,15 @@ impl<'a> Checker<'a> {
                 Expr { span, ty, kind: ExprKind::Call(call) }
             }
             Found::Member(Member::Mutation(mutation)) if !current => {
+                if let Some(comp_idx) = cx.component() {
+                    self.record_ref(
+                        cx.file(),
+                        only.value.span,
+                        crate::refs::SymbolId::Mutation { component: out::ComponentId(comp_idx), index: mutation },
+                        crate::refs::RefKind::Read,
+                        Some(name),
+                    );
+                }
                 let (ty, call) = if word == words::PENDING {
                     (Ty::Boolean, Call::Pending(mutation))
                 } else if word == words::FAILED {
@@ -3332,6 +3396,12 @@ impl<'a> Checker<'a> {
                 strays.push(Stray { at: name_span, word: name_text, kind: ids::SHAPE_UNKNOWN_FIELD, said, pick, fix, listing });
                 continue;
             };
+            let field_sym = crate::refs::SymbolId::ShapeField { shape: out::ShapeId(shape), index };
+            if argument.name.is_some() {
+                self.record_ref(cx.file(), name_span, field_sym, crate::refs::RefKind::PropArg, None);
+            } else {
+                self.record_shorthand_prop(cx.file(), name_span, field_sym, name_text);
+            }
             let ty = self.shapes.get(shape).and_then(|info| info.fields.get(index)).map_or_else(poison, |field| field.ty.clone());
             let field = declared.and_then(|(syntax, file)| Some((syntax, syntax.fields.get(index)?, file)));
             let value = match field {

@@ -3000,6 +3000,17 @@ impl<'a> Checker<'a> {
                         let found = self.find(cx, callee, Space::Value);
                         match found {
                             Found::Item(Item::Extern(ext_idx)) => {
+                                let callee_span = match &value.kind {
+                                    syn::ExprKind::Call { name, .. } => name.span,
+                                    _ => value.span,
+                                };
+                                self.record_ref(
+                                    cx.file(),
+                                    callee_span,
+                                    crate::refs::SymbolId::Extern(crate::checked::ExternId(ext_idx)),
+                                    crate::refs::RefKind::Call,
+                                    Some(callee),
+                                );
                                 if self.is_count(ext_idx) || self.is_assigned(ext_idx) {
                                     let message = format!(
                                         "`{callee}` is not available inside an `export operation`"

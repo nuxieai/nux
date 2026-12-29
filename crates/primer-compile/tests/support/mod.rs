@@ -143,7 +143,11 @@ pub fn assert_places(refused: &Refused, files: &[(&str, &str)], _root: &str) {
     for refusal in &refused.refusals {
         let about_a_whole_file = ABOUT_A_WHOLE_FILE.iter().any(|kind| kind.id == refusal.id);
         let whole = refusal.at == Span::new(Pos::new(1, 1), Pos::new(1, 1));
-        assert!(!about_a_whole_file || whole, "{refusal:#?} is of a kind about a whole file, and names a place in it");
+        let allows_specific = refusal.id == primer_compile::refusals::LIMIT_WORK.id;
+        assert!(
+            !about_a_whole_file || whole || allows_specific,
+            "{refusal:#?} is of a kind about a whole file, and names a place in it"
+        );
         let whole = whole && about_a_whole_file;
         let Some(text) = source_of(files, &refusal.file) else {
             // Only a program of no files is refused on a file not handed in.

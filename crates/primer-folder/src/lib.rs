@@ -1294,6 +1294,16 @@ pub fn compile_library(
 /// Like [`compile`], with explicit [`CompileOptions`] (resolved media, external
 /// `.pr` declaration packages, standalone platform gate, and app profile).
 pub fn compile_with_options(folder: &Folder<'_>, options: CompileOptions<'_>) -> Compiled {
+    compile_with_options_inner(folder, options, None).0
+}
+
+/// Like [`compile_with_options`], also returning the checked [`primer_compile::checked::Checked`]
+/// program when checking succeeds so callers (such as `nux check --full --against`)
+/// can compute semantic diffs without compiling the target folder twice.
+pub fn compile_with_options_and_checked(
+    folder: &Folder<'_>,
+    options: CompileOptions<'_>,
+) -> (Compiled, Option<primer_compile::checked::Checked>) {
     compile_with_options_inner(folder, options, None)
 }
 
@@ -1305,14 +1315,14 @@ pub fn compile_with_options_and_shader_cache(
     options: CompileOptions<'_>,
     shader_cache: &mut CompiledShaderCache,
 ) -> Compiled {
-    compile_with_options_inner(folder, options, Some(shader_cache))
+    compile_with_options_inner(folder, options, Some(shader_cache)).0
 }
 
 fn compile_with_options_inner(
     folder: &Folder<'_>,
     options: CompileOptions<'_>,
     shader_cache: Option<&mut CompiledShaderCache>,
-) -> Compiled {
+) -> (Compiled, Option<primer_compile::checked::Checked>) {
     let program = match check_with_options(
         folder.files,
         CheckOptions {
@@ -1332,9 +1342,10 @@ fn compile_with_options_inner(
         folder.root,
     ) {
         Ok(program) => program,
-        Err(refused) => return Compiled::Refused(refused),
+        Err(refused) => return (Compiled::Refused(refused), None),
     };
-    finish_compile(folder, &program, shader_cache)
+    let compiled = finish_compile(folder, &program, shader_cache);
+    (compiled, Some(program))
 }
 
 /// Compiles `folder` for speculative preview rendering with resolved media,

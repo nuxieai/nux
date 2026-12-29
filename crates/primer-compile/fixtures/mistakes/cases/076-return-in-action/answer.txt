@@ -11,6 +11,7 @@ main.pr:57:7 action.written_twice
      |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   `nav` is written twice on one path through this action
   fix: Write it once. All writes land together, so there is no earlier and later.
+  main.pr:53:9 `nav` was first written here
 
 foreign.return_keyword: An action runs each of its lines once, in order, and ends after its last; lines that run only sometimes go under an `if` and its `else`.
 action.written_twice: An action writes each state at most once on any path through its lines and the actions it runs, since every line reads the values from when the action started and all writes land together.

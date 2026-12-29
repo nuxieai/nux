@@ -1209,3 +1209,61 @@ fn text_transform_is_refused_on_containers_and_inputs() {
     assert_eq!(refusals.len(), 1, "{refusals:#?}");
     assert!(refusals[0].message.contains("`text-transform`"), "{refusals:#?}");
 }
+
+#[test]
+fn limit_plan_reports_field_bound_observed_count_and_attribution() {
+    // 1. 65 tasks exceed `MAX_TASKS` (64): reports observed count, concrete bound,
+    //    field/table, and attributed task source location.
+    let tasks: String = (0..65)
+        .map(|i| format!("  task t{i}  when ready\n    change(done)\n"))
+        .collect();
+    let too_many_tasks = format!(
+        "event client started()\n\ncomponent App\n  state ready = false\n  on started\n    arm\n  action arm\n    ready = true\n  action done\n    exit\n{tasks}"
+    );
+    let refusals = emit_refusals(&[("main.pr", &too_many_tasks)]);
+    let plan_refusal = refusals.iter().find(|r| r.id == "limit.plan").expect("limit.plan");
+    assert!(
+        plan_refusal.message.contains("65") && plan_refusal.message.contains("64"),
+        "expected observed count 65 and bound 64: {}",
+        plan_refusal.message
+    );
+    assert!(
+        plan_refusal.message.contains("Tasks"),
+        "expected table name in limit.plan: {}",
+        plan_refusal.message
+    );
+
+    // 2. 65 props on a component exceed `MAX_PROPS` (64): reports `props` field,
+    //    observed 65, limit 64, and component attribution (`Page`).
+    let prop_decls: String = (0..65).map(|i| format!("    p{i}: number\n")).collect();
+    let prop_args: String = (0..65).map(|i| format!("p{i}=1")).collect::<Vec<_>>().join(", ");
+    let too_many_props = format!(
+        "routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  on started\n    open\n  action open\n    nav = push(nav, path(\"home\"))\n  view\n    for e in stack(nav) key=e.id\n      Page({prop_args})\n\ncomponent Page\n  props\n{prop_decls}  view\n    text \"hi\"\n"
+    );
+    let prop_refusals = emit_refusals(&[("main.pr", &too_many_props)]);
+    let prop_plan = prop_refusals.iter().find(|r| r.id == "limit.plan").expect("limit.plan");
+    assert!(
+        prop_plan.message.contains("65")
+            && prop_plan.message.contains("64")
+            && prop_plan.message.contains("`props`")
+            && prop_plan.message.contains("component `Page`"),
+        "expected field `props`, observed 65, limit 64, and component `Page`: {}",
+        prop_plan.message
+    );
+}
+
+#[test]
+fn limit_per_run_reports_observed_count_alongside_bound() {
+    // 65 `send` calls in one action exceed `MAX_REQUESTS` (64): reports both 65 and 64.
+    let calls: String = (0..65).map(|_| "    ping()\n").collect();
+    let source = format!(
+        "send ping()  needs client\n\nevent client started()\n\ncomponent App\n  on started\n    burst\n  action burst\n{calls}"
+    );
+    let refusals = emit_refusals(&[("main.pr", &source)]);
+    let per_run = refusals.iter().find(|r| r.id == "limit.per_run").expect("limit.per_run");
+    assert!(
+        per_run.message.contains("65") && per_run.message.contains("64"),
+        "expected observed count 65 alongside bound 64: {}",
+        per_run.message
+    );
+}

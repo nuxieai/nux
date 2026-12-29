@@ -40,6 +40,22 @@ pub(crate) use svg::*;
 pub use symbols::{SYMBOL_BARE_SET, SYMBOL_NAMES, SYMBOL_SETS, SYMBOL_SPELLINGS};
 pub(crate) use symbols::{SYMBOL_SET_MARK, SYMBOL_SIDE, SYMBOL_STYLE_ENDINGS};
 
+/// Whether `word` is a built-in view tag, SVG element part, or `children`
+/// slot name (cannot be used as a component name).
+pub fn is_builtin_view_tag(word: &str) -> bool {
+    TAGS.contains(&word) || SVG_PARTS.contains(&word) || word == CHILDREN
+}
+
+/// Whether `word` is a built-in component placement attribute (cannot be used
+/// as a component prop name).
+pub fn is_builtin_placement_attr(word: &str) -> bool {
+    word == ID
+        || word == SHARED_ELEMENT
+        || word == CLASS
+        || word == COLOR_SCHEME
+        || word == TRANSITION
+}
+
 /// Every style property the language names: every property in [`LOOK`]
 /// plus the CSS properties refused by name.
 pub(crate) const STYLE_PROPERTIES: &[&str] = &flatten::STYLE_PROPERTIES;

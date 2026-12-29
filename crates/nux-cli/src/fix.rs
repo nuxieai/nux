@@ -365,7 +365,7 @@ fn parse_args(args: &[OsString]) -> Result<Asked, Said> {
     })
 }
 
-fn write_folder_file(folder: &Path, rel_path: &str, content: &str) -> Result<(), Said> {
+pub(crate) fn write_folder_file(folder: &Path, rel_path: &str, content: &str) -> Result<(), Said> {
     let disk_path = rel_path
         .split('/')
         .fold(folder.to_path_buf(), |acc, part| acc.join(part));

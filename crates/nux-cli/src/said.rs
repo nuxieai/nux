@@ -196,6 +196,11 @@ impl Said {
     pub(crate) fn message(&self) -> &str {
         &self.message
     }
+
+    /// Canonical command refusal id (e.g. `"command.not_found"`).
+    pub(crate) fn mistake_id(&self) -> &'static str {
+        self.mistake.id
+    }
 }
 
 /// Says `said` to `out`, as JSON when `json`, and gives the exit code of a

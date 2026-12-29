@@ -155,17 +155,22 @@ impl Runs {
     /// A second call of an action prop is past the language's rule
     /// (`action.per_run`); every other count is past a limit of the
     /// machine's (`limit.per_run`).
-    fn past(self) -> Option<(Kind, &'static str, u32)> {
+    fn past(self) -> Option<(Kind, &'static str, u32, u32)> {
         if self.props > 1 {
-            Some((ACTION_PER_RUN, "call of an action prop", 1))
+            Some((ACTION_PER_RUN, "call of an action prop", self.props, 1))
         } else if self.requests > MAX_REQUESTS {
-            Some((LIMIT_PER_RUN, "requests (changes to the router, `exit`, sends, mutations cleared and resources refreshed)", MAX_REQUESTS))
+            Some((
+                LIMIT_PER_RUN,
+                "requests (changes to the router, `exit`, sends, mutations cleared and resources refreshed)",
+                self.requests,
+                MAX_REQUESTS,
+            ))
         } else if self.sends > MAX_SENDS {
-            Some((LIMIT_PER_RUN, "sends", MAX_SENDS))
+            Some((LIMIT_PER_RUN, "sends", self.sends, MAX_SENDS))
         } else if self.out() > MAX_OUT {
-            Some((LIMIT_PER_RUN, "sends out or waiting in its mutations at once", MAX_OUT))
+            Some((LIMIT_PER_RUN, "sends out or waiting in its mutations at once", self.out(), MAX_OUT))
         } else if self.presented > MAX_PRESENTED {
-            Some((LIMIT_PER_RUN, "pages presented at once", MAX_PRESENTED))
+            Some((LIMIT_PER_RUN, "pages presented at once", self.presented, MAX_PRESENTED))
         } else {
             None
         }
@@ -592,8 +597,8 @@ impl<'p> Code<'p> {
             self.untyped = Some(Untyped::Fault("`open` written with no chain to count".to_string()));
         } else if nested {
             self.untyped = Some(Untyped::Fault("a request or a call of an action prop inside a `map` region".to_string()));
-        } else if let Some((kind, what, most)) = past {
-            self.untyped = Some(Untyped::PerRun { kind, what, most });
+        } else if let Some((kind, what, observed, most)) = past {
+            self.untyped = Some(Untyped::PerRun { kind, what, observed, most });
         }
     }
 

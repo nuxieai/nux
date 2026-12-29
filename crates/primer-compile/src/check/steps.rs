@@ -335,7 +335,20 @@ impl<'a> Checker<'a> {
                 let (callee, arguments) = called(value)?;
                 let found = self.find(cx, callee, Space::Value);
                 match self.awaits(value.span, callee, found) {
-                    Awaits::Waits(declared) => Some(self.awaited_let(cx, *span, name, is.as_ref(), value, declared, arguments, work)),
+                    Awaits::Waits(declared) => {
+                        let callee_span = match &value.kind {
+                            syn::ExprKind::Call { name, .. } => name.span,
+                            _ => value.span,
+                        };
+                        self.record_ref(
+                            cx.file(),
+                            callee_span,
+                            crate::refs::SymbolId::Extern(crate::checked::ExternId(declared)),
+                            crate::refs::RefKind::Call,
+                            Some(callee),
+                        );
+                        Some(self.awaited_let(cx, *span, name, is.as_ref(), value, declared, arguments, work))
+                    }
                     Awaits::Refused(said) => {
                         self.refuse(cx.file(), said.at, said.kind, said.message, said.fix);
                         Some((None, self.poisoned_let(cx, name)))

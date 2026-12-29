@@ -37,6 +37,7 @@ pub mod fix;
 pub mod markdown;
 pub mod mods;
 pub mod patch;
+pub mod rename;
 
 pub use codemod::{
     Codemod, FileChange, FileContext, FileTransform, ManualReview, MigrateError, MigrateOptions,
@@ -48,4 +49,8 @@ pub use mods::{UnwrapSomeError, UnwrapSomeV1, unwrap_some_folder};
 pub use patch::{
     BestEffortOutcome, FileEdit, PatchError, PatchOutcome, apply_edits, apply_edits_best_effort,
     unified_diff,
+};
+pub use rename::{
+    AmbiguousCandidate, RenameOptions, RenameRefusal, RenameReport, SpreadConflict,
+    check_spread_field_rename, rename_folder,
 };

@@ -60,6 +60,109 @@
 use std::cell::Cell;
 
 use crate::limits::{WORK_FLOOR, WORK_PER_BYTE};
+use crate::syntax::{Pos, Span};
+
+/// Checking or emitting phase attributed to work charges on [`Meter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum WorkPhase {
+    Other = 0,
+    Declare = 1,
+    Imports = 2,
+    Types = 3,
+    Bodies = 4,
+    Derives = 5,
+    Reads = 6,
+    Flow = 7,
+    Steps = 8,
+    Operations = 9,
+    Keyframes = 10,
+    Media = 11,
+    Views = 12,
+    Tests = 13,
+    Capabilities = 14,
+    Assemble = 15,
+    EmitValues = 16,
+    EmitComponents = 17,
+    EmitRoutes = 18,
+    EmitActions = 19,
+    EmitSteps = 20,
+    EmitTests = 21,
+    EmitRecordings = 22,
+    EmitScene = 23,
+    EmitFinish = 24,
+}
+
+impl WorkPhase {
+    pub(crate) const COUNT: usize = 25;
+
+    pub(crate) const ALL: [Self; Self::COUNT] = [
+        Self::Other,
+        Self::Declare,
+        Self::Imports,
+        Self::Types,
+        Self::Bodies,
+        Self::Derives,
+        Self::Reads,
+        Self::Flow,
+        Self::Steps,
+        Self::Operations,
+        Self::Keyframes,
+        Self::Media,
+        Self::Views,
+        Self::Tests,
+        Self::Capabilities,
+        Self::Assemble,
+        Self::EmitValues,
+        Self::EmitComponents,
+        Self::EmitRoutes,
+        Self::EmitActions,
+        Self::EmitSteps,
+        Self::EmitTests,
+        Self::EmitRecordings,
+        Self::EmitScene,
+        Self::EmitFinish,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Other => "general",
+            Self::Declare => "declarations",
+            Self::Imports => "imports",
+            Self::Types => "types",
+            Self::Bodies => "function bodies",
+            Self::Derives => "states and derives",
+            Self::Reads => "resources",
+            Self::Flow => "actions and flow",
+            Self::Steps => "server steps",
+            Self::Operations => "operations",
+            Self::Keyframes => "keyframes",
+            Self::Media => "media assets",
+            Self::Views => "views",
+            Self::Tests => "tests and takes",
+            Self::Capabilities => "capabilities",
+            Self::Assemble => "assembly",
+            Self::EmitValues => "plan values",
+            Self::EmitComponents => "plan components",
+            Self::EmitRoutes => "plan routes",
+            Self::EmitActions => "plan actions",
+            Self::EmitSteps => "plan server steps",
+            Self::EmitTests => "plan tests",
+            Self::EmitRecordings => "plan recordings",
+            Self::EmitScene => "plan scene",
+            Self::EmitFinish => "plan finish",
+        }
+    }
+}
+
+/// Active source declaration or expression scope tracked on [`Meter`] with
+/// zero heap allocation so `limit.work` reports the exact offending span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveScope {
+    pub file: usize,
+    pub span: Span,
+    pub phase: WorkPhase,
+}
 
 /// What a `check` call spent, and what it was given. Exposed so tests can
 /// require that no program takes more than its budget.
@@ -90,11 +193,87 @@ pub(crate) fn budget(bytes: usize) -> u64 {
 pub(crate) struct Meter {
     spent: Cell<u64>,
     budget: Cell<u64>,
+    phase: Cell<WorkPhase>,
+    active: Cell<Option<ActiveScope>>,
+    exhausted_at: Cell<Option<ActiveScope>>,
+    exhausted_phase: Cell<WorkPhase>,
+    phase_spend: [Cell<u64>; WorkPhase::COUNT],
+}
+
+/// Restores the previous active [`WorkPhase`] on drop.
+pub(crate) struct PhaseGuard<'m> {
+    meter: &'m Meter,
+    prev: WorkPhase,
+}
+
+impl Drop for PhaseGuard<'_> {
+    fn drop(&mut self) {
+        self.meter.phase.set(self.prev);
+    }
+}
+
+/// Restores the previous active [`ActiveScope`] on drop.
+pub(crate) struct ScopeGuard<'m> {
+    meter: &'m Meter,
+    prev: Option<ActiveScope>,
+}
+
+impl Drop for ScopeGuard<'_> {
+    fn drop(&mut self) {
+        self.meter.active.set(self.prev);
+    }
+}
+
+fn non_empty_span(span: Span) -> bool {
+    let whole = Span::new(Pos::new(1, 1), Pos::new(1, 1));
+    span != Span::default() && span != whole && span.start < span.end
 }
 
 impl Meter {
     pub(crate) fn new(budget: u64) -> Self {
-        Self { spent: Cell::new(0), budget: Cell::new(budget) }
+        Self {
+            spent: Cell::new(0),
+            budget: Cell::new(budget),
+            phase: Cell::new(WorkPhase::Other),
+            active: Cell::new(None),
+            exhausted_at: Cell::new(None),
+            exhausted_phase: Cell::new(WorkPhase::Other),
+            phase_spend: [const { Cell::new(0) }; WorkPhase::COUNT],
+        }
+    }
+
+    /// Sets the active phase directly (zero drop guard, zero stack overhead).
+    /// Clears any active span from the previous phase so stale spans never
+    /// bleed across phase boundaries.
+    pub(crate) fn set_phase(&self, phase: WorkPhase) {
+        self.phase.set(phase);
+        self.active.set(None);
+    }
+
+    /// Enters `phase` until the returned guard drops (zero allocation).
+    pub(crate) fn enter_phase(&self, phase: WorkPhase) -> PhaseGuard<'_> {
+        let prev = self.phase.replace(phase);
+        self.active.set(None);
+        PhaseGuard { meter: self, prev }
+    }
+
+    /// Records the currently active source span without creating a drop guard,
+    /// keeping recursive expression frames free of extra stack slots.
+    #[inline(never)]
+    pub(crate) fn note_span(&self, file: usize, span: Span) {
+        if non_empty_span(span) {
+            self.active.set(Some(ActiveScope { file, span, phase: self.phase.get() }));
+        }
+    }
+
+    /// Enters an active source span under the current phase until the returned
+    /// guard drops (zero allocation). Empty or default spans keep the outer scope.
+    pub(crate) fn enter_span(&self, file: usize, span: Span) -> ScopeGuard<'_> {
+        let prev = self.active.get();
+        if non_empty_span(span) {
+            self.active.set(Some(ActiveScope { file, span, phase: self.phase.get() }));
+        }
+        ScopeGuard { meter: self, prev }
     }
 
     /// Adds `bytes` more read, a path and its text, to the budget, as
@@ -107,14 +286,70 @@ impl Meter {
     /// Charges `units`. Gives `false`, and charges nothing more ever,
     /// once the budget is spent.
     pub(crate) fn charge(&self, units: usize) -> bool {
+        let current = self.spent.get();
+        let budget = self.budget.get();
+        if current > budget {
+            return false;
+        }
         let units = u64::try_from(units).unwrap_or(u64::MAX);
-        let spent = self.spent.get().saturating_add(units);
-        if spent > self.budget.get() {
-            self.spent.set(self.budget.get().saturating_add(1));
+        let phase = self.phase.get();
+        if let Some(slot) = self.phase_spend.get(phase as usize) {
+            slot.set(slot.get().saturating_add(units));
+        }
+        let spent = current.saturating_add(units);
+        if spent > budget {
+            self.exhausted_phase.set(phase);
+            self.exhausted_at.set(self.active.get());
+            self.spent.set(budget.saturating_add(1));
             return false;
         }
         self.spent.set(spent);
         true
+    }
+
+    /// The active source scope captured when the budget was first exhausted.
+    pub(crate) fn exhausted_scope(&self) -> Option<ActiveScope> {
+        self.exhausted_at.get().or_else(|| self.active.get())
+    }
+
+    /// The phase active when the budget was first exhausted.
+    pub(crate) fn exhausted_phase(&self) -> WorkPhase {
+        if self.out() {
+            self.exhausted_phase.get()
+        } else {
+            self.phase.get()
+        }
+    }
+
+    /// Top `max` non-zero spending phases sorted descending by units spent.
+    /// Called only on cold `limit.work` reporting paths.
+    pub(crate) fn top_phases(&self, max: usize) -> Vec<(&'static str, u64)> {
+        let mut rows: Vec<(&'static str, u64)> = Vec::new();
+        for phase in WorkPhase::ALL { // unmetered: fixed WorkPhase::COUNT cold diagnostic summary
+            let units = self.phase_spend.get(phase as usize).map_or(0, Cell::get);
+            if units > 0 {
+                rows.push((phase.label(), units));
+            }
+        }
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0))); // unmetered: fixed WorkPhase::COUNT cold diagnostic summary
+        rows.truncate(max);
+        rows
+    }
+
+    /// Formats a compact diagnostic breakdown of top-spending phases.
+    pub(crate) fn top_phases_summary(&self, max: usize) -> String {
+        let top = self.top_phases(max);
+        if top.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        for (idx, (label, units)) in top.iter().enumerate() { // unmetered: bounded by max <= WorkPhase::COUNT
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format!("{label}: {units}"));
+        }
+        out
     }
 
     /// Whether `units` more can be charged without spending the budget:

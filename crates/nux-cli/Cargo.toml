@@ -33,8 +33,20 @@ serde_json = "1"
 outputs = [{ argument = 0, directory = true }]
 
 [package.metadata.bazel.run.bin.nux.commands.check]
-options = { "--json" = 0, "--root" = 1, "--filter" = 1, "--standalone" = 0, "--platform" = 1, "--strict-media" = 0, "--advisories" = 0, "--help" = 0, "-h" = 0 }
-local_options = ["--lib", "--filter"]
+options = { "--json" = 0, "--full" = 0, "--against" = 1, "--min-severity" = 1, "--only-mutations" = 0, "--max-branches" = 1, "--max-depth" = 1, "--fail-on-explore" = 0, "--strict-media" = 0, "--advisories" = 0, "--root" = 1, "--filter" = 1, "--standalone" = 0, "--platform" = 1, "--help" = 0, "-h" = 0 }
+local_options = ["--lib", "--filter", "--against"]
+local_if_nux_libraries = true
+inputs = [{ position = 0 }]
+
+[package.metadata.bazel.run.bin.nux.commands.callers]
+options = { "--json" = 0, "--root" = 1, "--standalone" = 0, "--platform" = 1, "--help" = 0, "-h" = 0 }
+local_options = ["--lib"]
+local_if_nux_libraries = true
+inputs = [{ position = 0 }]
+
+[package.metadata.bazel.run.bin.nux.commands.rename]
+options = { "--write" = 0, "--diff" = 0, "--json" = 0, "--root" = 1, "--standalone" = 0, "--platform" = 1, "--help" = 0, "-h" = 0 }
+local_options = ["--lib", "--write"]
 local_if_nux_libraries = true
 inputs = [{ position = 0 }]
 
