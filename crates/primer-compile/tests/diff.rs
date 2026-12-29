@@ -2427,6 +2427,125 @@ component Home
         "folded `has_slot(a) and flag` vs `has_slot(a) and true` when `a` is omitted must produce empty diff, got: {:?}",
         diff_programs(&c_bc_a, &c_bc_b)
     );
+
+    // 8. Codex R3-1: unpruned runtime match forwarding omitted slots drops to
+    //    empty in emission, so receiver fallback must also be live in diff.
+    let unpruned_match_a = r#"routes nav
+  home "/"
+
+event client started()
+send ping_a()  needs client
+send ping_b()  needs client
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action do_a
+    ping_a()
+  action do_b
+    ping_b()
+  view
+    for e in stack(nav) key=e.id
+      Home(go_a=do_a, go_b=do_b)
+
+component Receiver
+  props
+    go: action
+  slot badge
+  view
+    box
+      children badge
+        button id="fb" press=go
+          text "Fallback"
+
+component Forward
+  props
+    go: action
+  slot a
+  slot b
+  state n = 0
+  view
+    Receiver(go=go)
+      slot badge
+        if n == 0
+          children a
+        else if n == 1
+          children b
+
+component Home
+  props
+    go_a: action
+    go_b: action
+  view
+    Forward(go=go_a)
+"#;
+    let unpruned_match_b = unpruned_match_a.replace("Forward(go=go_a)", "Forward(go=go_b)");
+    let c_um_a = check_ok(&[("main.pr", unpruned_match_a)]);
+    let c_um_b = check_ok(&[("main.pr", &unpruned_match_b)]);
+    assert!(
+        !diff_programs(&c_um_a, &c_um_b).is_empty(),
+        "editing action of emitted fallback button when unpruned runtime match forwards omitted slots must surface in diff"
+    );
+
+    // 9. Codex R3-2: dead-branch `has_slot` inside `(true ? "no" : (has_slot(a) ? "no" : "yes")) == "yes"`
+    //    must not participate in folding equality in either emission or diff.
+    let dead_eq_a = r#"routes nav
+  home "/"
+
+event client started()
+send ping_a()  needs client
+send ping_b()  needs client
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action do_a
+    ping_a()
+  action do_b
+    ping_b()
+  view
+    for e in stack(nav) key=e.id
+      Home(go_a=do_a, go_b=do_b)
+
+component Receiver
+  props
+    go: action
+  slot badge
+  view
+    box
+      children badge
+        button id="fb" press=go
+          text "Fallback"
+
+component Forward
+  props
+    go: action
+  slot a
+  view
+    Receiver(go=go)
+      slot badge
+        if (true ? "no" : (has_slot(a) ? "no" : "yes")) == "yes"
+          text "Dead"
+
+component Home
+  props
+    go_a: action
+    go_b: action
+  view
+    Forward(go=go_a)
+"#;
+    let dead_eq_b = dead_eq_a.replace("Forward(go=go_a)", "Forward(go=go_b)");
+    let c_de_a = check_ok(&[("main.pr", dead_eq_a)]);
+    let c_de_b = check_ok(&[("main.pr", &dead_eq_b)]);
+    assert!(
+        diff_programs(&c_de_a, &c_de_b).is_empty(),
+        "dead-branch `has_slot` equality must stay unpruned so fallback remains dead in diff, got: {:?}",
+        diff_programs(&c_de_a, &c_de_b)
+    );
 }
 
 

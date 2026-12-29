@@ -1563,13 +1563,10 @@ impl<'a> Checker<'a> {
                 }
                 ViewNode::Match { arm, cases, .. } => {
                     let reachable = out::reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), depth.saturating_add(1));
-                    let alive = if reachable.pruned() {
-                        self.meter
-                            .each(cases.iter().enumerate())
-                            .any(|(i, c)| reachable.contains(i) && self.nodes_survive_env(core::slice::from_ref(&c.shows), env, depth.saturating_add(1)))
-                    } else {
-                        true
-                    };
+                    let alive = self
+                        .meter
+                        .each(cases.iter().enumerate())
+                        .any(|(i, c)| reachable.contains(i) && self.nodes_survive_env(core::slice::from_ref(&c.shows), env, depth.saturating_add(1)));
                     if alive {
                         return true;
                     }

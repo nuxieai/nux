@@ -3031,13 +3031,10 @@ impl<'a> Checker<'a> {
                 }
                 ViewNode::Match { arm, cases, .. } => {
                     let reachable = crate::checked::reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), depth.saturating_add(1));
-                    let alive = if reachable.pruned() {
-                        self.meter
-                            .each(cases.iter().enumerate())
-                            .any(|(i, c)| reachable.contains(i) && self.test_nodes_survive_filled(core::slice::from_ref(&c.shows), filled_slots, depth.saturating_add(1)))
-                    } else {
-                        true
-                    };
+                    let alive = self
+                        .meter
+                        .each(cases.iter().enumerate())
+                        .any(|(i, c)| reachable.contains(i) && self.test_nodes_survive_filled(core::slice::from_ref(&c.shows), filled_slots, depth.saturating_add(1)));
                     if alive {
                         return true;
                     }

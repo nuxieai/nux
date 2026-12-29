@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::check::meter::Meter;
 use crate::checked::{
     AttributeDecl, Call, Checked, ComponentDecl, ComponentId, Content, ElementDecl, Environed, Expr, ExprKind, FaceDecl, FieldDecl, Fill,
-    ForDecl, MatchedExtract, Part, Press, Read, RouterCall, Scheme, Shown, Step as ActionStep, Ty, UseDecl, ViewNode,
-    match_slot_case, reachable_folded_arms, slot_const_of_literal, slot_consts_eq,
+    ForDecl, MatchedExtract, Part, Press, Read, RouterCall, Scheme, Shown, SlotConst, Step as ActionStep, Ty, UseDecl, ViewNode,
+    eval_slot_const, match_slot_case, reachable_folded_arms, slot_const_of_literal,
 };
 use crate::syntax::{Name, Operator, Pos, Span};
 use crate::words;
@@ -3764,6 +3764,48 @@ impl ExprMutVisitor for HasSlotFolder<'_> {
         if !self.meter.charge(1) {
             return false;
         }
+        // Consult the single shared slot evaluator (`checked::eval_slot_const`)
+        // before mutating `expr`:
+        // - `Some((val, true))` means `expr` reduces to a concrete constant AND
+        //   `has_slot` actually participated -> fold directly.
+        // - `Some((_, false))` means `expr` is constant WITHOUT `has_slot`
+        //   participation (e.g. `true ? "no" : (has_slot(a) ? ...)`): still
+        //   recurse so no `Call::HasSlot` survives in dead branches, but never
+        //   fold THIS node and return `false`.
+        let foldable = matches!(
+            &expr.kind,
+            ExprKind::Call(Call::HasSlot(_))
+                | ExprKind::Not(_)
+                | ExprKind::Binary {
+                    operator: Operator::And | Operator::Or | Operator::Equal | Operator::NotEqual,
+                    ..
+                }
+                | ExprKind::If { .. }
+                | ExprKind::Template(_)
+                | ExprKind::Match { .. }
+        );
+        let const_without_slot = if foldable {
+            let lookup = |slot: &Option<String>| Some(self.filled.contains(slot));
+            match eval_slot_const(expr, &lookup, Some(self.meter), 0) {
+                Some((val, true)) => {
+                    match val {
+                        SlotConst::Bool(b) => expr.kind = ExprKind::Boolean(b),
+                        SlotConst::Number(n) => expr.kind = ExprKind::Number(n),
+                        SlotConst::Text(s) => expr.kind = ExprKind::Text(s),
+                        SlotConst::None => expr.kind = ExprKind::None,
+                        SlotConst::Enum(of, value) => {
+                            expr.kind = ExprKind::Read(Read::Value { of, value });
+                        }
+                    }
+                    return true;
+                }
+                Some((_, false)) => true,
+                None => false,
+            }
+        } else {
+            false
+        };
+
         let mut changed = false;
         match &mut expr.kind {
             ExprKind::Call(Call::HasSlot(slot)) => {
@@ -3771,7 +3813,8 @@ impl ExprMutVisitor for HasSlotFolder<'_> {
                 return true;
             }
             ExprKind::Read(Read::Matched(id)) => {
-                return self.remap_matched_id(id);
+                self.remap_matched_id(id);
+                return false;
             }
             ExprKind::Number(_)
             | ExprKind::Boolean(_)
@@ -3805,19 +3848,92 @@ impl ExprMutVisitor for HasSlotFolder<'_> {
                 changed |= self.visit_expr(of);
                 changed |= self.visit_expr(index);
             }
-            ExprKind::Binary { left, right, .. } => {
-                changed |= self.visit_expr(left);
-                changed |= self.visit_expr(right);
+            ExprKind::Binary { operator, left, right } => {
+                let lc = self.visit_expr(left);
+                let rc = self.visit_expr(right);
+                changed = lc || rc;
+                if !const_without_slot && changed {
+                    match operator {
+                        Operator::And => {
+                            if (lc && matches!(left.kind, ExprKind::Boolean(false)))
+                                || (rc && matches!(right.kind, ExprKind::Boolean(false)))
+                            {
+                                expr.kind = ExprKind::Boolean(false);
+                            } else if lc && matches!(left.kind, ExprKind::Boolean(true)) {
+                                let r = core::mem::replace(
+                                    right.as_mut(),
+                                    Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None },
+                                );
+                                *expr = r;
+                            } else if rc && matches!(right.kind, ExprKind::Boolean(true)) {
+                                let l = core::mem::replace(
+                                    left.as_mut(),
+                                    Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None },
+                                );
+                                *expr = l;
+                            }
+                        }
+                        Operator::Or => {
+                            if (lc && matches!(left.kind, ExprKind::Boolean(true)))
+                                || (rc && matches!(right.kind, ExprKind::Boolean(true)))
+                            {
+                                expr.kind = ExprKind::Boolean(true);
+                            } else if lc && matches!(left.kind, ExprKind::Boolean(false)) {
+                                let r = core::mem::replace(
+                                    right.as_mut(),
+                                    Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None },
+                                );
+                                *expr = r;
+                            } else if rc && matches!(right.kind, ExprKind::Boolean(false)) {
+                                let l = core::mem::replace(
+                                    left.as_mut(),
+                                    Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None },
+                                );
+                                *expr = l;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             ExprKind::If { condition, then, otherwise } => {
-                changed |= self.visit_expr(condition);
-                changed |= self.visit_expr(then);
-                changed |= self.visit_expr(otherwise);
+                let cc = self.visit_expr(condition);
+                let tc = self.visit_expr(then);
+                let oc = self.visit_expr(otherwise);
+                changed = cc || tc || oc;
+                if !const_without_slot && cc && let ExprKind::Boolean(b) = condition.kind {
+                    let chosen = if b {
+                        core::mem::replace(
+                            then.as_mut(),
+                            Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None },
+                        )
+                    } else {
+                        core::mem::replace(
+                            otherwise.as_mut(),
+                            Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None },
+                        )
+                    };
+                    *expr = chosen;
+                }
             }
             ExprKind::Match { value, cases } => {
-                changed |= self.visit_expr(value);
+                let vc = self.visit_expr(value);
+                let mut case_changed = false;
                 for case in self.meter.each(cases.iter_mut()) {
-                    changed |= self.visit_expr(&mut case.value);
+                    case_changed |= self.visit_expr(&mut case.value);
+                }
+                changed = vc || case_changed;
+                if !const_without_slot
+                    && vc
+                    && let Some(val) = slot_const_of_literal(value)
+                    && let Some(idx) = match_slot_case(cases, &val, Some(self.meter))
+                    && let Some(case) = cases.get_mut(idx)
+                {
+                    let chosen = core::mem::replace(
+                        &mut case.value,
+                        Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None },
+                    );
+                    *expr = chosen;
                 }
             }
             ExprKind::Call(call) => match call {
@@ -3904,98 +4020,7 @@ impl ExprMutVisitor for HasSlotFolder<'_> {
                 | Call::HasSlot(_) => {}
             },
         }
-        if !changed {
-            return false;
-        }
-        // Constant-fold boolean, conditional, template, and match expressions
-        // simplified by `has_slot(...)`.
-        match &mut expr.kind {
-            ExprKind::Not(inner) => {
-                if let ExprKind::Boolean(b) = inner.kind {
-                    expr.kind = ExprKind::Boolean(!b);
-                }
-            }
-            ExprKind::Binary { operator, left, right } => match operator {
-                Operator::And => match (&left.kind, &right.kind) {
-                    (ExprKind::Boolean(false), _) | (_, ExprKind::Boolean(false)) => {
-                        expr.kind = ExprKind::Boolean(false);
-                    }
-                    (ExprKind::Boolean(true), _) => {
-                        let r = core::mem::replace(right.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None });
-                        *expr = r;
-                    }
-                    (_, ExprKind::Boolean(true)) => {
-                        let l = core::mem::replace(left.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None });
-                        *expr = l;
-                    }
-                    _ => {}
-                },
-                Operator::Or => match (&left.kind, &right.kind) {
-                    (ExprKind::Boolean(true), _) | (_, ExprKind::Boolean(true)) => {
-                        expr.kind = ExprKind::Boolean(true);
-                    }
-                    (ExprKind::Boolean(false), _) => {
-                        let r = core::mem::replace(right.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None });
-                        *expr = r;
-                    }
-                    (_, ExprKind::Boolean(false)) => {
-                        let l = core::mem::replace(left.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None });
-                        *expr = l;
-                    }
-                    _ => {}
-                },
-                Operator::Equal | Operator::NotEqual => {
-                    if let (Some(lv), Some(rv)) = (slot_const_of_literal(left), slot_const_of_literal(right))
-                        && let Some(eq) = slot_consts_eq(&lv, &rv)
-                    {
-                        expr.kind = ExprKind::Boolean(if *operator == Operator::Equal { eq } else { !eq });
-                    }
-                }
-                _ => {}
-            },
-            ExprKind::If { condition, then, otherwise } => {
-                if let ExprKind::Boolean(b) = condition.kind {
-                    let chosen = if b {
-                        core::mem::replace(then.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None })
-                    } else {
-                        core::mem::replace(otherwise.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None })
-                    };
-                    *expr = chosen;
-                }
-            }
-            ExprKind::Template(parts) => {
-                let all_text = self.meter.each(parts.iter()).all(|p| {
-                    matches!(p, Part::Text(_) | Part::Value(Expr { kind: ExprKind::Text(_), .. }))
-                });
-                if all_text {
-                    let mut joined = String::new();
-                    for part in self.meter.each(parts.iter()) {
-                        match part {
-                            Part::Text(s) | Part::Value(Expr { kind: ExprKind::Text(s), .. }) => {
-                                self.meter.charge(s.len());
-                                joined.push_str(s);
-                            }
-                            Part::Value(_) => {}
-                        }
-                    }
-                    expr.kind = ExprKind::Text(joined);
-                }
-            }
-            ExprKind::Match { value, cases } => {
-                if let Some(val) = slot_const_of_literal(value)
-                    && let Some(idx) = match_slot_case(cases, &val, Some(self.meter))
-                    && let Some(case) = cases.get_mut(idx)
-                {
-                    let chosen = core::mem::replace(
-                        &mut case.value,
-                        Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None },
-                    );
-                    *expr = chosen;
-                }
-            }
-            _ => {}
-        }
-        true
+        !const_without_slot && changed
     }
 }
 
