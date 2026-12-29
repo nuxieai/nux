@@ -5770,6 +5770,177 @@ test "primary catalog succeeds"
     );
 }
 
+#[test]
+fn wave_c2a_round2_review_regressions_final_dispatch_followup_ids_and_clock_limit_truncation() {
+    // 1. An unrelated periodic 500ms poll firing during a 1s retry backoff must
+    //    NOT be misattributed as a recovery follow-up call of the exhausted
+    //    retry, so tight `max_branches: 4` still catches the `when failed(catalog)`
+    //    fallback failure instead of burning budget on the unrelated poll.
+    let poll_and_fallback_pr = r#"
+shape Catalog
+  title: string
+
+shape Heartbeat
+  ok: boolean
+
+source load_primary(): Catalog  needs client
+source load_fallback(): Catalog  needs client
+send ping(): Heartbeat  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state active = false
+  mutation hb: Heartbeat
+  resource catalog = load_primary() retry=backoff(1, base=1s, max=5s)
+  resource backup = load_fallback() when failed(catalog)
+
+  task heartbeat when active needs ui
+    every(500ms, do_ping)
+
+  on opened
+    open
+
+  action open
+    active = true
+    nav = push(nav, path("home"))
+
+  action do_ping
+    send hb = ping()
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(
+          title=catalog.title,
+          backup_title=backup.title,
+          loading=pending(catalog) or pending(backup)
+        )
+
+component Home
+  props
+    title: option<string>
+    backup_title: option<string>
+    loading: boolean
+  view
+    column
+      if loading
+        text "Loading..." id="spinner"
+      else
+        text (title ?? backup_title ?? "Empty") id="title"
+"#;
+    let poll_test = r#"
+test "primary succeeds before poll"
+  event opened
+  load_primary answers title="Primary"
+  expect text "title" == "Primary"
+"#;
+    let files_poll = [("main.pr", poll_and_fallback_pr), ("main.test.pr", poll_test)];
+    let built_poll = compile_and_assert_passing(&files_poll);
+    let report_poll = explore_folder(
+        &built_poll,
+        &files_poll,
+        ROOT,
+        None,
+        ExploreOptions {
+            max_branches: 4,
+            ..ExploreOptions::default()
+        },
+    );
+    assert!(
+        report_poll.findings.iter().any(|f| {
+            matches!(
+                &f.kind,
+                ExploreFindingKind::SilentTransportFailure { target_name, .. } if target_name == "backup"
+            )
+        }),
+        "expected `backup` silent failure even with max_branches=4 and 500ms poll during backoff; got: {:#?}",
+        report_poll.findings
+    );
+
+    // 2. When advancing virtual clock to a retry deadline exceeds the runner's
+    //    catch-up wake limit (e.g. 15s backoff alongside an `every(10ms, ...)`
+    //    task), the explorer MUST report `truncated: true` with
+    //    `truncation_reason: Some("retry_clock_limit")` rather than silently
+    //    claiming complete exploration.
+    let clock_limit_pr = r#"
+shape Catalog
+  title: string
+
+source load_catalog(): Catalog  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state active = false
+  state ticks = 0 persist
+  resource catalog = load_catalog() retry=backoff(1, base=15s, max=30s)
+
+  task fast_tick when active needs ui
+    every(10ms, bump)
+
+  on opened
+    open
+
+  action open
+    active = true
+    nav = push(nav, path("home"))
+
+  action bump
+    ticks = ticks + 1
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(title=catalog.title, loading=pending(catalog))
+
+component Home
+  props
+    title: option<string>
+    loading: boolean
+  view
+    column
+      if loading
+        text "Loading..." id="spinner"
+      else
+        text (title ?? "Empty") id="title"
+"#;
+    let clock_limit_test = r#"
+test "catalog loads"
+  event opened
+  load_catalog answers title="Loaded"
+  expect text "title" == "Loaded"
+"#;
+    let files_limit = [("main.pr", clock_limit_pr), ("main.test.pr", clock_limit_test)];
+    let built_limit = compile_and_assert_passing(&files_limit);
+    let report_limit = explore_folder(
+        &built_limit,
+        &files_limit,
+        ROOT,
+        None,
+        ExploreOptions::default(),
+    );
+    assert!(
+        report_limit.stories.iter().any(|s| s.truncated),
+        "exceeding catch-up wake limit while walking retry backoff must mark story truncated: {:#?}",
+        report_limit.stories
+    );
+    assert!(
+        report_limit
+            .stories
+            .iter()
+            .any(|s| s.truncation_reason.as_deref() == Some("retry_clock_limit")),
+        "expected truncation_reason `retry_clock_limit`: {:#?}",
+        report_limit.stories
+    );
+}
+
 
 
 
