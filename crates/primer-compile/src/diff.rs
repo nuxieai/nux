@@ -1082,6 +1082,691 @@ pub fn summarize(checked: &Checked) -> ProgramSurface {
     }
 }
 
+/// Extracts the expected [`ProgramSurface`] after renaming the single resolved
+/// declaration `symbol` from `old_name` to `new_name` by mutating only that
+/// symbol's identity in a cloned [`Checked`] AST before fingerprinting.
+///
+/// Because renaming happens on the typed AST prior to hashing/summarization:
+/// - Hashed `#h:...` fingerprints (expressions longer than 256 bytes) match
+///   exactly without post-hoc string rewriting.
+/// - Same-spelling identifiers belonging to other symbols (such as route URLs
+///   like `"/home"` when renaming route `home`, or unrelated shape fields) are
+///   never touched.
+/// - Local `send` / `extern` renames propagate consistently through call
+///   targets, guards, and witness paths.
+pub fn summarize_with_symbol_rename(
+    checked: &Checked,
+    symbol: crate::refs::SymbolId,
+    old_name: &str,
+    new_name: &str,
+) -> ProgramSurface {
+    let mut renamed = checked.clone();
+    apply_symbol_rename_to_checked(&mut renamed, symbol, old_name, new_name);
+    summarize(&renamed)
+}
+
+fn apply_symbol_rename_to_checked(
+    checked: &mut Checked,
+    symbol: crate::refs::SymbolId,
+    old_name: &str,
+    new_name: &str,
+) {
+    use crate::refs::SymbolId;
+    match symbol {
+        SymbolId::Component(cid) => {
+            if let Some(comp) = checked.components.get_mut(cid.0) {
+                comp.name.text = new_name.to_owned();
+            }
+            for comp in &mut checked.components {
+                rename_use_sites_in_view(&mut comp.view, cid, old_name, new_name);
+            }
+        }
+        SymbolId::Action { component, index } => {
+            if let Some(action) = checked
+                .components
+                .get_mut(component.0)
+                .and_then(|c| c.actions.get_mut(index))
+            {
+                action.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::State { component, index } => {
+            if let Some(comp) = checked.components.get_mut(component.0) {
+                if let Some(state) = comp.states.get_mut(index) {
+                    state.name.text = new_name.to_owned();
+                }
+                if let Some(router) = comp.router.as_mut()
+                    && router.state == index
+                {
+                    router.name.text = new_name.to_owned();
+                }
+            }
+        }
+        SymbolId::Derive { component, index } => {
+            if let Some(derive) = checked
+                .components
+                .get_mut(component.0)
+                .and_then(|c| c.derives.get_mut(index))
+            {
+                derive.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::Resource { component, index } => {
+            if let Some(read) = checked
+                .components
+                .get_mut(component.0)
+                .and_then(|c| c.reads.get_mut(index))
+            {
+                read.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::HostResource(rid) => {
+            if let Some(res) = checked.resources.get_mut(rid.0) {
+                res.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::Mutation { component, index } => {
+            if let Some(m) = checked
+                .components
+                .get_mut(component.0)
+                .and_then(|c| c.mutations.get_mut(index))
+            {
+                m.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::Prop { component, index } => {
+            if let Some(prop) = checked
+                .components
+                .get_mut(component.0)
+                .and_then(|c| c.props.get_mut(index))
+            {
+                prop.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::Shape(sid) => {
+            if let Some(shape) = checked.shapes.get_mut(sid.0) {
+                shape.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::ShapeField { shape, index } => {
+            if let Some(field) = checked
+                .shapes
+                .get_mut(shape.0)
+                .and_then(|s| s.fields.get_mut(index))
+            {
+                field.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::Function(fid) => {
+            if let Some(func) = checked.functions.get_mut(fid.0) {
+                func.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::Fact(fid) => {
+            if let Some(fact) = checked.facts.get_mut(fid.0) {
+                fact.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::Extern(eid) => {
+            if let Some(ext) = checked.externs.get_mut(eid.0) {
+                ext.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::Send(sid) => {
+            if let Some(send) = checked.sends.get_mut(sid.0) {
+                send.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::Route { component, index } => {
+            if let Some(route) = checked
+                .components
+                .get_mut(component.0)
+                .and_then(|c| c.router.as_mut())
+                .and_then(|r| r.routes.get_mut(index))
+            {
+                route.name.text = new_name.to_owned();
+            }
+            rename_route_name_comparisons_in_checked(checked, old_name, new_name);
+        }
+        SymbolId::Event(_) => {
+            if let Some(root) = checked.components.get_mut(checked.root.0) {
+                for hearing in &mut root.hearings {
+                    if !hearing.host.starts_with('$') {
+                        if hearing.host == old_name {
+                            hearing.host = new_name.to_owned();
+                        }
+                        if hearing.event.text == old_name {
+                            hearing.event.text = new_name.to_owned();
+                        }
+                    }
+                }
+            }
+            if let Some(goal) = checked.goal.as_mut()
+                && goal.event == old_name
+            {
+                goal.event = new_name.to_owned();
+            }
+        }
+        SymbolId::Task { component, index } => {
+            if let Some(task) = checked
+                .components
+                .get_mut(component.0)
+                .and_then(|c| c.tasks.get_mut(index))
+            {
+                task.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::Operation(idx) => {
+            if let Some(desc) = checked.compiled_operations.descriptors.get_mut(idx) {
+                desc.name = new_name.to_owned();
+            }
+        }
+        SymbolId::TypeAlias(_) | SymbolId::Style(_) | SymbolId::ThemeToken(_) => {}
+    }
+}
+
+fn rename_use_sites_in_view(
+    nodes: &mut [ViewNode],
+    target: ComponentId,
+    old_name: &str,
+    new_name: &str,
+) {
+    for node in nodes {
+        match node {
+            ViewNode::Element(el) => {
+                rename_use_sites_in_view(&mut el.children, target, old_name, new_name);
+            }
+            ViewNode::Use(used) => {
+                if used.component == target && used.name.text == old_name {
+                    used.name.text = new_name.to_owned();
+                }
+                rename_use_sites_in_view(&mut used.children, target, old_name, new_name);
+            }
+            ViewNode::If {
+                then, otherwise, ..
+            } => {
+                rename_use_sites_in_view(
+                    core::slice::from_mut(then.as_mut()),
+                    target,
+                    old_name,
+                    new_name,
+                );
+                if let Some(other) = otherwise {
+                    rename_use_sites_in_view(
+                        core::slice::from_mut(other.as_mut()),
+                        target,
+                        old_name,
+                        new_name,
+                    );
+                }
+            }
+            ViewNode::For(rows) => {
+                if rows.row.component == target && rows.row.name.text == old_name {
+                    rows.row.name.text = new_name.to_owned();
+                }
+                rename_use_sites_in_view(&mut rows.row.children, target, old_name, new_name);
+                rename_use_sites_in_view(&mut rows.body, target, old_name, new_name);
+            }
+            ViewNode::Match { cases, .. } => {
+                for case in cases {
+                    rename_use_sites_in_view(
+                        core::slice::from_mut(case.shows.as_mut()),
+                        target,
+                        old_name,
+                        new_name,
+                    );
+                }
+            }
+            ViewNode::Children { .. } => {}
+        }
+    }
+}
+
+fn is_entry_name_expr_ast(expr: &Expr) -> bool {
+    let mut cur = expr;
+    let mut depth = 0usize;
+    while depth < 64 {
+        match &cur.kind {
+            ExprKind::As(inner) | ExprKind::Unwrap(inner) => {
+                cur = inner;
+                depth = depth.saturating_add(1);
+            }
+            ExprKind::Match { cases, .. }
+                if matches!(
+                    cases.as_slice(),
+                    [
+                        checked::Case {
+                            pattern: Pattern::None | Pattern::NotGiven,
+                            value: Expr { kind: ExprKind::None, .. },
+                            ..
+                        },
+                        checked::Case { pattern: Pattern::Else, .. },
+                    ]
+                ) =>
+            {
+                let Some(some_case) = cases.get(1) else {
+                    return false;
+                };
+                cur = &some_case.value;
+                depth = depth.saturating_add(1);
+            }
+            ExprKind::Field {
+                field: Field::Entry(EntryField::Name),
+                ..
+            } => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn rewrite_route_text_literal(expr: &mut Expr, old_name: &str, new_name: &str) {
+    match &mut expr.kind {
+        ExprKind::Text(text) if text == old_name => {
+            *text = new_name.to_owned();
+        }
+        ExprKind::As(inner) => rewrite_route_text_literal(inner, old_name, new_name),
+        _ => {}
+    }
+}
+
+fn rename_route_name_comparisons_in_expr(expr: &mut Expr, old_name: &str, new_name: &str) {
+    match &mut expr.kind {
+        ExprKind::Binary {
+            operator: crate::syntax::Operator::Equal | crate::syntax::Operator::NotEqual,
+            left,
+            right,
+        } => {
+            if is_entry_name_expr_ast(left) {
+                rewrite_route_text_literal(right, old_name, new_name);
+            } else if is_entry_name_expr_ast(right) {
+                rewrite_route_text_literal(left, old_name, new_name);
+            }
+            rename_route_name_comparisons_in_expr(left, old_name, new_name);
+            rename_route_name_comparisons_in_expr(right, old_name, new_name);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            rename_route_name_comparisons_in_expr(left, old_name, new_name);
+            rename_route_name_comparisons_in_expr(right, old_name, new_name);
+        }
+        ExprKind::Template(parts) => {
+            for part in parts {
+                if let Part::Value(v) = part {
+                    rename_route_name_comparisons_in_expr(v, old_name, new_name);
+                }
+            }
+        }
+        ExprKind::List(items) => {
+            for item in items {
+                rename_route_name_comparisons_in_expr(item, old_name, new_name);
+            }
+        }
+        ExprKind::Field { of, .. }
+        | ExprKind::Unwrap(of)
+        | ExprKind::Not(of)
+        | ExprKind::Negative(of)
+        | ExprKind::Given { value: of, .. }
+        | ExprKind::As(of) => rename_route_name_comparisons_in_expr(of, old_name, new_name),
+        ExprKind::Index { of, index } => {
+            rename_route_name_comparisons_in_expr(of, old_name, new_name);
+            rename_route_name_comparisons_in_expr(index, old_name, new_name);
+        }
+        ExprKind::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            rename_route_name_comparisons_in_expr(condition, old_name, new_name);
+            rename_route_name_comparisons_in_expr(then, old_name, new_name);
+            rename_route_name_comparisons_in_expr(otherwise, old_name, new_name);
+        }
+        ExprKind::Match { value, cases } => {
+            rename_route_name_comparisons_in_expr(value, old_name, new_name);
+            for case in cases {
+                rename_route_name_comparisons_in_expr(&mut case.value, old_name, new_name);
+            }
+        }
+        ExprKind::Call(call) => match call {
+            Call::Function { arguments, .. } => {
+                for arg in arguments {
+                    rename_route_name_comparisons_in_expr(&mut arg.value, old_name, new_name);
+                }
+            }
+            Call::Shape { fields, .. } => {
+                for field in fields {
+                    rename_route_name_comparisons_in_expr(field, old_name, new_name);
+                }
+            }
+            Call::Since(of)
+            | Call::Valid { of, .. }
+            | Call::Problem { of, .. }
+            | Call::BuiltinLength(of)
+            | Call::BuiltinAbs(of)
+            | Call::BuiltinParseInt(of)
+            | Call::BuiltinParseNumber(of)
+            | Call::BuiltinRound { value: of, .. }
+            | Call::BuiltinSum { list: of, .. }
+            | Call::BuiltinSortBy { list: of, .. } => {
+                rename_route_name_comparisons_in_expr(of, old_name, new_name);
+            }
+            Call::BuiltinParseDigits { text, width } => {
+                rename_route_name_comparisons_in_expr(text, old_name, new_name);
+                rename_route_name_comparisons_in_expr(width, old_name, new_name);
+            }
+            Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
+                rename_route_name_comparisons_in_expr(list, old_name, new_name);
+                rename_route_name_comparisons_in_expr(body, old_name, new_name);
+            }
+            Call::Router(RouterCall::Path { values, .. }) => {
+                for v in values {
+                    rename_route_name_comparisons_in_expr(v, old_name, new_name);
+                }
+            }
+            Call::Router(RouterCall::Change { router, place, .. }) => {
+                rename_route_name_comparisons_in_expr(router, old_name, new_name);
+                if let Some(p) = place {
+                    rename_route_name_comparisons_in_expr(p, old_name, new_name);
+                }
+            }
+            Call::Router(RouterCall::Top { router } | RouterCall::Depth { router }) => {
+                rename_route_name_comparisons_in_expr(router, old_name, new_name);
+            }
+            Call::Router(RouterCall::Query { entry, .. }) => {
+                rename_route_name_comparisons_in_expr(entry, old_name, new_name);
+            }
+            Call::Router(RouterCall::New)
+            | Call::Pending(_)
+            | Call::Failed(_)
+            | Call::Failure(_)
+            | Call::ReadPending(_)
+            | Call::ReadFailed(_)
+            | Call::ReadFailure(_)
+            | Call::Current(_)
+            | Call::Env(_) => {}
+        },
+        ExprKind::Number(_)
+        | ExprKind::Boolean(_)
+        | ExprKind::Text(_)
+        | ExprKind::None
+        | ExprKind::Duration(_)
+        | ExprKind::Read(_)
+        | ExprKind::Refused => {}
+    }
+}
+
+fn rename_route_name_comparisons_in_steps(steps: &mut [Step], old_name: &str, new_name: &str) {
+    for step in steps {
+        match step {
+            Step::Assign { value, .. } | Step::Let { value, .. } => {
+                rename_route_name_comparisons_in_expr(value, old_name, new_name);
+            }
+            Step::If {
+                condition,
+                then,
+                otherwise,
+                ..
+            } => {
+                rename_route_name_comparisons_in_expr(condition, old_name, new_name);
+                rename_route_name_comparisons_in_steps(then, old_name, new_name);
+                if let Some(other) = otherwise {
+                    rename_route_name_comparisons_in_steps(other, old_name, new_name);
+                }
+            }
+            Step::Match { subject, cases, .. } => {
+                rename_route_name_comparisons_in_expr(subject, old_name, new_name);
+                for case in cases {
+                    rename_route_name_comparisons_in_steps(&mut case.steps, old_name, new_name);
+                }
+            }
+            Step::SendInto { arguments, .. } | Step::Send { arguments, .. } => {
+                for arg in arguments {
+                    rename_route_name_comparisons_in_expr(&mut arg.value, old_name, new_name);
+                }
+            }
+            Step::Action { arguments, .. } | Step::Prop { arguments, .. } => {
+                for arg in arguments {
+                    rename_route_name_comparisons_in_expr(arg, old_name, new_name);
+                }
+            }
+            Step::Haptic {
+                preset, intensity, ..
+            } => {
+                rename_route_name_comparisons_in_expr(preset, old_name, new_name);
+                if let Some(i) = intensity {
+                    rename_route_name_comparisons_in_expr(i, old_name, new_name);
+                }
+            }
+            Step::Request { .. }
+            | Step::Clear { .. }
+            | Step::Refresh { .. }
+            | Step::Fire { .. } => {}
+        }
+    }
+}
+
+fn rename_route_name_comparisons_in_shown(shown: &mut Shown, old_name: &str, new_name: &str) {
+    match shown {
+        Shown::Bound(expr) | Shown::Fixed(expr) => {
+            rename_route_name_comparisons_in_expr(expr, old_name, new_name);
+        }
+        Shown::Apart(parts) => {
+            for p in parts {
+                rename_route_name_comparisons_in_shown(p, old_name, new_name);
+            }
+        }
+        Shown::Chosen {
+            condition,
+            then,
+            otherwise,
+        } => {
+            rename_route_name_comparisons_in_expr(condition, old_name, new_name);
+            rename_route_name_comparisons_in_shown(then, old_name, new_name);
+            rename_route_name_comparisons_in_shown(otherwise, old_name, new_name);
+        }
+        _ => {}
+    }
+}
+
+fn rename_route_name_comparisons_in_press(press: &mut Press, old_name: &str, new_name: &str) {
+    let args = match press {
+        Press::Action { arguments, .. } | Press::Prop { arguments, .. } => arguments,
+    };
+    for arg in args {
+        rename_route_name_comparisons_in_expr(arg, old_name, new_name);
+    }
+}
+
+fn rename_route_name_comparisons_in_fills(fills: &mut [Fill], old_name: &str, new_name: &str) {
+    for fill in fills {
+        match fill {
+            Fill::Value(expr) => rename_route_name_comparisons_in_expr(expr, old_name, new_name),
+            Fill::Action { leading, .. } | Fill::Prop { leading, .. } => {
+                for expr in leading {
+                    rename_route_name_comparisons_in_expr(expr, old_name, new_name);
+                }
+            }
+            Fill::Request { .. } => {}
+        }
+    }
+}
+
+fn rename_route_name_comparisons_in_view(
+    nodes: &mut [ViewNode],
+    old_name: &str,
+    new_name: &str,
+) {
+    for node in nodes {
+        match node {
+            ViewNode::Element(el) => {
+                if let Some(disabled) = el.disabled.as_mut() {
+                    rename_route_name_comparisons_in_shown(disabled, old_name, new_name);
+                }
+                for press in [
+                    el.press.as_mut(),
+                    el.swiperight.as_mut(),
+                    el.swipeleft.as_mut(),
+                    el.swipeup.as_mut(),
+                    el.swipedown.as_mut(),
+                    el.animationend.as_mut(),
+                    el.animationcue.as_mut(),
+                    el.transitionend.as_mut(),
+                    el.blur.as_mut(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    rename_route_name_comparisons_in_press(press, old_name, new_name);
+                }
+                if let Some(overlay) = el.overlay.as_mut()
+                    && let Some(dismiss) = overlay.dismiss.as_mut()
+                {
+                    rename_route_name_comparisons_in_press(dismiss, old_name, new_name);
+                }
+                if let Some(input) = el.input.as_mut() {
+                    if let Some(p) = input.change.as_mut() {
+                        rename_route_name_comparisons_in_press(p, old_name, new_name);
+                    }
+                    if let Some(p) = input.submit.as_mut() {
+                        rename_route_name_comparisons_in_press(p, old_name, new_name);
+                    }
+                }
+                if let Some(toggle) = el.toggle.as_mut()
+                    && let Some(p) = toggle.change.as_mut()
+                {
+                    rename_route_name_comparisons_in_press(p, old_name, new_name);
+                }
+                if let Some(slider) = el.slider.as_mut()
+                    && let Some(p) = slider.change.as_mut()
+                {
+                    rename_route_name_comparisons_in_press(p, old_name, new_name);
+                }
+                if let Some(select) = el.select.as_mut()
+                    && let Some(p) = select.change.as_mut()
+                {
+                    rename_route_name_comparisons_in_press(p, old_name, new_name);
+                }
+                if let Some(scroll) = el.scroll.as_mut()
+                    && let Some(p) = scroll.change.as_mut()
+                {
+                    rename_route_name_comparisons_in_press(p, old_name, new_name);
+                }
+                if let Some(app) = el.app.as_mut() {
+                    for ev in &mut app.events {
+                        rename_route_name_comparisons_in_press(&mut ev.press, old_name, new_name);
+                    }
+                }
+                rename_route_name_comparisons_in_view(&mut el.children, old_name, new_name);
+            }
+            ViewNode::Use(used) => {
+                rename_route_name_comparisons_in_fills(&mut used.fills, old_name, new_name);
+                rename_route_name_comparisons_in_view(&mut used.children, old_name, new_name);
+            }
+            ViewNode::If {
+                condition,
+                then,
+                otherwise,
+                ..
+            } => {
+                rename_route_name_comparisons_in_expr(condition, old_name, new_name);
+                rename_route_name_comparisons_in_view(
+                    core::slice::from_mut(then.as_mut()),
+                    old_name,
+                    new_name,
+                );
+                if let Some(other) = otherwise {
+                    rename_route_name_comparisons_in_view(
+                        core::slice::from_mut(other.as_mut()),
+                        old_name,
+                        new_name,
+                    );
+                }
+            }
+            ViewNode::For(rows) => {
+                rename_route_name_comparisons_in_expr(&mut rows.list, old_name, new_name);
+                rename_route_name_comparisons_in_expr(&mut rows.key, old_name, new_name);
+                rename_route_name_comparisons_in_fills(&mut rows.row.fills, old_name, new_name);
+                rename_route_name_comparisons_in_view(&mut rows.row.children, old_name, new_name);
+                rename_route_name_comparisons_in_view(&mut rows.body, old_name, new_name);
+            }
+            ViewNode::Match { arm, cases, .. } => {
+                rename_route_name_comparisons_in_expr(arm, old_name, new_name);
+                for case in cases {
+                    rename_route_name_comparisons_in_view(
+                        core::slice::from_mut(case.shows.as_mut()),
+                        old_name,
+                        new_name,
+                    );
+                }
+            }
+            ViewNode::Children { .. } => {}
+        }
+    }
+}
+
+fn rename_route_name_comparisons_in_checked(
+    checked: &mut Checked,
+    old_name: &str,
+    new_name: &str,
+) {
+    for fact in &mut checked.facts {
+        rename_route_name_comparisons_in_expr(&mut fact.value, old_name, new_name);
+    }
+    for func in &mut checked.functions {
+        rename_route_name_comparisons_in_expr(&mut func.body, old_name, new_name);
+    }
+    for steps_decl in &mut checked.steps {
+        rename_route_name_comparisons_in_steps(&mut steps_decl.steps, old_name, new_name);
+        if let Some(answer) = steps_decl.answer.as_mut() {
+            rename_route_name_comparisons_in_expr(answer, old_name, new_name);
+        }
+    }
+    for m in &mut checked.matched {
+        if let Some(expr) = m.as_mut() {
+            rename_route_name_comparisons_in_expr(expr, old_name, new_name);
+        }
+    }
+    for comp in &mut checked.components {
+        for state in &mut comp.states {
+            rename_route_name_comparisons_in_expr(&mut state.value, old_name, new_name);
+        }
+        for derive in &mut comp.derives {
+            rename_route_name_comparisons_in_expr(&mut derive.value, old_name, new_name);
+        }
+        for read in &mut comp.reads {
+            for arg in &mut read.arguments {
+                rename_route_name_comparisons_in_expr(&mut arg.value, old_name, new_name);
+            }
+            if let Some(when) = read.when.as_mut() {
+                rename_route_name_comparisons_in_expr(when, old_name, new_name);
+            }
+        }
+        for action in &mut comp.actions {
+            rename_route_name_comparisons_in_steps(&mut action.steps, old_name, new_name);
+        }
+        for task in &mut comp.tasks {
+            rename_route_name_comparisons_in_expr(&mut task.when, old_name, new_name);
+            if let Some(key) = task.key.as_mut() {
+                rename_route_name_comparisons_in_expr(key, old_name, new_name);
+            }
+        }
+        if let Some(router) = comp.router.as_mut() {
+            for route in &mut router.routes {
+                rename_route_name_comparisons_in_fills(&mut route.fills, old_name, new_name);
+            }
+        }
+        rename_route_name_comparisons_in_view(&mut comp.view, old_name, new_name);
+        if let Some(animator) = comp.animator.as_mut() {
+            for layer in &mut animator.layers {
+                for state in &mut layer.states {
+                    if let Some(entered) = state.entered.as_mut() {
+                        rename_route_name_comparisons_in_press(entered, old_name, new_name);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl<'a> Extractor<'a> {
     fn new(checked: &'a Checked) -> Self {
         let mut root_reads_mutation_failure = BTreeSet::new();

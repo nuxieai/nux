@@ -301,6 +301,23 @@ fn write_not_found(out: &mut dyn Write, json: bool, selector: &str, message: &st
     }
 }
 
+fn disambiguated_candidate_selector(
+    candidate: &SymbolDef,
+    file: &str,
+    candidates: &[&SymbolDef],
+) -> String {
+    let dup_qname = candidates
+        .iter()
+        .filter(|other| other.qualified_name == candidate.qualified_name)
+        .count()
+        > 1;
+    if candidate.owner.is_none() || dup_qname {
+        format!("{file}::{}", candidate.qualified_name)
+    } else {
+        candidate.qualified_name.clone()
+    }
+}
+
 fn write_ambiguous(
     out: &mut dyn Write,
     json: bool,
@@ -326,10 +343,11 @@ fn write_ambiguous(
             let file = file_paths
                 .get(c.file.0)
                 .map_or("<unknown>", String::as_str);
+            let qualified_hint = disambiguated_candidate_selector(c, file, candidates);
             let _ = write!(
                 buf,
                 "{{\"qualified_name\":{},\"kind\":{},\"file\":{},\"line\":{},\"column\":{}}}",
-                json_string(&c.qualified_name),
+                json_string(&qualified_hint),
                 json_string(c.kind.as_str()),
                 json_string(file),
                 c.name_span.start.line,
@@ -348,10 +366,11 @@ fn write_ambiguous(
             let file = file_paths
                 .get(c.file.0)
                 .map_or("<unknown>", String::as_str);
+            let qualified_hint = disambiguated_candidate_selector(c, file, candidates);
             let _ = writeln!(
                 out,
                 "  {} ({}) at {}:{}:{}",
-                c.qualified_name,
+                qualified_hint,
                 c.kind.as_str(),
                 file,
                 c.name_span.start.line,

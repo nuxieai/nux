@@ -56,6 +56,12 @@ pub fn is_builtin_placement_attr(word: &str) -> bool {
         || word == TRANSITION
 }
 
+/// Whether `word` is a semantically special route name (`notfound`, the
+/// unmatched-link fallback route).
+pub fn is_special_route_name(word: &str) -> bool {
+    word == NOTFOUND
+}
+
 /// Every style property the language names: every property in [`LOOK`]
 /// plus the CSS properties refused by name.
 pub(crate) const STYLE_PROPERTIES: &[&str] = &flatten::STYLE_PROPERTIES;

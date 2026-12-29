@@ -8,10 +8,11 @@
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use primer_codemod::{RenameOptions, RenameRefusal, RenameReport, rename_folder};
+use primer_codemod::{FileChange, RenameOptions, RenameRefusal, RenameReport, rename_folder};
 use primer_compile::json_string;
 use primer_compile::{Asset, ResolvedMedia};
 use primer_folder::{
@@ -23,7 +24,6 @@ use crate::check::{
     ensure_folder, is_flag, load_excluding, load_external_libraries, load_resolved_media,
     parse_lib_arg, parse_platform_arg, resolve_cli_platform, twice, validate_model3d_assets,
 };
-use crate::fix::write_folder_file;
 use crate::manifest_config::{ProjectKind, TargetPlatform};
 use crate::said::{self, Said};
 use crate::{CLEAN, JSON, REFUSED, asks_help, json_asked, lossy, usage};
@@ -343,12 +343,10 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         return REFUSED;
     }
 
-    if asked.write {
-        for change in &report.files {
-            if let Err(said) = write_folder_file(&asked.folder, &change.path, &change.after) {
-                return said::say(out, asked.json, &[said]);
-            }
-        }
+    if asked.write
+        && let Err(said) = write_folder_files_atomically(&asked.folder, &report.files)
+    {
+        return said::say(out, asked.json, &[said]);
     }
 
     if asked.json {
@@ -359,6 +357,144 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         let _ = out.write_all(text.as_bytes());
     }
     CLEAN
+}
+
+/// Stages all modified files into sibling temp files and commits them via
+/// `fs::rename`, with pre-flight symlink/read-only validation and full
+/// rollback of already-committed files if any write or rename fails.
+fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Result<(), Said> {
+    let mut targets: Vec<(PathBuf, Option<fs::Permissions>, &FileChange)> =
+        Vec::with_capacity(changes.len());
+
+    // 1. Pre-flight validate every target path before touching disk.
+    for change in changes {
+        let disk_path = change
+            .path
+            .split('/')
+            .fold(folder.to_path_buf(), |acc, part| acc.join(part));
+        let perms = match fs::symlink_metadata(&disk_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(Said::about(
+                        &said::NOT_WRITTEN,
+                        change.path.clone(),
+                        format!("refusing to write through symbolic link `{}`", change.path),
+                    ));
+                }
+                if meta.permissions().readonly() {
+                    return Err(Said::about(
+                        &said::NOT_WRITTEN,
+                        change.path.clone(),
+                        format!(
+                            "`{}` is read-only and cannot be written; no files were modified",
+                            change.path
+                        ),
+                    ));
+                }
+                Some(meta.permissions())
+            }
+            Err(_) => None,
+        };
+        targets.push((disk_path, perms, change));
+    }
+
+    // 2. Stage every updated file to a unique sibling temporary file.
+    let pid = std::process::id();
+    let mut staged: Vec<(PathBuf, PathBuf, &FileChange)> = Vec::with_capacity(targets.len());
+    for (idx, (disk_path, perms, change)) in targets.into_iter().enumerate() {
+        let parent = disk_path.parent().unwrap_or(folder);
+        let mut created: Option<(PathBuf, fs::File)> = None;
+        for attempt in 0u32..64 {
+            let candidate = parent.join(format!(".nux-rename-{pid}-{idx}-{attempt}.tmp"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    cleanup_temp_files(&staged);
+                    return Err(Said::about(
+                        &said::NOT_WRITTEN,
+                        change.path.clone(),
+                        format!(
+                            "`{}` could not be staged: {err}; no files were modified",
+                            change.path
+                        ),
+                    ));
+                }
+            }
+        }
+        let Some((tmp_path, mut tmp_file)) = created else {
+            cleanup_temp_files(&staged);
+            return Err(Said::about(
+                &said::NOT_WRITTEN,
+                change.path.clone(),
+                format!(
+                    "`{}` could not allocate a staging file; no files were modified",
+                    change.path
+                ),
+            ));
+        };
+        if let Err(err) = tmp_file
+            .write_all(change.after.as_bytes())
+            .and_then(|()| tmp_file.flush())
+        {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            cleanup_temp_files(&staged);
+            return Err(Said::about(
+                &said::NOT_WRITTEN,
+                change.path.clone(),
+                format!(
+                    "`{}` could not be written: {err}; no files were modified",
+                    change.path
+                ),
+            ));
+        }
+        drop(tmp_file);
+        if let Some(orig_perms) = perms {
+            let _ = fs::set_permissions(&tmp_path, orig_perms);
+        }
+        staged.push((tmp_path, disk_path, change));
+    }
+
+    // 3. Commit every staged file via atomic same-filesystem rename; roll back
+    //    any already-committed files if a later rename fails.
+    let mut committed: Vec<(PathBuf, &FileChange)> = Vec::with_capacity(staged.len());
+    let mut staged_iter = staged.into_iter();
+    while let Some((tmp_path, disk_path, change)) = staged_iter.next() {
+        if let Err(err) = fs::rename(&tmp_path, &disk_path) {
+            let _ = fs::remove_file(&tmp_path);
+            for (remaining_tmp, _, _) in staged_iter {
+                let _ = fs::remove_file(&remaining_tmp);
+            }
+            for (prev_path, prev_change) in committed.into_iter().rev() {
+                let _ = fs::write(&prev_path, prev_change.before.as_bytes());
+            }
+            return Err(Said::about(
+                &said::NOT_WRITTEN,
+                change.path.clone(),
+                format!(
+                    "`{}` could not be committed: {err}; earlier writes were rolled back",
+                    change.path
+                ),
+            ));
+        }
+        committed.push((disk_path, change));
+    }
+
+    Ok(())
+}
+
+fn cleanup_temp_files(staged: &[(PathBuf, PathBuf, &FileChange)]) {
+    for (tmp_path, _, _) in staged {
+        let _ = fs::remove_file(tmp_path);
+    }
 }
 
 fn refusal_tag(refusal: &RenameRefusal) -> &'static str {

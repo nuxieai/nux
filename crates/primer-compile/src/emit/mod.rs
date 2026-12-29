@@ -4420,6 +4420,9 @@ impl<'p> Emit<'p> {
         let provides = self.provides(&tables);
         let limits = primer_plan::PlanLimits::for_budget(self.program.budget);
         let table_summary = PlanTableSummary::from_tables(&tables, self.meter);
+        if self.meter.out() {
+            return Err(self.out_of_work());
+        }
         nux_machine::load_plan_with_limits(tables, &provides, limits)
             .map_err(|error| self.load_refused(&error, Some(&table_summary)))
     }

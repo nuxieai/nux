@@ -1454,3 +1454,217 @@ export component EggsPage
     assert!(matches!(index.resolve_selector("double", &paths), SelectorResolution::Exact(d) if d.kind == SymbolKind::Function));
     assert!(matches!(index.resolve_selector("Item.title", &paths), SelectorResolution::Exact(d) if d.kind == SymbolKind::ShapeField));
 }
+
+#[test]
+fn symbol_index_covers_hearings_stack_router_route_comparisons_story_aliases_nested_fields_and_top_level_ambiguity() {
+    use primer_compile::refs::{RefKind, SelectorResolution, SymbolKind};
+    use primer_compile::{CheckOptions, check_with_options};
+
+    let files = [
+        (
+            "main.pr",
+            "\
+use Order from \"./events\"
+use started as launch from \"./events\"
+use log_order as send_log from \"./events\"
+use save_order as call_save from \"./events\"
+
+routes nav
+  home \"/home\"
+  detail \"/detail\"
+
+derive count = 1
+
+component App
+  state count = 0
+  mutation saved: Order
+
+  derive on_home = match top(nav) { case some(entry) => entry.name == \"home\", case none => false }
+
+  derive opt_home = top(nav)?.name == some(\"home\")
+
+  on launch
+    once(open)
+
+  action open
+    nav = push(nav, path(\"home\"))
+    send_log(order=Order(amount=42))
+    send saved = call_save(order=Order(amount=42))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        Page(flag=on_home and opt_home)
+      if e.name == \"detail\"
+        Page(flag=false)
+
+component Page
+  props
+    flag: boolean
+  view
+    text `${flag ? \"yes\" : \"no\"}`
+",
+        ),
+        (
+            "events.pr",
+            "\
+export shape Order
+  amount: number
+
+export event client started()
+export send log_order(order: Order)  needs server
+export send save_order(order: Order): Order  needs client
+",
+        ),
+        (
+            "main.test.pr",
+            "\
+test \"covers aliases and nested fields\"
+  event launch
+  expect sent send_log order.amount=42
+  expect state pending(saved)
+  call_save answers amount=42
+  expect state not pending(saved)
+",
+        ),
+    ];
+
+    let checked = check_with_options(
+        &files,
+        CheckOptions { collect_refs: true, ..CheckOptions::default() },
+        "main",
+    )
+    .expect("compiles cleanly with collect_refs");
+    let index = checked.symbols.as_ref().expect("SymbolIndex populated");
+    let paths: Vec<String> = checked.files.iter().map(|f| format!("{}.pr", f.path)).collect();
+
+    let main_file_idx = checked
+        .files
+        .iter()
+        .position(|f| f.path == "main")
+        .expect("main file");
+
+    // 1. Hearing action (`on launch / once(open)`) is indexed as a Call ref to `App.open`.
+    let SelectorResolution::Exact(open_def) = index.resolve_selector("App.open", &paths) else {
+        panic!("expected Exact for App.open");
+    };
+    let open_refs = index.refs_for(open_def.id);
+    assert!(
+        open_refs.iter().any(|r| r.kind == RefKind::Call && r.file.0 == main_file_idx),
+        "expected Call ref to App.open from `on launch / once(open)`: {open_refs:#?}"
+    );
+
+    // 2. Router state read in `for e in stack(nav) key=e.id` is indexed as a Read ref to `App.nav`.
+    let SelectorResolution::Exact(nav_def) = index.resolve_selector("App.nav", &paths) else {
+        panic!("expected Exact for App.nav");
+    };
+    let nav_refs = index.refs_for(nav_def.id);
+    // Should include `top(nav)` x2, `nav = ...` (Write), `push(nav, ...)` (Read), AND `stack(nav)` (Read on line 29).
+    assert!(
+        nav_refs.iter().any(|r| r.kind == RefKind::Read && r.span.start.line == 29),
+        "expected Read ref on `stack(nav)` at line 29: {nav_refs:#?}"
+    );
+
+    // 3. Route comparisons outside stack rows (`entry.name == "home"` on line 16 and `top(nav)?.name == some("home")` on line 18).
+    let SelectorResolution::Exact(home_def) = index.resolve_selector("home", &paths) else {
+        panic!("expected Exact for route home");
+    };
+    let home_refs = index.refs_for(home_def.id);
+    assert!(
+        home_refs.iter().any(|r| r.kind == RefKind::RouteRef && r.quoted && r.span.start.line == 16),
+        "expected quoted RouteRef on `entry.name == \"home\"` (line 16): {home_refs:#?}"
+    );
+    assert!(
+        home_refs.iter().any(|r| r.kind == RefKind::RouteRef && r.quoted && r.span.start.line == 18),
+        "expected quoted RouteRef on `top(nav)?.name == some(\"home\")` (line 18): {home_refs:#?}"
+    );
+
+    // 4. Story references to aliased imports (`event launch`, `expect sent send_log`, `call_save answers`)
+    //    are marked `via_alias == true` by resolving aliases in the root scope file (`main.pr`).
+    let test_file_idx = checked
+        .files
+        .iter()
+        .position(|f| f.path.ends_with(".test"))
+        .expect("test file");
+    let SelectorResolution::Exact(ev_def) = index.resolve_selector("started", &paths) else {
+        panic!("expected Exact for event started");
+    };
+    assert!(
+        index
+            .refs_for(ev_def.id)
+            .iter()
+            .any(|r| r.file.0 == test_file_idx && r.kind == RefKind::StoryRef && r.via_alias),
+        "expected `event launch` in main.test.pr to be marked via_alias=true: {:#?}",
+        index.refs_for(ev_def.id)
+    );
+    let SelectorResolution::Exact(send_def) = index.resolve_selector("log_order", &paths) else {
+        panic!("expected Exact for send log_order");
+    };
+    assert!(
+        index
+            .refs_for(send_def.id)
+            .iter()
+            .any(|r| r.file.0 == test_file_idx && r.kind == RefKind::StoryRef && r.via_alias),
+        "expected `expect sent send_log` in main.test.pr to be marked via_alias=true: {:#?}",
+        index.refs_for(send_def.id)
+    );
+    let SelectorResolution::Exact(ext_def) = index.resolve_selector("save_order", &paths) else {
+        panic!("expected Exact for extern save_order");
+    };
+    assert!(
+        index
+            .refs_for(ext_def.id)
+            .iter()
+            .any(|r| r.file.0 == test_file_idx && r.kind == RefKind::StoryRef && r.via_alias),
+        "expected `call_save answers` in main.test.pr to be marked via_alias=true: {:#?}",
+        index.refs_for(ext_def.id)
+    );
+
+    // 5. Nested shape field in `expect sent send_log order.amount=42` is indexed as StoryRef.
+    let SelectorResolution::Exact(amount_def) = index.resolve_selector("Order.amount", &paths)
+    else {
+        panic!("expected Exact for Order.amount");
+    };
+    let amount_test_refs: Vec<_> = index
+        .refs_for(amount_def.id)
+        .into_iter()
+        .filter(|r| r.file.0 == test_file_idx)
+        .collect();
+    // Both `expect sent send_log order.amount=42` (line 3) and `call_save answers amount=42` (line 5).
+    assert!(
+        amount_test_refs.iter().any(|r| r.span.start.line == 3),
+        "expected nested `order.amount` in `expect sent` (line 3) to be indexed: {amount_test_refs:#?}"
+    );
+
+    // 6. `expect state pending(saved)` indexes `App.saved` as StoryRef.
+    let SelectorResolution::Exact(saved_def) = index.resolve_selector("App.saved", &paths) else {
+        panic!("expected Exact for App.saved");
+    };
+    assert!(
+        index
+            .refs_for(saved_def.id)
+            .iter()
+            .any(|r| r.file.0 == test_file_idx && r.kind == RefKind::StoryRef),
+        "expected `expect state pending(saved)` to index App.saved: {:#?}",
+        index.refs_for(saved_def.id)
+    );
+
+    // 7. Bare `count` is ambiguous between top-level `derive count` and `App.count`,
+    //    and disambiguates cleanly with `main.pr::count` and `App.count`.
+    match index.resolve_selector("count", &paths) {
+        SelectorResolution::Ambiguous(cands) => {
+            assert_eq!(cands.len(), 2, "expected 2 candidates for bare `count`: {cands:#?}");
+        }
+        other => panic!("expected Ambiguous for bare `count`, got {other:?}"),
+    }
+    let SelectorResolution::Exact(top_count) = index.resolve_selector("main.pr::count", &paths)
+    else {
+        panic!("expected Exact for `main.pr::count`");
+    };
+    assert_eq!(top_count.kind, SymbolKind::Fact);
+    let SelectorResolution::Exact(state_count) = index.resolve_selector("App.count", &paths)
+    else {
+        panic!("expected Exact for `App.count`");
+    };
+    assert_eq!(state_count.kind, SymbolKind::State);
+}

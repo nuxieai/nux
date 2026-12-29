@@ -3342,6 +3342,13 @@ impl<'a> Checker<'a> {
             self.raise(raised);
             return None;
         }
+        self.record_ref(
+            file,
+            written.span,
+            crate::refs::SymbolId::Action { component: ComponentId(component), index: action },
+            crate::refs::RefKind::Call,
+            Some(name.as_str()),
+        );
         Some(action)
     }
 
