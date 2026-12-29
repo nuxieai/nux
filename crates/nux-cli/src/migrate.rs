@@ -640,6 +640,7 @@ fn run_unwrap_some_migration(asked: RunArgs, out: &mut dyn Write) -> i32 {
                 declared_capabilities: cap_refs_storage.as_deref(),
                 verify_edits: false,
                 preview_empty_root: false,
+                collect_refs: false,
                 collect_redundant_some: true,
                 library_package: None,
                 library_exports: None,

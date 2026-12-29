@@ -325,11 +325,15 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
             host_features,
             targets: &target_refs,
             declared_capabilities: cap_refs,
+            library_package: None,
+            library_exports: None,
         },
     );
     let folder_refused = match folder_check {
         Compiled::Refused(refused) => Some(refused),
-        Compiled::Built(built) => validate_model3d_assets(&asked.folder, &built, &assets),
+        Compiled::Built(built) => {
+            validate_model3d_assets(&asked.folder, Some(&libraries), &built, &assets)
+        }
     };
     if let Some(refused) = folder_refused {
         let err = RenameRefusal::RecompileFailed(refused);

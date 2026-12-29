@@ -3490,6 +3490,12 @@ impl<'a> Checker<'a> {
         let mut out: Vec<out::ShapeField> = Vec::new();
         let mut copied_count = 0usize;
         let mut cross_shape_mismatch = false;
+        let record_cross_spread = self.collect_refs
+            && spread_source
+                .as_ref()
+                .is_some_and(|(_, src_shape, _, _)| src_shape.0 != shape);
+        let mut spread_copied_fields: Vec<String> = Vec::new();
+        let mut spread_explicit_overrides: Vec<String> = Vec::new();
         for (index, slot) in self.meter.each(fields.into_iter().enumerate()) {
             let Some((dst_name, field_ty)) = self
                 .shapes
@@ -3500,7 +3506,12 @@ impl<'a> Checker<'a> {
                 continue;
             };
             match slot {
-                Some(value) => out.push(out::ShapeField::Explicit(value)),
+                Some(value) => {
+                    if record_cross_spread {
+                        spread_explicit_overrides.push(dst_name);
+                    }
+                    out.push(out::ShapeField::Explicit(value));
+                }
                 None => {
                     if let Some((_, src_shape, ref base_expr, base_syn)) = spread_source
                         && let Some(src_index) = self
@@ -3516,6 +3527,9 @@ impl<'a> Checker<'a> {
                             .map_or_else(poison, |f| f.ty.clone());
                         if src_shape.0 == shape || src_ty == field_ty {
                             copied_count = copied_count.saturating_add(1);
+                            if record_cross_spread {
+                                spread_copied_fields.push(dst_name.clone());
+                            }
                             out.push(out::ShapeField::Copied {
                                 src_shape,
                                 src_index,
@@ -3562,6 +3576,22 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+        }
+        if record_cross_spread
+            && !spread_refused
+            && !cross_shape_mismatch
+            && copied_count > 0
+            && let Some((spread_span, src_shape, _, _)) = &spread_source
+            && let Some(refs) = self.symbol_refs.as_mut()
+        {
+            refs.record_implicit_spread_copy(crate::refs::ImplicitSpreadCopy {
+                file: out::FileId(cx.file()),
+                spread_span: *spread_span,
+                dst_shape: out::ShapeId(shape),
+                src_shape: *src_shape,
+                copied_fields: spread_copied_fields,
+                explicit_overrides: spread_explicit_overrides,
+            });
         }
         // Refuse zero-overlap cross-shape spreads (`src_shape != dst_shape` with 0 copied fields).
         if let Some((spread_span, src_shape, _, _)) = &spread_source

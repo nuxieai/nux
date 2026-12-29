@@ -256,7 +256,9 @@ pub fn check_spread_field_rename(
             .shapes
             .get(other_shape.0)
             .is_some_and(|s| s.fields.iter().any(|f| f.name.text == new_name));
-        let overridden = spread.explicit_overrides.iter().any(|f| f == new_name);
+        let overridden = spread.explicit_overrides.iter().any(|f| f == new_name)
+            || (spread.dst_shape == target_shape
+                && spread.explicit_overrides.iter().any(|f| f == old_name));
         if other_has_new && !overridden {
             conflicts.push(SpreadConflict {
                 file: file_path(spread.file),
@@ -488,6 +490,9 @@ fn make_check_options<'a>(options: &RenameOptions<'a>, collect_refs: bool) -> Ch
         declared_capabilities: options.declared_capabilities,
         verify_edits: false,
         preview_empty_root: false,
+        collect_redundant_some: false,
+        library_package: None,
+        library_exports: None,
         collect_refs,
     }
 }
@@ -1010,9 +1015,6 @@ fn check_route_name_reads_safety(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-    use primer_compile::refs::ImplicitSpreadCopy;
-    use primer_compile::syntax::Pos;
-
     use super::*;
 
     fn opts() -> RenameOptions<'static> {
@@ -1280,58 +1282,154 @@ test \"loads order\"
 
     #[test]
     fn cross_shape_spread_safety_refuses_lost_copy_and_new_implicit_match() {
+        // Real Wave A1 `..base` spreads (both cross-shape and same-shape),
+        // collection builtins (`find`/`any`/`all`/`count`/`contains`/`remove`),
+        // and open-value `match` (`Pattern::Text`/`Number`) — compiler populates
+        // `SymbolIndex::implicit_spread_copies` automatically!
         let files = vec![(
             "main.pr".to_owned(),
             "\
 shape Src
   mrr: number
   churn: number
-  extra: string
+  tag: string
 
 shape Dst
   mrr: number
+  note: option<number>
   extra: string
 
+routes nav
+  home \"/\"
+
+event client opened()
+
 component App
-  state s = Src(mrr=10, churn=1, extra=\"ok\")
-  state d = Dst(mrr=10, extra=\"ok\")
+  state base = Src(mrr=10, churn=1, tag=\"pro\")
+  state items = [Src(mrr=10, churn=1, tag=\"pro\")]
+  state latest = Src(mrr=0, churn=0, tag=\"\")
+
+  derive copy = Src(..base, churn=2)
+  derive projected = Dst(..base, extra=\"ok\")
+  derive matched = any(items, x => x.churn > 0)
+  derive all_pos = all(items, x => x.churn >= 0)
+  derive first_hit = find(items, x => x.churn == 1)
+  derive how_many = count(items, x => x.churn > 0)
+  derive has_base = contains(items, base)
+  derive pruned = remove(items, base)
+  derive tier_code = match base.tag { case \"pro\" => 1, case _ => 0 }
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+    latest = Src(..base, churn=3)
+
+  view
+    for e in stack(nav) key=e.id
+      Page(n=how_many + tier_code + copy.mrr + projected.mrr + latest.mrr, ok=matched and all_pos and has_base and length(pruned) >= 0)
+
+component Page
+  props
+    n: number
+    ok: boolean
+  view
+    text `${n} ${ok ? \"yes\" : \"no\"}`
 "
             .to_owned(),
         )];
+
+        // 0. Compiler automatically populates `implicit_spread_copies` for `Dst(..base, extra="ok")`.
         let handed: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
         let checked = check_with_options(
             &handed,
-            CheckOptions { collect_refs: true, ..CheckOptions::default() },
+            CheckOptions {
+                collect_refs: true,
+                ..CheckOptions::default()
+            },
             "main",
         )
-        .expect("compiles");
-        let mut index = checked.symbols.clone().expect("symbols");
-        let src_id = ShapeId(0);
-        let dst_id = ShapeId(1);
-        index.implicit_spread_copies.push(ImplicitSpreadCopy {
-            file: FileId(0),
-            spread_span: Span::new(Pos::new(10, 13), Pos::new(10, 18)),
-            dst_shape: dst_id,
-            src_shape: src_id,
-            copied_fields: vec!["mrr".to_owned()],
-            explicit_overrides: vec!["extra".to_owned()],
-        });
+        .expect("compiles cleanly");
+        let index = checked.symbols.as_ref().expect("symbols");
+        assert_eq!(
+            index.implicit_spread_copies.len(),
+            1,
+            "expected 1 cross-shape spread entry (excluding same-shape Src(..base)): {:#?}",
+            index.implicit_spread_copies
+        );
+        assert_eq!(index.implicit_spread_copies[0].copied_fields, vec!["mrr"]);
+        assert_eq!(index.implicit_spread_copies[0].explicit_overrides, vec!["extra"]);
 
-        // 1. Renaming `Src.mrr` -> `net_mrr` drops implicit copy of `mrr` -> refused!
-        let err1 = check_spread_field_rename(&index, &checked, src_id, "mrr", "net_mrr")
-            .expect_err("must refuse lost implicit copy");
-        assert!(matches!(err1, RenameRefusal::SpreadProjectionChanged { .. }));
-        assert!(err1.to_string().contains("implicitly copies `mrr`"));
+        // 1. Renaming `Src.mrr` -> `net_mrr` drops implicit copy of `mrr` in `Dst(..base, extra="ok")` -> REFUSED!
+        let err1 = rename_folder(&files, &opts(), "Src.mrr", "net_mrr")
+            .expect_err("must refuse lost implicit cross-shape copy");
+        assert!(matches!(err1, RenameRefusal::SpreadProjectionChanged { .. }), "{err1:?}");
+        assert!(err1.to_string().contains("implicitly copies `mrr`"), "{err1}");
 
-        // 2. Renaming `Dst.extra` -> `churn` newly matches `Src.churn` -> refused!
-        let err2 = check_spread_field_rename(&index, &checked, dst_id, "extra", "churn")
-            .expect_err("must refuse newly introduced implicit match");
-        assert!(matches!(err2, RenameRefusal::SpreadProjectionChanged { .. }));
-        assert!(err2.to_string().contains("newly start implicitly copying `churn`"));
+        // 2. Renaming un-overridden `Dst.note` -> `churn` newly matches `Src.churn` at `Dst(..base, extra="ok")` -> REFUSED!
+        let err2 = rename_folder(&files, &opts(), "Dst.note", "churn")
+            .expect_err("must refuse newly introduced implicit cross-shape match");
+        assert!(matches!(err2, RenameRefusal::SpreadProjectionChanged { .. }), "{err2:?}");
+        assert!(err2.to_string().contains("newly start implicitly copying `churn`"), "{err2}");
 
-        // 3. Renaming `Src.churn` -> `voluntary_churn` (neither copied nor matching Dst) -> allowed!
-        check_spread_field_rename(&index, &checked, src_id, "churn", "voluntary_churn")
-            .expect("safe field rename allowed");
+        // 3. Renaming `Src.churn` -> `voluntary_churn` (used in same-shape `Src(..base, churn=2)`,
+        //    collection builtins `any`/`all`/`find`/`count`) SUCCEEDS with zero semantic drift!
+        let r_churn = rename_folder(&files, &opts(), "Src.churn", "voluntary_churn")
+            .expect("renaming field used in same-shape spread & collection builtins must succeed");
+        let after_churn = &r_churn.files.first().expect("main.pr").after;
+        assert!(after_churn.contains("Src(..base, voluntary_churn=2)"), "{after_churn}");
+        assert!(after_churn.contains("any(items, x => x.voluntary_churn > 0)"), "{after_churn}");
+        assert!(after_churn.contains("find(items, x => x.voluntary_churn == 1)"), "{after_churn}");
+        assert!(after_churn.contains("count(items, x => x.voluntary_churn > 0)"), "{after_churn}");
+
+        // 4. Renaming `Src.tag` -> `tier` (used in Wave A1 open-value `match base.tag` and
+        //    implicitly copied in same-shape `Src(..base, churn=2)`) SUCCEEDS cleanly!
+        let r_tag = rename_folder(&files, &opts(), "Src.tag", "tier")
+            .expect("renaming field implicitly copied in same-shape spread & open-value match must succeed");
+        let after_tag = &r_tag.files.first().expect("main.pr").after;
+        assert!(after_tag.contains("match base.tier"), "{after_tag}");
+        assert!(after_tag.contains("tier=\"pro\""), "{after_tag}");
+
+        // 5. Renaming state `App.base` -> `seed` updates `..base` spread bases, `contains`,
+        //    `remove`, and open-value `match base.tag` cleanly!
+        let r_base = rename_folder(&files, &opts(), "App.base", "seed")
+            .expect("renaming state used in ..base spread, contains, remove, and match must succeed");
+        let after_base = &r_base.files.first().expect("main.pr").after;
+        assert!(after_base.contains("Src(..seed, churn=2)"), "{after_base}");
+        assert!(after_base.contains("Dst(..seed, extra=\"ok\")"), "{after_base}");
+        assert!(after_base.contains("contains(items, seed)"), "{after_base}");
+        assert!(after_base.contains("remove(items, seed)"), "{after_base}");
+        assert!(after_base.contains("match seed.tag"), "{after_base}");
+
+        // 6. Wave A1 open-value `match entry.name { case "home" => ... }` is automatically refused
+        //    fail-closed on route rename `home` -> `landing`!
+        let match_route_files = vec![(
+            "main.pr".to_owned(),
+            "\
+routes nav
+  home \"/\"
+event client opened()
+component App
+  derive on_home = match top(nav) { case some(e) => match e.name { case \"home\" => true, case _ => false }, case none => false }
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Page(ok=on_home)
+component Page
+  props
+    ok: boolean
+  view
+    text `${ok ? \"yes\" : \"no\"}`
+"
+            .to_owned(),
+        )];
+        let err_route = rename_folder(&match_route_files, &opts(), "home", "landing")
+            .expect_err("open-value match on entry.name must be refused fail-closed on route rename");
+        assert!(matches!(err_route, RenameRefusal::BehavioralDrift { .. }), "{err_route:?}");
     }
 
     #[test]

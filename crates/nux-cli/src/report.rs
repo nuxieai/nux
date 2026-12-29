@@ -19,15 +19,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use nux_standalone_harness::{
-    ExploreFinding, ExploreFindingKind, ExploreOptions, ExploreReport, ExploreSeverity,
-    explore_folder_with_replayer, synthetic_repro_path,
+    ExploreCoverageGap, ExploreFinding, ExploreFindingKind, ExploreOptions, ExploreReport,
+    ExploreSeverity, explore_folder_with_replayer, synthetic_repro_path,
 };
 use primer_compile::diff::{SemanticDiff, diff_programs};
 use primer_compile::refusals::Refused;
 use primer_compile::warnings::{self, Warnings};
 use primer_compile::{
-    Asset, MediaStep, MediaSummaryRow, ResolvedMedia, SvgMetrics, UnusedComponent,
-    UnusedMediaResource, json_string,
+    Asset, MediaStep, MediaSummaryRow, ResolvedMedia, ServerReadGroup, SvgMetrics,
+    UnusedComponent, UnusedMediaResource, format_server_read_advisories_text, json_string,
+    server_read_groups_json,
 };
 use primer_folder::{
     AdmissionBudget, CatalogSpec, CompileOptions, Compiled, Folder, HostFeatures, MEDIA_LOCK_PATH,
@@ -99,6 +100,7 @@ enum CompileStage {
         missing_media: Vec<MissingMedia>,
         unused_media_resources: Vec<UnusedMediaResource>,
         unused_components: Vec<UnusedComponent>,
+        server_read_advisories: Vec<ServerReadGroup>,
         svg_metrics: SvgMetrics,
     },
 }
@@ -212,6 +214,8 @@ pub(crate) fn run_full(
             host_features,
             targets: &target_refs,
             declared_capabilities: cap_refs,
+            library_package: None,
+            library_exports: None,
         },
     );
 
@@ -247,7 +251,7 @@ pub(crate) fn run_full(
                     baseline: baseline_display.clone(),
                 },
             ),
-            Compiled::Built(built) => match inspect_and_validate_model3d_assets(folder, &built, &assets) {
+            Compiled::Built(built) => match inspect_and_validate_model3d_assets(folder, Some(&libraries), &built, &assets) {
                 Err(refused) => (
                     CompileStage::Failed { refused },
                     TestBucket {
@@ -304,6 +308,15 @@ pub(crate) fn run_full(
                             item
                         })
                         .collect();
+                    let server_read_advisories: Vec<ServerReadGroup> = built
+                        .server_read_advisories
+                        .iter()
+                        .cloned()
+                        .map(|mut group| {
+                            group.file = resolve_source_file(&files, &group.file);
+                            group
+                        })
+                        .collect();
                     let svg_metrics = built.svg_metrics;
                     let missing_media = collect_missing_media(
                         strict_media,
@@ -327,6 +340,8 @@ pub(crate) fn run_full(
                                 host_features,
                                 targets: &target_refs,
                                 declared_capabilities: cap_refs,
+                                library_package: None,
+                                library_exports: None,
                             },
                         )
                     } else {
@@ -469,6 +484,8 @@ pub(crate) fn run_full(
                                                 host_features,
                                                 targets: &target_refs,
                                                 declared_capabilities: cap_refs,
+                                                library_package: None,
+                                                library_exports: None,
                                             },
                                         ) {
                                             Compiled::Built(repro_built) => repro_built
@@ -523,6 +540,7 @@ pub(crate) fn run_full(
                                     missing_media,
                                     unused_media_resources,
                                     unused_components,
+                                    server_read_advisories,
                                     svg_metrics,
                                 },
                                 TestBucket {
@@ -812,6 +830,8 @@ fn compile_and_diff_baseline(
             host_features,
             targets: &target_refs,
             declared_capabilities: cap_refs_storage.as_deref(),
+            library_package: None,
+            library_exports: None,
         },
     );
 
@@ -822,7 +842,7 @@ fn compile_and_diff_baseline(
             files,
             library_files,
         },
-        Compiled::Built(built) => match inspect_and_validate_model3d_assets(baseline_path, &built, &assets) {
+        Compiled::Built(built) => match inspect_and_validate_model3d_assets(baseline_path, Some(&libraries), &built, &assets) {
             Err(refused) => DiffStage::CompileFailed {
                 baseline,
                 refused,
@@ -858,6 +878,24 @@ fn compile_and_diff_baseline(
 fn finding_group_key(finding: &ExploreFinding) -> String {
     let target = match &finding.kind {
         ExploreFindingKind::SilentTransportFailure {
+            extern_name,
+            target_kind,
+            target_name,
+            ..
+        }
+        | ExploreFindingKind::LateReplyDuplicateNavigation {
+            extern_name,
+            target_kind,
+            target_name,
+            ..
+        }
+        | ExploreFindingKind::LateReplyRouteHijack {
+            extern_name,
+            target_kind,
+            target_name,
+            ..
+        }
+        | ExploreFindingKind::LateReplyStaleWrite {
             extern_name,
             target_kind,
             target_name,
@@ -996,8 +1034,19 @@ fn render_full_json(
     out.push_str(",\"diff\":");
     write_diff_stage_json(&mut out, diff);
 
-    // advisories (strictly separated from behavioral failures; ready for #10 `independent_server_reads`)
-    out.push_str("},\"advisories\":{\"independent_server_reads\":[],\"explore_info\":[");
+    // advisories (strictly separated from behavioral failures: Wave D `independent_server_reads`,
+    // Wave C1a `explore_info` & `coverage_gaps`).
+    let server_reads_json = match compile {
+        CompileStage::Built {
+            server_read_advisories,
+            ..
+        } => server_read_groups_json(server_read_advisories),
+        CompileStage::Failed { .. } => "[]".to_owned(),
+    };
+    let _ = write!(
+        out,
+        "}},\"advisories\":{{\"independent_server_reads\":{server_reads_json},\"explore_info\":["
+    );
     if let Some(report) = &explore.report {
         let mut first = true;
         for finding in &report.findings {
@@ -1020,8 +1069,34 @@ fn render_full_json(
             );
         }
     }
-    out.push_str("],\"coverage_gaps\":[]}}");
+    out.push_str("],\"coverage_gaps\":[");
+    if let Some(report) = &explore.report {
+        for (i, gap) in report.coverage_gaps.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_coverage_gap_json(&mut out, gap);
+        }
+    }
+    out.push_str("]}}");
     out
+}
+
+fn write_coverage_gap_json(out: &mut String, gap: &ExploreCoverageGap) {
+    let due = gap
+        .due_ms
+        .map_or_else(|| "null".to_owned(), |ms| ms.to_string());
+    let _ = write!(
+        out,
+        "{{\"test\":{},\"file\":{},\"line\":{},\"task\":{},\"kind\":{},\"due_ms\":{},\"reason\":{}}}",
+        json_string(&gap.test),
+        json_string(&gap.file),
+        gap.line,
+        json_string(&gap.task),
+        json_string(&gap.kind),
+        due,
+        json_string(&gap.reason),
+    );
 }
 
 fn write_compile_stage_json(out: &mut String, stage: &CompileStage) {
@@ -1043,6 +1118,7 @@ fn write_compile_stage_json(out: &mut String, stage: &CompileStage) {
             missing_media,
             unused_media_resources,
             unused_components,
+            server_read_advisories: _,
             svg_metrics,
         } => {
             let _ = write!(
@@ -1186,7 +1262,7 @@ fn write_explore_stage_json(out: &mut String, stage: &ExploreStage, full: &FullO
             let inner = strip_json_braces(&obj);
             let _ = write!(
                 out,
-                ",\"branches_explored\":{},\"skipped_calls\":{},\"coverage_gaps\":[],\"grouped_findings\":[",
+                ",\"branches_explored\":{},\"skipped_calls\":{},\"grouped_findings\":[",
                 report.total_explored_branches, report.total_skipped_non_oldest,
             );
             for (i, group) in stage.grouped.iter().enumerate() {
@@ -1213,7 +1289,7 @@ fn write_explore_stage_json(out: &mut String, stage: &ExploreStage, full: &FullO
         }
         None => {
             out.push_str(
-                ",\"branches_explored\":0,\"explored_branches\":0,\"skipped_calls\":0,\"skipped_non_oldest\":0,\"truncated\":false,\"counts\":{\"error\":0,\"warning\":0,\"info\":0},\"coverage_gaps\":[],\"grouped_findings\":[],\"stories\":[],\"findings\":[]}",
+                ",\"branches_explored\":0,\"explored_branches\":0,\"skipped_calls\":0,\"skipped_non_oldest\":0,\"truncated\":false,\"counts\":{\"error\":0,\"warning\":0,\"info\":0},\"coverage_gaps\":[],\"groups\":[],\"grouped_findings\":[],\"stories\":[],\"findings\":[]}",
             );
         }
     }
@@ -1423,6 +1499,16 @@ fn render_full_text(
                 .collect();
             out.push_str(&refused.text(&base_handed));
         }
+    }
+
+    // 7. Non-blocking advisories (Wave D independent server reads).
+    if let CompileStage::Built {
+        server_read_advisories,
+        ..
+    } = compile
+        && !server_read_advisories.is_empty()
+    {
+        out.push_str(&format_server_read_advisories_text(server_read_advisories));
     }
 
     let _ = writeln!(

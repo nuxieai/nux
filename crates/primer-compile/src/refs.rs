@@ -597,6 +597,10 @@ impl SymbolCollector {
             literal,
         });
     }
+
+    pub(crate) fn record_implicit_spread_copy(&mut self, copy: ImplicitSpreadCopy) {
+        self.index.implicit_spread_copies.push(copy);
+    }
     pub(crate) fn is_alias_in_file(&self, file: usize, written: &str, symbol: SymbolId) -> bool {
         let fid = FileId(file);
         self.index

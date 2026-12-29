@@ -1611,6 +1611,7 @@ fn query_folder_advisories(
             declared_capabilities: cap_refs_storage.as_deref(),
             verify_edits: false,
             preview_empty_root: false,
+            collect_refs: false,
             collect_redundant_some: false,
             library_package: None,
             library_exports: None,

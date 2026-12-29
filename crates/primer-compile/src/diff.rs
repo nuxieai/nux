@@ -1196,6 +1196,7 @@ fn apply_symbol_rename_to_checked(
             {
                 field.name.text = new_name.to_owned();
             }
+            rename_copied_spread_field_in_checked(checked, shape, index, new_name);
         }
         SymbolId::Function(fid) => {
             if let Some(func) = checked.functions.get_mut(fid.0) {
@@ -1430,9 +1431,14 @@ fn rename_route_name_comparisons_in_expr(expr: &mut Expr, old_name: &str, new_na
                     rename_route_name_comparisons_in_expr(&mut arg.value, old_name, new_name);
                 }
             }
-            Call::Shape { fields, .. } => {
+            Call::Shape { spread, fields, .. } => {
+                if let Some(base) = spread {
+                    rename_route_name_comparisons_in_expr(base, old_name, new_name);
+                }
                 for field in fields {
-                    rename_route_name_comparisons_in_expr(field, old_name, new_name);
+                    if let crate::checked::ShapeField::Explicit(expr) = field {
+                        rename_route_name_comparisons_in_expr(expr, old_name, new_name);
+                    }
                 }
             }
             Call::Since(of)
@@ -1451,9 +1457,18 @@ fn rename_route_name_comparisons_in_expr(expr: &mut Expr, old_name: &str, new_na
                 rename_route_name_comparisons_in_expr(text, old_name, new_name);
                 rename_route_name_comparisons_in_expr(width, old_name, new_name);
             }
-            Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
+            Call::BuiltinMap { list, body, .. }
+            | Call::BuiltinFilter { list, body, .. }
+            | Call::BuiltinFind { list, body, .. }
+            | Call::BuiltinAny { list, body, .. }
+            | Call::BuiltinAll { list, body, .. }
+            | Call::BuiltinCount { list, body, .. } => {
                 rename_route_name_comparisons_in_expr(list, old_name, new_name);
                 rename_route_name_comparisons_in_expr(body, old_name, new_name);
+            }
+            Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                rename_route_name_comparisons_in_expr(list, old_name, new_name);
+                rename_route_name_comparisons_in_expr(value, old_name, new_name);
             }
             Call::Router(RouterCall::Path { values, .. }) => {
                 for v in values {
@@ -1762,6 +1777,351 @@ fn rename_route_name_comparisons_in_checked(
                 }
             }
         }
+    }
+}
+
+/// Updates `ShapeField::Copied { src_shape, src_index, field_name }` inside
+/// `Call::Shape` expressions when renaming a shape field (for same-shape
+/// `..base` spreads) so `summarize_with_symbol_rename` matches `after`.
+fn rename_copied_spread_field_in_checked(
+    checked: &mut Checked,
+    target_shape: checked::ShapeId,
+    target_index: usize,
+    new_name: &str,
+) {
+    fn visit_expr(
+        expr: &mut Expr,
+        target_shape: checked::ShapeId,
+        target_index: usize,
+        new_name: &str,
+    ) {
+        match &mut expr.kind {
+            ExprKind::Call(Call::Shape { spread, fields, .. }) => {
+                if let Some(base) = spread {
+                    visit_expr(base, target_shape, target_index, new_name);
+                }
+                for field in fields {
+                    match field {
+                        checked::ShapeField::Explicit(e) => {
+                            visit_expr(e, target_shape, target_index, new_name);
+                        }
+                        checked::ShapeField::Copied {
+                            src_shape,
+                            src_index,
+                            field_name,
+                        } => {
+                            if *src_shape == target_shape && *src_index == target_index {
+                                *field_name = new_name.to_owned();
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::Call(call) => match call {
+                Call::Function { arguments, .. } => {
+                    for arg in arguments {
+                        visit_expr(&mut arg.value, target_shape, target_index, new_name);
+                    }
+                }
+                Call::Since(of)
+                | Call::Valid { of, .. }
+                | Call::Problem { of, .. }
+                | Call::BuiltinLength(of)
+                | Call::BuiltinAbs(of)
+                | Call::BuiltinParseInt(of)
+                | Call::BuiltinParseNumber(of)
+                | Call::BuiltinRound { value: of, .. }
+                | Call::BuiltinSum { list: of, .. }
+                | Call::BuiltinSortBy { list: of, .. } => {
+                    visit_expr(of, target_shape, target_index, new_name);
+                }
+                Call::BuiltinParseDigits { text, width } => {
+                    visit_expr(text, target_shape, target_index, new_name);
+                    visit_expr(width, target_shape, target_index, new_name);
+                }
+                Call::BuiltinMap { list, body, .. }
+                | Call::BuiltinFilter { list, body, .. }
+                | Call::BuiltinFind { list, body, .. }
+                | Call::BuiltinAny { list, body, .. }
+                | Call::BuiltinAll { list, body, .. }
+                | Call::BuiltinCount { list, body, .. } => {
+                    visit_expr(list, target_shape, target_index, new_name);
+                    visit_expr(body, target_shape, target_index, new_name);
+                }
+                Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                    visit_expr(list, target_shape, target_index, new_name);
+                    visit_expr(value, target_shape, target_index, new_name);
+                }
+                Call::Router(RouterCall::Path { values, .. }) => {
+                    for v in values {
+                        visit_expr(v, target_shape, target_index, new_name);
+                    }
+                }
+                Call::Router(RouterCall::Change { router, place, .. }) => {
+                    visit_expr(router, target_shape, target_index, new_name);
+                    if let Some(p) = place {
+                        visit_expr(p, target_shape, target_index, new_name);
+                    }
+                }
+                Call::Router(RouterCall::Top { router } | RouterCall::Depth { router }) => {
+                    visit_expr(router, target_shape, target_index, new_name);
+                }
+                Call::Router(RouterCall::Query { entry, .. }) => {
+                    visit_expr(entry, target_shape, target_index, new_name);
+                }
+                _ => {}
+            },
+            ExprKind::Template(parts) => {
+                for part in parts {
+                    if let Part::Value(v) = part {
+                        visit_expr(v, target_shape, target_index, new_name);
+                    }
+                }
+            }
+            ExprKind::List(items) => {
+                for item in items {
+                    visit_expr(item, target_shape, target_index, new_name);
+                }
+            }
+            ExprKind::Field { of, .. }
+            | ExprKind::Unwrap(of)
+            | ExprKind::Not(of)
+            | ExprKind::Negative(of)
+            | ExprKind::Given { value: of, .. }
+            | ExprKind::As(of) => visit_expr(of, target_shape, target_index, new_name),
+            ExprKind::Index { of, index } => {
+                visit_expr(of, target_shape, target_index, new_name);
+                visit_expr(index, target_shape, target_index, new_name);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                visit_expr(left, target_shape, target_index, new_name);
+                visit_expr(right, target_shape, target_index, new_name);
+            }
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                visit_expr(condition, target_shape, target_index, new_name);
+                visit_expr(then, target_shape, target_index, new_name);
+                visit_expr(otherwise, target_shape, target_index, new_name);
+            }
+            ExprKind::Match { value, cases } => {
+                visit_expr(value, target_shape, target_index, new_name);
+                for case in cases {
+                    visit_expr(&mut case.value, target_shape, target_index, new_name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_steps(
+        steps: &mut [Step],
+        target_shape: checked::ShapeId,
+        target_index: usize,
+        new_name: &str,
+    ) {
+        for step in steps {
+            match step {
+                Step::Assign { value, .. } | Step::Let { value, .. } => {
+                    visit_expr(value, target_shape, target_index, new_name);
+                }
+                Step::If {
+                    condition,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    visit_expr(condition, target_shape, target_index, new_name);
+                    visit_steps(then, target_shape, target_index, new_name);
+                    if let Some(other) = otherwise {
+                        visit_steps(other, target_shape, target_index, new_name);
+                    }
+                }
+                Step::Match { subject, cases, .. } => {
+                    visit_expr(subject, target_shape, target_index, new_name);
+                    for case in cases {
+                        visit_steps(&mut case.steps, target_shape, target_index, new_name);
+                    }
+                }
+                Step::SendInto { arguments, .. } | Step::Send { arguments, .. } => {
+                    for arg in arguments {
+                        visit_expr(&mut arg.value, target_shape, target_index, new_name);
+                    }
+                }
+                Step::Action { arguments, .. } | Step::Prop { arguments, .. } => {
+                    for arg in arguments {
+                        visit_expr(arg, target_shape, target_index, new_name);
+                    }
+                }
+                Step::Haptic {
+                    preset, intensity, ..
+                } => {
+                    visit_expr(preset, target_shape, target_index, new_name);
+                    if let Some(i) = intensity {
+                        visit_expr(i, target_shape, target_index, new_name);
+                    }
+                }
+                Step::Request { .. }
+                | Step::Clear { .. }
+                | Step::Refresh { .. }
+                | Step::Fire { .. } => {}
+            }
+        }
+    }
+
+    fn visit_fills(
+        fills: &mut [Fill],
+        target_shape: checked::ShapeId,
+        target_index: usize,
+        new_name: &str,
+    ) {
+        for fill in fills {
+            match fill {
+                Fill::Value(e) => visit_expr(e, target_shape, target_index, new_name),
+                Fill::Action { leading, .. } | Fill::Prop { leading, .. } => {
+                    for e in leading {
+                        visit_expr(e, target_shape, target_index, new_name);
+                    }
+                }
+                Fill::Request { .. } => {}
+            }
+        }
+    }
+
+    fn visit_press(
+        press: &mut Press,
+        target_shape: checked::ShapeId,
+        target_index: usize,
+        new_name: &str,
+    ) {
+        let args = match press {
+            Press::Action { arguments, .. } | Press::Prop { arguments, .. } => arguments,
+        };
+        for arg in args {
+            visit_expr(arg, target_shape, target_index, new_name);
+        }
+    }
+
+    fn visit_view(
+        nodes: &mut [ViewNode],
+        target_shape: checked::ShapeId,
+        target_index: usize,
+        new_name: &str,
+    ) {
+        for node in nodes {
+            match node {
+                ViewNode::Element(el) => {
+                    for press in [
+                        el.press.as_mut(),
+                        el.swiperight.as_mut(),
+                        el.swipeleft.as_mut(),
+                        el.swipeup.as_mut(),
+                        el.swipedown.as_mut(),
+                        el.animationend.as_mut(),
+                        el.animationcue.as_mut(),
+                        el.transitionend.as_mut(),
+                        el.blur.as_mut(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        visit_press(press, target_shape, target_index, new_name);
+                    }
+                    visit_view(&mut el.children, target_shape, target_index, new_name);
+                }
+                ViewNode::Use(used) => {
+                    visit_fills(&mut used.fills, target_shape, target_index, new_name);
+                    visit_view(&mut used.children, target_shape, target_index, new_name);
+                }
+                ViewNode::If {
+                    condition,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    visit_expr(condition, target_shape, target_index, new_name);
+                    visit_view(
+                        core::slice::from_mut(then.as_mut()),
+                        target_shape,
+                        target_index,
+                        new_name,
+                    );
+                    if let Some(other) = otherwise {
+                        visit_view(
+                            core::slice::from_mut(other.as_mut()),
+                            target_shape,
+                            target_index,
+                            new_name,
+                        );
+                    }
+                }
+                ViewNode::For(rows) => {
+                    visit_expr(&mut rows.list, target_shape, target_index, new_name);
+                    visit_expr(&mut rows.key, target_shape, target_index, new_name);
+                    visit_fills(&mut rows.row.fills, target_shape, target_index, new_name);
+                    visit_view(&mut rows.row.children, target_shape, target_index, new_name);
+                    visit_view(&mut rows.body, target_shape, target_index, new_name);
+                }
+                ViewNode::Match { arm, cases, .. } => {
+                    visit_expr(arm, target_shape, target_index, new_name);
+                    for case in cases {
+                        visit_view(
+                            core::slice::from_mut(case.shows.as_mut()),
+                            target_shape,
+                            target_index,
+                            new_name,
+                        );
+                    }
+                }
+                ViewNode::Children { .. } => {}
+            }
+        }
+    }
+
+    for fact in &mut checked.facts {
+        visit_expr(&mut fact.value, target_shape, target_index, new_name);
+    }
+    for func in &mut checked.functions {
+        visit_expr(&mut func.body, target_shape, target_index, new_name);
+    }
+    for steps_decl in &mut checked.steps {
+        visit_steps(&mut steps_decl.steps, target_shape, target_index, new_name);
+        if let Some(answer) = steps_decl.answer.as_mut() {
+            visit_expr(answer, target_shape, target_index, new_name);
+        }
+    }
+    for comp in &mut checked.components {
+        for state in &mut comp.states {
+            visit_expr(&mut state.value, target_shape, target_index, new_name);
+        }
+        for derive in &mut comp.derives {
+            visit_expr(&mut derive.value, target_shape, target_index, new_name);
+        }
+        for read in &mut comp.reads {
+            for arg in &mut read.arguments {
+                visit_expr(&mut arg.value, target_shape, target_index, new_name);
+            }
+            if let Some(when) = read.when.as_mut() {
+                visit_expr(when, target_shape, target_index, new_name);
+            }
+        }
+        for action in &mut comp.actions {
+            visit_steps(&mut action.steps, target_shape, target_index, new_name);
+        }
+        for task in &mut comp.tasks {
+            visit_expr(&mut task.when, target_shape, target_index, new_name);
+            if let Some(key) = task.key.as_mut() {
+                visit_expr(key, target_shape, target_index, new_name);
+            }
+        }
+        if let Some(router) = comp.router.as_mut() {
+            for route in &mut router.routes {
+                visit_fills(&mut route.fills, target_shape, target_index, new_name);
+            }
+        }
+        visit_view(&mut comp.view, target_shape, target_index, new_name);
     }
 }
 
