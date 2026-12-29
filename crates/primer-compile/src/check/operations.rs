@@ -39,7 +39,7 @@ use super::types::{Fit, bare, fits, is_poison, optional, poison};
 use super::{Checker, Item, Signature};
 
 /// Case key for an open-value (`string` / `number`) `match` step in an operation.
-pub(super) enum OpenCaseKey {
+pub(crate) enum OpenCaseKey {
     Text(Vec<String>),
     Number(Vec<f64>),
     Else,
