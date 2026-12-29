@@ -78,7 +78,11 @@ impl Codemod for UnwrapSomeV1 {
             collect_redundant_some: true,
             ..CheckOptions::default()
         };
-        let Ok(checked) = check_with_options(&pr_files, opts, root) else {
+        let owned_pr_files: Vec<(String, String)> = pr_files
+            .iter()
+            .map(|(p, s)| ((*p).to_owned(), (*s).to_owned()))
+            .collect();
+        let Ok(report) = unwrap_some_folder(&owned_pr_files, root, opts, false, false) else {
             return FileTransform {
                 edits: Vec::new(),
                 reviews: vec![ManualReview {
@@ -90,20 +94,17 @@ impl Codemod for UnwrapSomeV1 {
                 }],
             };
         };
-        let Some(target_idx) = pr_files.iter().position(|(p, _)| *p == ctx.path) else {
+        let Some(change) = report.files.into_iter().find(|c| c.path == ctx.path) else {
             return FileTransform::default();
         };
-        let items: Vec<&RedundantSome> = checked
-            .redundant_somes
-            .iter()
-            .filter(|item| {
-                checked
-                    .files
-                    .get(item.file.0)
-                    .is_some_and(|f| !f.is_library() && f.handed == target_idx)
-            })
-            .collect();
-        let edits = build_file_edits(ctx.source, &items);
+        if change.after == ctx.source {
+            return FileTransform::default();
+        }
+        let full_span = Span::new(
+            Pos::new(1, 1),
+            advance_pos(ctx.source, 0, Pos::new(1, 1), ctx.source.len()),
+        );
+        let edits = vec![FileEdit::new(full_span, change.after).with_label("unwrap-some-v1")];
         FileTransform { edits, reviews: Vec::new() }
     }
 }
@@ -173,51 +174,97 @@ pub fn unwrap_some_folder(
     let before_checked = check_with_options(&before_handed, opts, root)
         .map_err(|r| UnwrapSomeError::BeforeCompileRefused(Box::new(r)))?;
 
-    let mut by_handed: BTreeMap<usize, Vec<&RedundantSome>> = BTreeMap::new();
-    for item in &before_checked.redundant_somes {
-        let Some(src_file) = before_checked.files.get(item.file.0) else {
-            continue;
-        };
-        if src_file.is_library() {
-            continue;
-        }
-        by_handed.entry(src_file.handed).or_default().push(item);
-    }
-
-    let mut after_files: Vec<(String, String)> = files.to_vec();
-    let mut changed_files: Vec<FileChange> = Vec::new();
+    // Converge compiler-checked edits across bounded passes so newly exposed
+    // nested optional wrappers (such as `some([some("a"), none])` or
+    // `some(map(xs, x => some(x)))`) are unwrapped in the same migration run.
+    const MAX_CONVERGENCE_PASSES: usize = 8;
+    let mut current_files: Vec<(String, String)> = files.to_vec();
+    let mut edits_per_file: BTreeMap<usize, usize> = BTreeMap::new();
     let files_scanned = files.iter().filter(|(p, _)| p.ends_with(".pr")).count();
 
-    for (handed_idx, items) in by_handed {
-        let Some((path, source)) = files.get(handed_idx) else {
+    for pass in 0..MAX_CONVERGENCE_PASSES {
+        let pass_checked;
+        let checked_ref = if pass == 0 {
+            &before_checked
+        } else {
+            let cur_handed: Vec<(&str, &str)> = current_files
+                .iter()
+                .map(|(path, source)| (path.as_str(), source.as_str()))
+                .collect();
+            pass_checked = check_with_options(&cur_handed, opts, root)
+                .map_err(|r| UnwrapSomeError::PostCompileRefused(Box::new(r)))?;
+            &pass_checked
+        };
+
+        let mut by_handed: BTreeMap<usize, Vec<&RedundantSome>> = BTreeMap::new();
+        for item in &checked_ref.redundant_somes {
+            let Some(src_file) = checked_ref.files.get(item.file.0) else {
+                continue;
+            };
+            if src_file.is_library() {
+                continue;
+            }
+            by_handed.entry(src_file.handed).or_default().push(item);
+        }
+        if by_handed.is_empty() {
+            break;
+        }
+
+        let mut any_changed = false;
+        for (handed_idx, items) in by_handed {
+            let Some((path, cur_source)) = current_files.get(handed_idx) else {
+                continue;
+            };
+            let edits = build_file_edits(cur_source, &items);
+            if edits.is_empty() {
+                continue;
+            }
+            let outcome = apply_edits(cur_source, &edits).map_err(|error| UnwrapSomeError::Patch {
+                file: path.clone(),
+                error,
+            })?;
+            if outcome.changed {
+                any_changed = true;
+                if let Some(slot) = current_files.get_mut(handed_idx) {
+                    slot.1 = outcome.text;
+                }
+                let entry = edits_per_file.entry(handed_idx).or_insert(0);
+                *entry = entry.saturating_add(items.len());
+            }
+        }
+        if !any_changed {
+            break;
+        }
+    }
+
+    let mut after_files = current_files;
+    let mut changed_files: Vec<FileChange> = Vec::new();
+    for (handed_idx, edit_count) in edits_per_file {
+        let Some((path, before_source)) = files.get(handed_idx) else {
             continue;
         };
-        let edits = build_file_edits(source, &items);
-        if edits.is_empty() {
+        let Some((_, after_raw)) = after_files.get(handed_idx) else {
+            continue;
+        };
+        let final_text = if format {
+            primer_fmt::format_source(after_raw)
+        } else {
+            after_raw.clone()
+        };
+        if final_text == *before_source {
             continue;
         }
-        let outcome = apply_edits(source, &edits).map_err(|error| UnwrapSomeError::Patch {
-            file: path.clone(),
-            error,
-        })?;
-        if outcome.changed {
-            let final_text = if format {
-                primer_fmt::format_source(&outcome.text)
-            } else {
-                outcome.text
-            };
-            if let Some(slot) = after_files.get_mut(handed_idx) {
-                slot.1 = final_text.clone();
-            }
-            changed_files.push(FileChange {
-                index: handed_idx,
-                path: path.clone(),
-                before: source.clone(),
-                after: final_text,
-                edits_applied: items.len(),
-                labels: vec!["unwrap-some-v1".to_owned(); items.len()],
-            });
+        if let Some(slot) = after_files.get_mut(handed_idx) {
+            slot.1 = final_text.clone();
         }
+        changed_files.push(FileChange {
+            index: handed_idx,
+            path: path.clone(),
+            before: before_source.clone(),
+            after: final_text,
+            edits_applied: edit_count,
+            labels: vec!["unwrap-some-v1".to_owned(); edit_count],
+        });
     }
 
     if verify && !changed_files.is_empty() {
@@ -518,5 +565,35 @@ component App
         assert!(after.contains("a=(b).val"), "{after}");
         assert!(after.contains("// keep this comment"), "{after}");
         assert!(after.contains("c=((n + 1) * 2)"), "{after}");
+    }
+
+    #[test]
+    fn unwrap_some_converges_on_nested_optional_collections_and_maps() {
+        let src = "\
+fn opt_mapped(xs: string[]): option<option<string>[]> = some(map(xs, x => some(x)))
+
+component App
+  state xs: option<option<string>[]> = some([some(\"a\"), none])
+  state src_list: string[] = [\"x\", \"y\"]
+  derive mapped = opt_mapped(src_list)
+";
+        let files = vec![("main.pr".to_owned(), src.to_owned())];
+        let report = unwrap_some_folder(&files, "main", CheckOptions::default(), true, false)
+            .unwrap_or_else(|e| panic!("nested optional collection migration failed: {e}"));
+        assert_eq!(report.files.len(), 1);
+        let after = &report.files[0].after;
+        assert!(after.contains("state xs: option<option<string>[]> = [\"a\", none]"), "{after}");
+        assert!(after.contains("fn opt_mapped(xs: string[]): option<option<string>[]> = map(xs, x => x)"), "{after}");
+
+        // Second pass is strictly idempotent (0 changes):
+        let report2 = unwrap_some_folder(
+            &[("main.pr".to_owned(), after.clone())],
+            "main",
+            CheckOptions::default(),
+            true,
+            false,
+        )
+        .expect("idempotent second pass");
+        assert!(report2.files.is_empty(), "{report2:?}");
     }
 }

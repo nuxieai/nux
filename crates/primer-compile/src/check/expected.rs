@@ -274,6 +274,11 @@ impl<'w, 'a> Need<'w, 'a> {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Want<'w, 'a> {
     Need(Need<'w, 'a>),
+    /// A type hint in a strict comparison or untyped agreement context where
+    /// plain values do not lift to `option<T>` (so enum typo fixes must keep
+    /// `some("…")`).
+    StrictHint(&'w Ty),
+    /// A type hint where plain values lift cleanly to `option<T>` (e.g. `??`).
     Hint(&'w Ty),
 }
 
@@ -286,14 +291,18 @@ impl<'w, 'a> Want<'w, 'a> {
     pub(super) const fn ty(&self) -> &'w Ty {
         match self {
             Self::Need(need) => need.ty,
-            Self::Hint(ty) => ty,
+            Self::StrictHint(ty) | Self::Hint(ty) => ty,
         }
     }
 
     /// The same type, as a hint: what a form hands a part whose type is
     /// not the form's own.
     pub(super) const fn hint(self) -> Self {
-        Self::Hint(self.ty())
+        match self {
+            Self::StrictHint(ty) => Self::StrictHint(ty),
+            Self::Need(need) => Self::Hint(need.ty),
+            Self::Hint(ty) => Self::Hint(ty),
+        }
     }
 }
 

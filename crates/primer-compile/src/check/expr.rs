@@ -144,6 +144,7 @@ impl<'a> Checker<'a> {
     fn want_needs_some(&self, want: Option<Want<'_, '_>>) -> bool {
         match want {
             Some(Want::Need(need)) => self.needs_some(need.ty, &need.expected),
+            Some(Want::StrictHint(ty)) => matches!(ty, Ty::Optional(_)),
             Some(Want::Hint(_)) | None => false,
         }
     }
@@ -472,7 +473,7 @@ impl<'a> Checker<'a> {
             // A hint of a type that is never `none`: `none` is the
             // optional of it, and the form around it says whether a
             // value that may be `none` stands there.
-            Some(Want::Hint(ty)) => Expr { span, ty: optional(ty.clone()), kind: ExprKind::None },
+            Some(Want::Hint(ty) | Want::StrictHint(ty)) => Expr { span, ty: optional(ty.clone()), kind: ExprKind::None },
             None => {
                 let message = format!("write the type where this is declared: `{}` takes the type of its place, and this place gives none", words::NONE);
                 self.refused(cx, span, ids::TYPE_NEEDED, &message)
@@ -518,7 +519,7 @@ impl<'a> Checker<'a> {
                 }
                 out
             }
-            Some(hint @ Want::Hint(_)) => {
+            Some(hint @ (Want::Hint(_) | Want::StrictHint(_))) => {
                 let mut out = Vec::new();
                 for branch in self.meter.each(branches) {
                     out.push(self.expr(cx, branch, Some(hint)));
@@ -653,10 +654,14 @@ impl<'a> Checker<'a> {
             }
             // Each item is handed the hint; the list holds it when every
             // item fits it, and otherwise what the items agree on.
-            Some((element, Want::Hint(_))) => {
+            Some((element, hint @ (Want::Hint(_) | Want::StrictHint(_)))) => {
+                let item_hint = match hint {
+                    Want::StrictHint(_) => Want::StrictHint(&element),
+                    _ => Want::Hint(&element),
+                };
                 let mut out = Vec::new();
                 for item in self.meter.each(items) {
-                    out.push(self.expr(cx, item, Some(Want::Hint(&element))));
+                    out.push(self.expr(cx, item, Some(item_hint)));
                 }
                 // unmetered: the items were typed and charged just above
                 let all_fit = out.iter().all(|item| matches!(self.fits_value(&element, &item.ty), Fit::Yes));
@@ -2550,14 +2555,19 @@ impl<'a> Checker<'a> {
                         (got, false)
                     }
                 } else {
-                    let hint_elem = match want {
-                        Some(Want::Hint(ty)) => match bare(ty) {
-                            Ty::List(elem) if !is_poison(elem) => Some(elem.as_ref().clone()),
-                            _ => None,
+                    let (hint_elem, strict) = match want {
+                        Some(Want::StrictHint(ty)) => match bare(ty) {
+                            Ty::List(elem) if !is_poison(elem) => (Some(elem.as_ref().clone()), true),
+                            _ => (None, false),
                         },
-                        _ => None,
+                        Some(Want::Hint(ty)) => match bare(ty) {
+                            Ty::List(elem) if !is_poison(elem) => (Some(elem.as_ref().clone()), false),
+                            _ => (None, false),
+                        },
+                        _ => (None, false),
                     };
-                    (self.expr(cx, body_syn, hint_elem.as_ref().map(Want::Hint)), true)
+                    let body_hint = hint_elem.as_ref().map(|ty| if strict { Want::StrictHint(ty) } else { Want::Hint(ty) });
+                    (self.expr(cx, body_syn, body_hint), true)
                 };
                 cx.leave_matched();
                 if !fit_ok || is_poison(&body.ty) {
@@ -3717,11 +3727,11 @@ impl<'a> Checker<'a> {
         let (left_rank, right_rank) = (self.rank(cx, left), self.rank(cx, right));
         if left_rank > right_rank {
             let right = self.used(cx, right, None, used);
-            let left = self.used(cx, left, Some(Want::Hint(&right.ty)), used);
+            let left = self.used(cx, left, Some(Want::StrictHint(&right.ty)), used);
             (left, right)
         } else if right_rank > left_rank {
             let left = self.used(cx, left, None, used);
-            let right = self.used(cx, right, Some(Want::Hint(&left.ty)), used);
+            let right = self.used(cx, right, Some(Want::StrictHint(&left.ty)), used);
             (left, right)
         } else {
             (self.used(cx, left, None, used), self.used(cx, right, None, used))
@@ -3761,7 +3771,7 @@ impl<'a> Checker<'a> {
         for rank in 0..3u8 { // unmetered: three ranks, each value typed once among them
             let given = if rank == 0 { None } else { self.agreed_so_far(&out) };
             for (index, _) in self.meter.each(ranks.iter().enumerate()).filter(|(_, at)| **at == rank) {
-                let expr = typed(self, cx, index, given.as_ref().map(Want::Hint));
+                let expr = typed(self, cx, index, given.as_ref().map(Want::StrictHint));
                 if let Some(slot) = out.get_mut(index) {
                     *slot = Some(expr);
                 }
@@ -4334,7 +4344,7 @@ impl<'a> Checker<'a> {
                 }
                 values
             }
-            Some(hint @ Want::Hint(_)) => {
+            Some(hint @ (Want::Hint(_) | Want::StrictHint(_))) => {
                 let mut values = Vec::new();
                 for (value, bind) in self.meter.each(written.iter().zip(&binds)) {
                     let local = declare(cx, bind.as_ref());
