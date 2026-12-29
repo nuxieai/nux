@@ -2445,3 +2445,1310 @@ test "opens home"
     assert_eq!(report_b.findings[0].category, ExploreCategory::BlockingReadFailure);
 }
 
+fn assert_repro_replays_and_fails_on_expect(main_pr: &str, repro_test: &str) {
+    let files = [("main.pr", main_pr), ("repro.test.pr", repro_test)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("generated repro failed to compile:\n{repro_test}\n{}", r.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "explore-repro");
+    assert_eq!(tested.len(), 1, "expected 1 test in repro");
+    assert!(
+        tested[0].failure.is_some(),
+        "expected self-replaying repro to fail on its regression assertion:\n{repro_test}"
+    );
+}
+
+/// Wave C1a: Paywall dismiss (`close` button on fade paywall AND `swipe` on
+/// sheet paywall) while `purchase` is pending + late completion detects
+/// `late_reply_duplicate_navigation` with self-replaying repro; clean guarded
+/// paywall emits 0 findings.
+#[test]
+fn paywall_dismiss_close_and_swipe_while_purchase_pending_detects_duplicate_navigation() {
+    // (a) Fade paywall dismissed via `tap "close"` (flight-tracker style double `back(nav)`).
+    let close_pr = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  intro "/"
+  paywall "/plus"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  mutation order: Purchase then purchased else purchased_failed
+  state subscribed = false
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("intro"))
+
+  action show_offer
+    notice = ""
+    nav = push(nav, path("paywall"))
+
+  action buy
+    notice = ""
+    send order = purchase(yearly)
+
+  action purchased(result: Purchase)
+    if result.status == "completed"
+      subscribed = true
+      nav = back(nav)
+    else if result.status == "failed"
+      notice = "Purchase failed."
+
+  action purchased_failed(err: Failure)
+    notice = "Offline."
+
+  action leave_offer
+    notice = ""
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "intro"
+        Intro(show_offer=show_offer)
+      if e.name == "paywall"
+        Offer(busy=pending(order), notice=notice, buy=buy, close=leave_offer) presentation="fade" swipe=none
+
+component Intro
+  props
+    show_offer: action
+  view
+    column
+      text "Welcome"
+      button id="continue" press=show_offer
+        text "Upgrade"
+
+component Offer
+  props
+    busy: boolean
+    notice: string
+    buy: action
+    close: action
+  view
+    column
+      text "Go Pro"
+      if notice != ""
+        text notice id="notice"
+      button id="close" press=close label="Close"
+        text "Close"
+      button id="buy" disabled=busy press=buy
+        text "Buy"
+"#;
+    let close_test = r#"
+size 390x844
+
+test "paywall purchase completes"
+  given yearly.id = "app.yearly"
+  event opened
+  tap "continue"
+  expect route paywall
+  tap "buy"
+  purchase answers status="completed"
+  expect route intro
+  expect state subscribed == true
+"#;
+    let files_a = [("main.pr", close_pr), ("main.test.pr", close_test)];
+    let built_a = compile_and_assert_passing(&files_a);
+    let report_a = explore_folder(&built_a, &files_a, ROOT, None, ExploreOptions::default());
+
+    let dup_a = report_a
+        .findings
+        .iter()
+        .find(|f| f.category == ExploreCategory::LateReplyDuplicateNavigation)
+        .expect("expected late_reply_duplicate_navigation after `tap \"close\"`");
+    assert_eq!(dup_a.severity, ExploreSeverity::Error);
+    assert!(dup_a.repro_verified);
+    assert!(dup_a.repro_test.contains("size 390x844"));
+    assert!(dup_a.repro_test.contains("tap \"close\""));
+    assert!(dup_a.repro_test.contains("purchase answers status=\"completed\""));
+    assert!(dup_a.repro_test.contains("expect route intro"));
+    assert_repro_replays_and_fails_on_expect(close_pr, &dup_a.repro_test);
+
+    // (b) Sheet paywall dismissed via `swipe` (nba `archive` sheet style double `pop`).
+    let swipe_pr = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  discover "/"
+  profile "/profile"
+  archive "/archive"
+
+event client opened()
+
+component App
+  resource monthly = product(ios="app.monthly")
+  mutation order: Purchase then paid else paid_failed
+  state member = false
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("discover"))
+
+  action open_profile
+    nav = push(nav, path("profile"))
+
+  action open_archive
+    notice = ""
+    nav = push(nav, path("archive"))
+
+  action pop
+    nav = back(nav)
+
+  action subscribe
+    notice = ""
+    send order = purchase(monthly)
+
+  action paid(result: Purchase)
+    if result.status == "completed"
+      member = true
+      pop
+    else if result.status == "failed"
+      notice = "Failed."
+
+  action paid_failed(err: Failure)
+    notice = "Offline."
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "discover"
+        Discover(open_profile=open_profile)
+      if e.name == "profile"
+        Profile(open_archive=open_archive)
+      if e.name == "archive"
+        Archive(busy=pending(order), notice=notice, buy=subscribe, close=pop) presentation="sheet" detent="large" swipe="dismiss"
+
+component Discover
+  props
+    open_profile: action
+  view
+    column
+      text "Discover"
+      button id="profile" press=open_profile
+        text "Profile"
+
+component Profile
+  props
+    open_archive: action
+  view
+    column
+      text "Profile"
+      button id="subscribe_account" press=open_archive
+        text "Plans"
+
+component Archive
+  props
+    busy: boolean
+    notice: string
+    buy: action
+    close: action
+  view
+    column
+      text "Archive Pass"
+      if notice != ""
+        text notice id="notice"
+      button id="dismiss" press=close label="Dismiss"
+        text "Dismiss"
+      button id="subscribe" disabled=busy press=buy
+        text "Subscribe"
+"#;
+    let swipe_test = r#"
+test "sheet paywall completes"
+  given monthly.id = "app.monthly"
+  event opened
+  tap "profile"
+  tap "subscribe_account"
+  expect route archive
+  tap "subscribe"
+  purchase answers status="completed"
+  expect route profile
+"#;
+    let files_b = [("main.pr", swipe_pr), ("main.test.pr", swipe_test)];
+    let built_b = compile_and_assert_passing(&files_b);
+    let report_b = explore_folder(&built_b, &files_b, ROOT, None, ExploreOptions::default());
+
+    let dup_b = report_b
+        .findings
+        .iter()
+        .find(|f| f.category == ExploreCategory::LateReplyDuplicateNavigation)
+        .expect("expected late_reply_duplicate_navigation after sheet `swipe`");
+    assert_eq!(dup_b.severity, ExploreSeverity::Error);
+    assert!(dup_b.repro_verified);
+    assert!(dup_b.repro_test.contains("swipe"));
+    assert!(dup_b.repro_test.contains("purchase answers status=\"completed\""));
+    assert!(dup_b.repro_test.contains("expect route profile"));
+    assert_repro_replays_and_fails_on_expect(swipe_pr, &dup_b.repro_test);
+
+    // (c) Clean guarded paywall (checks `top(nav)?.name == "paywall"` before popping) emits 0 findings!
+    let clean_pr = close_pr.replace(
+        "      subscribed = true\n      nav = back(nav)",
+        "      subscribed = true\n      match top(nav)\n        case some(page)\n          if page.name == \"paywall\"\n            nav = back(nav)\n        case none",
+    );
+    let files_c = [("main.pr", clean_pr.as_str()), ("main.test.pr", close_test)];
+    let built_c = compile_and_assert_passing(&files_c);
+    let report_c = explore_folder(&built_c, &files_c, ROOT, None, ExploreOptions::default());
+    assert!(
+        report_c.findings.is_empty(),
+        "clean guarded paywall must emit 0 false positives, got: {:#?}",
+        report_c.findings
+    );
+}
+
+/// Wave C1a: Back button (`previous`) while permission request is pending +
+/// late answer detects `late_reply_route_hijack` with self-replaying repro;
+/// clean guarded handler emits 0 findings.
+#[test]
+fn back_button_while_permission_pending_detects_route_hijack() {
+    // NBA-style multi-step `teams` screen (`step == 1` -> `tap "previous"` -> `step == 0`),
+    // followed by late `requestNotificationPermission answers state="granted"` hijacking to `discover`.
+    let nba_perm_pr = r#"
+use PermissionStatus, notificationStatus, requestNotificationPermission from "nux/app"
+
+routes nav
+  welcome "/"
+  teams "/teams"
+  discover "/discover"
+
+event client opened()
+
+component App
+  resource notifications = notificationStatus()
+  mutation requested: PermissionStatus then dashboard else perm_failed
+  state step = 0
+  state notice = ""
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("welcome"))
+
+  action choose
+    nav = push(nav, path("teams"))
+
+  action advance
+    step = 1
+
+  action previous
+    if step == 1
+      step = 0
+    else
+      nav = back(nav)
+
+  action enable
+    notice = ""
+    send requested = requestNotificationPermission()
+
+  action dashboard(status: PermissionStatus)
+    step = 0
+    nav = push(empty(nav), path("discover"))
+
+  action perm_failed(err: Failure)
+    notice = "Couldn't enable notifications."
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "welcome"
+        Welcome(start=choose) presentation="none"
+      if e.name == "teams"
+        Teams(step=step, waiting=pending(requested), notice=notice, next=advance, pop=previous, allow=enable) presentation="none"
+      if e.name == "discover"
+        Discover() presentation="none"
+
+component Welcome
+  props
+    start: action
+  view
+    column
+      text "NBA"
+      button id="get_started" press=start
+        text "Get Started"
+
+component Teams
+  props
+    step: number
+    waiting: boolean
+    notice: string
+    next: action
+    pop: action
+    allow: action
+  view
+    column
+      button id="previous" press=pop label="Back"
+        text "Back"
+      if step == 0
+        column
+          text "Follow Teams"
+          button id="advance" press=next
+            text "Next"
+      else
+        column
+          text "Notifications"
+          if notice != ""
+            text notice id="notice"
+          button id="allow" disabled=waiting press=allow
+            text "Enable Notifications"
+
+component Discover
+  view
+    column
+      text "Discover" id="discover"
+"#;
+    let perm_test = r#"
+test "allow notifications opens discover"
+  given notifications.state = "prompt"
+  given notifications.can_prompt = true
+  event opened
+  tap "get_started"
+  tap "advance"
+  expect state step == 1
+  tap "allow"
+  requestNotificationPermission answers state="granted" can_prompt=false
+  expect route discover
+"#;
+    let files = [("main.pr", nba_perm_pr), ("main.test.pr", perm_test)];
+    let built = compile_and_assert_passing(&files);
+    let report = explore_folder(&built, &files, ROOT, None, ExploreOptions::default());
+
+    let hijack = report
+        .findings
+        .iter()
+        .find(|f| f.category == ExploreCategory::LateReplyRouteHijack)
+        .expect("expected late_reply_route_hijack after `tap \"previous\"`");
+    assert_eq!(hijack.severity, ExploreSeverity::Error);
+    assert!(hijack.repro_verified);
+    assert!(hijack.repro_test.contains("tap \"previous\""));
+    assert!(
+        hijack
+            .repro_test
+            .contains("requestNotificationPermission answers state=\"granted\" can_prompt=false")
+    );
+    assert!(hijack.repro_test.contains("expect route teams"));
+    assert!(matches!(
+        &hijack.kind,
+        ExploreFindingKind::LateReplyRouteHijack {
+            destination_route: Some(dest),
+            ..
+        } if dest == "discover"
+    ));
+    assert_repro_replays_and_fails_on_expect(nba_perm_pr, &hijack.repro_test);
+
+    // Also test a pushed 2-route stack where platform `back` pops `teams -> welcome`
+    // and the late permission answer hijacks back onto `discover`.
+    let pushed_pr = nba_perm_pr.replace(" presentation=\"none\"", "");
+    let files_pushed = [("main.pr", pushed_pr.as_str()), ("main.test.pr", perm_test)];
+    let built_pushed = compile_and_assert_passing(&files_pushed);
+    let report_pushed = explore_folder(&built_pushed, &files_pushed, ROOT, None, ExploreOptions::default());
+    let back_hijack = report_pushed
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyRouteHijack
+                && f.repro_test.contains("\n  back\n")
+        })
+        .expect("expected late_reply_route_hijack via platform `back` on pushed route");
+    assert!(back_hijack.repro_verified);
+    assert!(back_hijack.repro_test.contains("expect route welcome"));
+    assert_repro_replays_and_fails_on_expect(&pushed_pr, &back_hijack.repro_test);
+
+    // Clean guarded version: only navigates to `discover` if still on `teams` step 1.
+    let clean_pr = nba_perm_pr.replace(
+        "  action dashboard(status: PermissionStatus)\n    step = 0\n    nav = push(empty(nav), path(\"discover\"))",
+        "  action dashboard(status: PermissionStatus)\n    if step == 1\n      step = 0\n      nav = push(empty(nav), path(\"discover\"))",
+    );
+    let files_clean = [("main.pr", clean_pr.as_str()), ("main.test.pr", perm_test)];
+    let built_clean = compile_and_assert_passing(&files_clean);
+    let report_clean = explore_folder(&built_clean, &files_clean, ROOT, None, ExploreOptions::default());
+    assert!(
+        report_clean.findings.is_empty(),
+        "clean guarded permission handler must emit 0 findings, got: {:#?}",
+        report_clean.findings
+    );
+}
+
+/// Wave C1a: Overlay `Escape` dismissal while pending + late reply detects
+/// `late_reply_route_hijack` and `late_reply_stale_write`, while a clean
+/// guarded overlay emits 0 findings.
+#[test]
+fn overlay_escape_dismissal_while_pending_detects_hijack_and_stale_write_and_clean_guard() {
+    // (a) Late reply hijacks route after `press key "Escape"` dismissed overlay.
+    let hijack_pr = r#"
+shape SaveResult
+  ok: boolean
+
+send save_note(): SaveResult  needs client
+
+routes nav
+  home "/"
+  done "/done"
+
+event client opened()
+
+component App
+  mutation saving: SaveResult then saved else save_failed
+  state show_modal = false
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action open_modal
+    show_modal = true
+
+  action close_modal
+    show_modal = false
+
+  action submit
+    notice = ""
+    send saving = save_note()
+
+  action saved(r: SaveResult)
+    show_modal = false
+    if r.ok
+      nav = push(nav, path("done"))
+
+  action save_failed(err: Failure)
+    if show_modal
+      notice = "Save failed."
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(show_modal=show_modal, busy=pending(saving), notice=notice, open_modal=open_modal, close_modal=close_modal, submit=submit)
+      if e.name == "done"
+        Done()
+
+component Home
+  props
+    show_modal: boolean
+    busy: boolean
+    notice: string
+    open_modal: action
+    close_modal: action
+    submit: action
+  view
+    column
+      text "Home"
+      button id="open_modal" anchor="--modal" press=open_modal
+        text "Edit"
+      if show_modal
+        overlay anchor="--modal" placement="bottom" trap-focus=true dismiss=close_modal
+          column
+            text "Confirm save"
+            if notice != ""
+              text notice id="notice"
+            button id="save" disabled=busy press=submit
+              text "Save"
+
+component Done
+  view
+    column
+      text "Saved!" id="done"
+"#;
+    let overlay_test = r#"
+test "save in modal completes"
+  event opened
+  tap "open_modal"
+  tap "save"
+  save_note answers ok=true
+  expect route done
+"#;
+    let files_a = [("main.pr", hijack_pr), ("main.test.pr", overlay_test)];
+    let built_a = compile_and_assert_passing(&files_a);
+    let report_a = explore_folder(&built_a, &files_a, ROOT, None, ExploreOptions::default());
+
+    let hijack = report_a
+        .findings
+        .iter()
+        .find(|f| f.category == ExploreCategory::LateReplyRouteHijack)
+        .expect("expected late_reply_route_hijack after Escape overlay dismissal");
+    assert_eq!(hijack.severity, ExploreSeverity::Error);
+    assert!(hijack.repro_verified);
+    assert!(hijack.repro_test.contains("press key \"Escape\""));
+    assert!(hijack.repro_test.contains("save_note answers ok=true"));
+    assert!(hijack.repro_test.contains("expect route home"));
+    assert_repro_replays_and_fails_on_expect(hijack_pr, &hijack.repro_test);
+
+    // (b) Late reply mutates parent state after `press key "Escape"` dismissed overlay -> stale write.
+    let stale_pr = hijack_pr
+        .replace(
+            "  state notice = \"\"",
+            "  state notice = \"\"\n  state banner = \"\"",
+        )
+        .replace(
+            "  action saved(r: SaveResult)\n    show_modal = false\n    if r.ok\n      nav = push(nav, path(\"done\"))",
+            "  action saved(r: SaveResult)\n    show_modal = false\n    if r.ok\n      banner = \"Saved\"",
+        );
+    let stale_test = r#"
+test "save in modal sets banner"
+  event opened
+  tap "open_modal"
+  tap "save"
+  save_note answers ok=true
+  expect state banner == "Saved"
+"#;
+    let files_b = [("main.pr", stale_pr.as_str()), ("main.test.pr", stale_test)];
+    let built_b = compile_and_assert_passing(&files_b);
+    let report_b = explore_folder(&built_b, &files_b, ROOT, None, ExploreOptions::default());
+    let stale = report_b
+        .findings
+        .iter()
+        .find(|f| f.category == ExploreCategory::LateReplyStaleWrite)
+        .expect("expected late_reply_stale_write after Escape overlay dismissal");
+    assert!(stale.repro_verified);
+    assert!(stale.repro_test.contains("press key \"Escape\""));
+    assert!(stale.repro_test.contains("expect state banner == \"\""));
+    assert_repro_replays_and_fails_on_expect(&stale_pr, &stale.repro_test);
+
+    // (c) Clean guarded overlay (`if show_modal` in `saved`) emits 0 findings!
+    let clean_pr = hijack_pr.replace(
+        "  action saved(r: SaveResult)\n    show_modal = false\n    if r.ok\n      nav = push(nav, path(\"done\"))",
+        "  action saved(r: SaveResult)\n    if show_modal\n      show_modal = false\n      if r.ok\n        nav = push(nav, path(\"done\"))",
+    );
+    let files_c = [("main.pr", clean_pr.as_str()), ("main.test.pr", overlay_test)];
+    let built_c = compile_and_assert_passing(&files_c);
+    let report_c = explore_folder(&built_c, &files_c, ROOT, None, ExploreOptions::default());
+    assert!(
+        report_c.findings.is_empty(),
+        "clean guarded overlay must emit 0 false positives, got: {:#?}",
+        report_c.findings
+    );
+}
+
+/// Wave C1a: Arg-change (`type` and `select`, plus Frenzy single-`type` +
+/// 215ms timer) while pending + stale late reply detects `late_reply_stale_write`;
+/// clean guarded handlers emit 0 findings.
+#[test]
+fn arg_change_while_pending_detects_stale_write_and_clean_guards_pass() {
+    // (a) Subsequent `type` in story alters active search query while pending.
+    let search_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  mutation lookup: SearchResult then got_result else lookup_failed
+  state query = ""
+  state result = ""
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action update_query(next: string)
+    query = next
+
+  action run_search
+    notice = ""
+    send lookup = search_api(q=query)
+
+  action got_result(r: SearchResult)
+    result = r.title
+
+  action lookup_failed(err: Failure)
+    notice = "Search failed."
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, result=result, notice=notice, busy=pending(lookup), update=update_query, go=run_search)
+
+component Home
+  props
+    query: string
+    result: string
+    notice: string
+    busy: boolean
+    update: action(string)
+    go: action
+  view
+    column
+      input id="query" label="Search" value=query change=update
+      button id="go" disabled=busy press=go
+        text "Search"
+      if notice != ""
+        text notice id="notice"
+      text result id="result"
+"#;
+    let search_test = r#"
+test "search cats then dogs"
+  event opened
+  type "query" "cats"
+  tap "go"
+  search_api answers title="Cat Facts"
+  expect state result == "Cat Facts"
+  type "query" "dogs"
+  tap "go"
+  search_api answers title="Dog Facts"
+  expect state result == "Dog Facts"
+"#;
+    let files_a = [("main.pr", search_pr), ("main.test.pr", search_test)];
+    let built_a = compile_and_assert_passing(&files_a);
+    let report_a = explore_folder(&built_a, &files_a, ROOT, None, ExploreOptions::default());
+
+    let stale_a = report_a
+        .findings
+        .iter()
+        .find(|f| f.category == ExploreCategory::LateReplyStaleWrite)
+        .expect("expected late_reply_stale_write after typing new query while search pending");
+    assert_eq!(stale_a.severity, ExploreSeverity::Warning);
+    assert!(stale_a.repro_verified);
+    assert!(stale_a.repro_test.contains("type \"query\" \"dogs\""));
+    assert!(stale_a.repro_test.contains("search_api answers title=\"Cat Facts\""));
+    assert!(stale_a.repro_test.contains("expect state result == \"\""));
+    assert_repro_replays_and_fails_on_expect(search_pr, &stale_a.repro_test);
+
+    // (b) Clean guarded search (`if pending_query == query`) emits 0 findings!
+    let clean_search_pr = search_pr
+        .replace(
+            "  state query = \"\"",
+            "  state query = \"\"\n  state pending_query = \"\"",
+        )
+        .replace(
+            "  action run_search\n    notice = \"\"\n    send lookup = search_api(q=query)",
+            "  action run_search\n    notice = \"\"\n    pending_query = query\n    send lookup = search_api(q=query)",
+        )
+        .replace(
+            "  action got_result(r: SearchResult)\n    result = r.title",
+            "  action got_result(r: SearchResult)\n    if pending_query == query\n      result = r.title",
+        )
+        .replace(
+            "  action lookup_failed(err: Failure)\n    notice = \"Search failed.\"",
+            "  action lookup_failed(err: Failure)\n    if pending_query == query\n      notice = \"Search failed.\"",
+        );
+    let files_clean = [("main.pr", clean_search_pr.as_str()), ("main.test.pr", search_test)];
+    let built_clean = compile_and_assert_passing(&files_clean);
+    let report_clean = explore_folder(&built_clean, &files_clean, ROOT, None, ExploreOptions::default());
+    assert!(
+        report_clean.findings.is_empty(),
+        "clean guarded arg-change handler must emit 0 false positives, got: {:#?}",
+        report_clean.findings
+    );
+
+    // (c) Frenzy-style single-`type` username check + 215ms advance task:
+    //     editing `"username"` while `check_username` is pending leaves stale
+    //     `checked = true` which arms `task advance` -> elevated to `Error`!
+    let frenzy_pr = r#"
+shape Availability
+  available: boolean
+
+send check_username(username: string): Availability  needs client
+
+routes nav
+  handle "/"
+  portrait "/portrait"
+
+event client frenzy_started()
+
+component App
+  state checked = false
+  state unavailable = false
+  state check_failed = false
+  mutation validation: Availability then validated else validated_failed
+
+  on frenzy_started
+    open
+
+  action open
+    nav = push(nav, path("handle"))
+
+  action verify(username: string)
+    unavailable = false
+    check_failed = false
+    send validation = check_username(username=username)
+
+  action validated(result: Availability)
+    checked = result.available
+    unavailable = not result.available
+
+  action validated_failed(err: Failure)
+    check_failed = true
+
+  task advance when checked needs ui
+    after(215ms, profile)
+
+  action profile
+    checked = false
+    nav = replace(nav, path("portrait"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "handle"
+        Handle(next=verify, checked=checked, unavailable=unavailable, failed=check_failed)
+      if e.name == "portrait"
+        Portrait()
+
+component Handle
+  props
+    next: action(string)
+    checked: boolean
+    unavailable: boolean
+    failed: boolean
+  state name = ""
+
+  action update(value: string)
+    name = value
+
+  action submit
+    if name != ""
+      next(name)
+
+  view
+    column
+      if unavailable
+        text "Try another username"
+      if failed
+        text "Couldn't check username."
+      if checked
+        text "Username available"
+      input id="username" label="Username" value=name change=update maxlength=15
+      button id="continue" press=submit disabled=(name == "")
+        text "Continue"
+
+component Portrait
+  view
+    column
+      text "Portrait"
+"#;
+    let frenzy_test = r#"
+test "username validates and advances after 215ms"
+  event frenzy_started
+  type "username" "raffi"
+  tap "continue"
+  check_username answers available=true
+  clock + 215ms
+  expect route portrait
+"#;
+    let files_c = [("main.pr", frenzy_pr), ("main.test.pr", frenzy_test)];
+    let built_c = compile_and_assert_passing(&files_c);
+    let report_c = explore_folder(&built_c, &files_c, ROOT, None, ExploreOptions::default());
+
+    let stale_frenzy = report_c
+        .findings
+        .iter()
+        .find(|f| f.category == ExploreCategory::LateReplyStaleWrite)
+        .expect("expected late_reply_stale_write on Frenzy username edit while pending");
+    assert_eq!(
+        stale_frenzy.severity,
+        ExploreSeverity::Error,
+        "stale write arming timed navigation task must elevate to Error"
+    );
+    assert!(stale_frenzy.repro_verified);
+    assert!(stale_frenzy.repro_test.contains("type \"username\" \"raffi2\""));
+    assert!(stale_frenzy.repro_test.contains("expect state checked == false"));
+    assert_repro_replays_and_fails_on_expect(frenzy_pr, &stale_frenzy.repro_test);
+
+    // (d) Subsequent `select` while pending alters active region argument.
+    let select_pr = r#"
+shape Quote
+  price: string
+
+send fetch_quote(region: string): Quote  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  mutation quote: Quote then got_quote else quote_failed
+  state region = "us"
+  state price = ""
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action set_region(next: string)
+    region = next
+
+  action load
+    notice = ""
+    send quote = fetch_quote(region=region)
+
+  action got_quote(q: Quote)
+    price = q.price
+
+  action quote_failed(err: Failure)
+    notice = "Offline"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(region=region, price=price, notice=notice, busy=pending(quote), set_region=set_region, load=load)
+
+component Home
+  props
+    region: string
+    price: string
+    notice: string
+    busy: boolean
+    set_region: action(string)
+    load: action
+  view
+    column
+      select id="region" label="Region" value=region change=set_region
+        option value="us" label="US"
+        option value="eu" label="EU"
+      button id="load" disabled=busy press=load
+        text "Load"
+      if notice != ""
+        text notice id="notice"
+      text price id="price"
+"#;
+    let select_test = r#"
+test "quote for us then eu"
+  event opened
+  tap "load"
+  fetch_quote answers price="$10"
+  select "region" "eu"
+  tap "load"
+  fetch_quote answers price="€9"
+"#;
+    let files_d = [("main.pr", select_pr), ("main.test.pr", select_test)];
+    let built_d = compile_and_assert_passing(&files_d);
+    let report_d = explore_folder(&built_d, &files_d, ROOT, None, ExploreOptions::default());
+
+    let stale_d = report_d
+        .findings
+        .iter()
+        .find(|f| f.category == ExploreCategory::LateReplyStaleWrite)
+        .expect("expected late_reply_stale_write after select change while pending");
+    assert!(stale_d.repro_verified);
+    assert!(stale_d.repro_test.contains("select \"region\" \"eu\""));
+    assert_repro_replays_and_fails_on_expect(select_pr, &stale_d.repro_test);
+}
+
+/// Wave C1a: Virtual clock advance across `record.wake()` armed task deadline
+/// while pending + late reply detects late-reply defects, reports unfired armed
+/// tasks as structured `coverage_gaps` (NOT false-positive findings) when
+/// budget is exhausted, and emits 0 false positives on harmless periodic timers.
+#[test]
+fn clock_advance_across_armed_task_while_pending_and_coverage_gaps() {
+    let timed_paywall_pr = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  intro "/"
+  paywall "/plus"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  mutation order: Purchase then purchased else purchased_failed
+  state promo_active = false
+  state subscribed = false
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("intro"))
+
+  action open_offer
+    promo_active = true
+    notice = ""
+    nav = push(nav, path("paywall"))
+
+  task auto_close when promo_active needs ui
+    after(500ms, expire_offer)
+
+  action expire_offer
+    promo_active = false
+    nav = back(nav)
+
+  action buy
+    notice = ""
+    send order = purchase(yearly)
+
+  action purchased(result: Purchase)
+    promo_active = false
+    if result.status == "completed"
+      subscribed = true
+      nav = back(nav)
+    else if result.status == "failed"
+      notice = "Failed."
+
+  action purchased_failed(err: Failure)
+    notice = "Offline."
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "intro"
+        Intro(open_offer=open_offer)
+      if e.name == "paywall"
+        Offer(busy=pending(order), notice=notice, buy=buy) presentation="fade" swipe=none
+
+component Intro
+  props
+    open_offer: action
+  view
+    column
+      text "Intro"
+      button id="open_offer" press=open_offer
+        text "Offer"
+
+component Offer
+  props
+    busy: boolean
+    notice: string
+    buy: action
+  view
+    column
+      text "Limited Offer"
+      if notice != ""
+        text notice id="notice"
+      button id="buy" disabled=busy press=buy
+        text "Buy"
+"#;
+    let timed_test = r#"
+test "buy before offer expires"
+  given yearly.id = "app.yearly"
+  event opened
+  tap "open_offer"
+  expect route paywall
+  tap "buy"
+  purchase answers status="completed"
+  expect route intro
+"#;
+    let files = [("main.pr", timed_paywall_pr), ("main.test.pr", timed_test)];
+    let built = compile_and_assert_passing(&files);
+
+    // (a) Default budget: clock advances +500ms across `auto_close` while `purchase` is
+    //     pending -> `expire_offer` pops paywall, then late `purchase` pops AGAIN!
+    let report = explore_folder(&built, &files, ROOT, None, ExploreOptions::default());
+    let dup = report
+        .findings
+        .iter()
+        .find(|f| f.category == ExploreCategory::LateReplyDuplicateNavigation)
+        .expect("expected late_reply_duplicate_navigation after clock + 500ms");
+    assert_eq!(dup.severity, ExploreSeverity::Error);
+    assert!(dup.repro_verified);
+    assert!(dup.repro_test.contains("clock + 500ms"));
+    assert!(dup.repro_test.contains("purchase answers status=\"completed\""));
+    assert!(dup.repro_test.contains("expect route intro"));
+    assert_repro_replays_and_fails_on_expect(timed_paywall_pr, &dup.repro_test);
+    assert!(
+        report.coverage_gaps.is_empty(),
+        "auto_close fired during clock-advance exploration, so no coverage gap expected: {:#?}",
+        report.coverage_gaps
+    );
+
+    // (b) Tight branch budget (`max_branches: 2`): transport failure probes use
+    //     both branches, so `auto_close` NEVER fires -> reported as structured
+    //     `coverage_gaps` (JSON and text), NOT a false-positive finding!
+    let tight = explore_folder(
+        &built,
+        &files,
+        ROOT,
+        None,
+        ExploreOptions {
+            max_branches: 2,
+            ..ExploreOptions::default()
+        },
+    );
+    assert!(tight.any_truncated);
+    assert!(
+        tight.findings.is_empty(),
+        "unfired armed task must NOT emit false-positive findings: {:#?}",
+        tight.findings
+    );
+    assert_eq!(tight.coverage_gaps.len(), 1, "expected 1 coverage gap: {:#?}", tight.coverage_gaps);
+    let gap = &tight.coverage_gaps[0];
+    assert_eq!(gap.task, "auto_close");
+    assert_eq!(gap.kind, "unfired_armed_task");
+    assert_eq!(gap.due_ms, Some(500));
+    let json = tight.json_object();
+    assert!(json.contains("\"coverage_gaps\":[{\"test\":"));
+    assert!(json.contains("\"task\":\"auto_close\""));
+    assert!(json.contains("\"kind\":\"unfired_armed_task\""));
+    assert!(json.contains("\"due_ms\":500"));
+    let text = tight.text();
+    assert!(text.contains("coverage gaps (1 unfired armed task)"));
+    assert!(text.contains("task `auto_close` (due +500ms)"));
+
+    // (c) Harmless periodic `every(1s, tick)` task while clean guarded mutation is pending
+    //     must emit 0 false-positive findings!
+    let ticker_pr = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  paywall "/"
+  done "/done"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  mutation order: Purchase then purchased else purchased_failed
+  state elapsed = 0 persist
+  state active = false
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    active = true
+    nav = push(nav, path("paywall"))
+
+  task heartbeat when active needs ui
+    every(1s, tick)
+
+  action tick
+    elapsed = elapsed + 1
+
+  action buy
+    notice = ""
+    send order = purchase(yearly)
+
+  action purchased(result: Purchase)
+    if result.status == "completed"
+      active = false
+      nav = replace(nav, path("done"))
+    else if result.status == "failed"
+      notice = "Failed."
+
+  action purchased_failed(err: Failure)
+    notice = "Offline."
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Offer(busy=pending(order), notice=notice, buy=buy)
+      if e.name == "done"
+        Done()
+
+component Offer
+  props
+    busy: boolean
+    notice: string
+    buy: action
+  view
+    column
+      text "Upgrade"
+      if notice != ""
+        text notice id="notice"
+      button id="buy" disabled=busy press=buy
+        text "Buy"
+
+component Done
+  view
+    column
+      text "Done"
+"#;
+    let ticker_test = r#"
+test "buy completes while heartbeat ticks"
+  given yearly.id = "app.yearly"
+  event opened
+  tap "buy"
+  purchase answers status="completed"
+  expect route done
+"#;
+    let files_tick = [("main.pr", ticker_pr), ("main.test.pr", ticker_test)];
+    let built_tick = compile_and_assert_passing(&files_tick);
+    let report_tick = explore_folder(&built_tick, &files_tick, ROOT, None, ExploreOptions::default());
+    assert!(
+        report_tick.findings.is_empty(),
+        "harmless periodic timer must emit 0 false positives, got: {:#?}",
+        report_tick.findings
+    );
+}
+
+/// Wave C1a: Causal grouping deduplicates repeated findings by
+/// `(entry_point, target, failure_kind, causal_path)` while preserving every
+/// individual verified minimal repro, and separates distinct entry points.
+#[test]
+fn causal_grouping_groups_by_entry_target_kind_path_and_preserves_repros() {
+    let main_pr = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  intro "/"
+  paywall "/plus"
+
+event client opened()
+event client upgrade()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  mutation order: Purchase then purchased else purchased_failed
+  state tier = "yearly"
+  state notice = ""
+
+  on opened
+    open
+
+  on upgrade
+    open_from_upgrade
+
+  action open
+    nav = push(nav, path("intro"))
+
+  action open_from_upgrade
+    nav = push(nav, path("intro"))
+
+  action show_offer
+    nav = push(nav, path("paywall"))
+
+  action pick_monthly
+    tier = "monthly"
+
+  action buy
+    notice = ""
+    send order = purchase(yearly)
+
+  action purchased(result: Purchase)
+    if result.status == "completed"
+      nav = back(nav)
+
+  action purchased_failed(err: Failure)
+    notice = "Offline."
+
+  action close_offer
+    nav = back(nav)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "intro"
+        Intro(show_offer=show_offer)
+      if e.name == "paywall"
+        Offer(busy=pending(order), notice=notice, pick_monthly=pick_monthly, buy=buy, close=close_offer) presentation="fade" swipe=none
+
+component Intro
+  props
+    show_offer: action
+  view
+    column
+      text "Intro"
+      button id="continue" press=show_offer
+        text "Continue"
+
+component Offer
+  props
+    busy: boolean
+    notice: string
+    pick_monthly: action
+    buy: action
+    close: action
+  view
+    column
+      text "Offer"
+      if notice != ""
+        text notice id="notice"
+      button id="monthly" disabled=busy press=pick_monthly
+        text "Monthly"
+      button id="close" press=close label="Close"
+        text "Close"
+      button id="buy" disabled=busy press=buy
+        text "Buy"
+"#;
+    let test_pr = r#"
+test "opened story A"
+  given yearly.id = "app.yearly"
+  event opened
+  tap "continue"
+  tap "buy"
+  purchase answers status="completed"
+  expect route intro
+
+test "opened story B via monthly"
+  given yearly.id = "app.yearly"
+  event opened
+  tap "continue"
+  tap "monthly"
+  tap "buy"
+  purchase answers status="completed"
+  expect route intro
+
+test "upgrade story C"
+  given yearly.id = "app.yearly"
+  event upgrade
+  tap "continue"
+  tap "buy"
+  purchase answers status="completed"
+  expect route intro
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+    let report = explore_folder(&built, &files, ROOT, None, ExploreOptions::default());
+
+    let dup_findings: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.category == ExploreCategory::LateReplyDuplicateNavigation)
+        .collect();
+    assert_eq!(dup_findings.len(), 3, "expected 3 individual findings across 3 stories");
+    assert!(dup_findings.iter().all(|f| f.repro_verified));
+
+    let dup_groups: Vec<_> = report
+        .groups
+        .iter()
+        .filter(|g| g.category == ExploreCategory::LateReplyDuplicateNavigation)
+        .collect();
+    assert_eq!(
+        dup_groups.len(),
+        2,
+        "2 `opened` stories must collapse into 1 group while `upgrade` forms a 2nd group: {:#?}",
+        dup_groups
+    );
+
+    let opened_group = dup_groups
+        .iter()
+        .find(|g| g.entry_point == "opened")
+        .expect("expected `opened` group");
+    assert_eq!(opened_group.target, "order");
+    assert_eq!(opened_group.failure_kind, "late_reply_duplicate_navigation");
+    assert_eq!(opened_group.count, 2);
+    assert_eq!(opened_group.repros.len(), 2);
+    assert!(opened_group.repros.iter().all(|r| r.repro_verified));
+
+    let upgrade_group = dup_groups
+        .iter()
+        .find(|g| g.entry_point == "upgrade")
+        .expect("expected `upgrade` group");
+    assert_eq!(upgrade_group.count, 1);
+    assert_eq!(upgrade_group.repros.len(), 1);
+
+    let json = report.json_object();
+    assert!(json.contains("\"groups\":["));
+    assert!(json.contains("\"entry_point\":\"opened\""));
+    assert!(json.contains("\"entry_point\":\"upgrade\""));
+    let text = report.text();
+    assert!(text.contains("2 occurrences"));
+    assert!(text.contains("also reproduced in:"));
+}
+
+

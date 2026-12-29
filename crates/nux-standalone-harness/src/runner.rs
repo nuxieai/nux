@@ -852,7 +852,7 @@ impl Looked {
 }
 
 #[derive(Clone)]
-struct NextTimes {
+pub(crate) struct NextTimes {
     rows: Vec<(primer_plan::ResourceId, NextTime, Moment)>,
 }
 
@@ -924,6 +924,220 @@ enum ReachResult {
     Gone,
 }
 
+type ArtboardVisibilityIndex<'a> = (
+    &'a [Step],
+    std::collections::BTreeMap<u64, &'a crate::Made>,
+    std::collections::BTreeMap<u64, Vec<&'a crate::Made>>,
+);
+
+struct TopScreenVisibility<'a> {
+    artboards: Vec<ArtboardVisibilityIndex<'a>>,
+    hidden_engine_paths: Vec<Vec<Step>>,
+}
+
+impl<'a> TopScreenVisibility<'a> {
+    fn build(
+        session: &'a StandaloneSession<'_>,
+        top_instance: Instance,
+        scene: &'a crate::Scene,
+        components: &[(Vec<Step>, ComponentId)],
+    ) -> Self {
+        const PROP_DISPLAY: u16 = 61000;
+        const PROP_VISIBILITY: u16 = 61109;
+
+        let mut artboards: Vec<ArtboardVisibilityIndex<'a>> = Vec::new();
+        for made in &scene.made {
+            if !session.engine.live(top_instance, &made.at) {
+                continue;
+            }
+            let at = made.at.as_slice();
+            let entry = match artboards.iter().position(|(p, _, _)| *p == at) {
+                Some(idx) => artboards.get_mut(idx),
+                None => {
+                    artboards.push((
+                        at,
+                        std::collections::BTreeMap::new(),
+                        std::collections::BTreeMap::new(),
+                    ));
+                    artboards.last_mut()
+                }
+            };
+            if let Some((_, by_id, css_children)) = entry {
+                by_id.insert(made.id, made);
+                if let Some(parent) = made.parent
+                    && made
+                        .properties
+                        .iter()
+                        .any(|(prop, _)| *prop == PROP_DISPLAY || *prop == PROP_VISIBILITY)
+                {
+                    css_children.entry(parent).or_default().push(made);
+                }
+            }
+        }
+
+        let mut vis = Self {
+            artboards,
+            hidden_engine_paths: Vec::new(),
+        };
+        let tables = session.plan.tables();
+        for (path, _comp) in components {
+            for prefix_len in 0..path.len() {
+                let Some(parent_path) = path.get(..prefix_len) else {
+                    continue;
+                };
+                let Some(step) = path.get(prefix_len) else {
+                    continue;
+                };
+                if is_placed_step(tables, step) {
+                    continue;
+                }
+                let Some(region) = tables.regions.get(step.region.index()) else {
+                    continue;
+                };
+                if !vis.object_visually_visible(
+                    session,
+                    top_instance,
+                    parent_path,
+                    region.component,
+                    region.object,
+                ) {
+                    let phys = physical_path(tables, path);
+                    if !vis.hidden_engine_paths.contains(&phys) {
+                        vis.hidden_engine_paths.push(phys);
+                    }
+                    break;
+                }
+            }
+        }
+        vis
+    }
+
+    fn is_made_visible(&self, at: &[Step], id: u64) -> bool {
+        const PROP_OPACITY: u16 = 18;
+        const PROP_DISPLAY: u16 = 61000;
+        const PROP_VISIBILITY: u16 = 61109;
+
+        let Some((_, by_id, css_children)) = self.artboards.iter().find(|(p, _, _)| *p == at)
+        else {
+            return false;
+        };
+        let mut cur = Some(id);
+        let mut seen_visibility: Option<u32> = None;
+        let mut depth = 0usize;
+        while let Some(node_id) = cur {
+            if depth >= 128 {
+                break;
+            }
+            depth = depth.saturating_add(1);
+            let Some(node) = by_id.get(&node_id) else {
+                break;
+            };
+            for &(prop, ref val) in &node.properties {
+                if prop == PROP_OPACITY && matches!(val, CommandValue::Number(v) if *v <= 0.0) {
+                    return false;
+                }
+                if prop == PROP_DISPLAY
+                    && matches!(val, CommandValue::Unsigned(d) if *d == primer_plan::property::look::DISPLAY_NONE)
+                {
+                    return false;
+                }
+                if seen_visibility.is_none()
+                    && prop == PROP_VISIBILITY
+                    && let CommandValue::Unsigned(v) = val
+                {
+                    seen_visibility = Some(*v);
+                }
+            }
+            if let Some(styles) = css_children.get(&node_id) {
+                for style in styles {
+                    for &(prop, ref val) in &style.properties {
+                        if prop == PROP_DISPLAY
+                            && matches!(val, CommandValue::Unsigned(d) if *d == primer_plan::property::look::DISPLAY_NONE)
+                        {
+                            return false;
+                        }
+                        if seen_visibility.is_none()
+                            && prop == PROP_VISIBILITY
+                            && let CommandValue::Unsigned(v) = val
+                        {
+                            seen_visibility = Some(*v);
+                        }
+                    }
+                }
+            }
+            if seen_visibility == Some(primer_plan::property::look::HIDDEN) {
+                return false;
+            }
+            cur = node.parent;
+        }
+        true
+    }
+
+    fn object_visually_visible(
+        &self,
+        session: &StandaloneSession<'_>,
+        top_instance: Instance,
+        path: &[Step],
+        comp: ComponentId,
+        object: ObjectId,
+    ) -> bool {
+        let tables = session.plan.tables();
+        let Some((el_id, pos)) = session.plan.made_object(comp, object) else {
+            return true;
+        };
+        let Some((_, state)) = node_at(session.view(), top_instance, path) else {
+            return false;
+        };
+        let first = if let Some(before) = session.plan.instance_place(el_id) {
+            state.made_with.and_then(|base| base.checked_add(before))
+        } else if let Some((arm, before)) = session.plan.element_place(el_id) {
+            tables.arms.get(arm.index()).and_then(|arm_row| {
+                let region_row = tables.regions.get(arm_row.region.index())?;
+                let comp_row = tables.components.get(comp.index())?;
+                let reg_offset =
+                    usize::try_from(arm_row.region.0.checked_sub(comp_row.regions.start)?).ok()?;
+                let arm_pos = arm.0.checked_sub(region_row.arms.start)?;
+                if state.showing.get(reg_offset).copied().flatten() != Some(arm_pos) {
+                    return None;
+                }
+                state
+                    .made
+                    .get(reg_offset)
+                    .copied()
+                    .flatten()?
+                    .checked_add(before)
+            })
+        } else {
+            None
+        };
+        let Some(made_id) = first.and_then(|base| base.checked_add(u64::from(pos))) else {
+            return true;
+        };
+        let engine_path = physical_path(tables, path);
+        self.is_made_visible(&engine_path, made_id)
+    }
+
+    fn artboard_is_visible(&self, at: &[Step]) -> bool {
+        !self.hidden_engine_paths.iter().any(|hidden| {
+            at.len() >= hidden.len() && at.get(..hidden.len()) == Some(hidden.as_slice())
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LiveControlCandidate {
+    pub(crate) id: String,
+    pub(crate) selector: String,
+    pub(crate) scoped_selector: Option<String>,
+    pub(crate) instance: Instance,
+    pub(crate) path: Vec<Step>,
+    pub(crate) component: ComponentId,
+    pub(crate) object: ObjectId,
+    pub(crate) is_swipe_control: bool,
+    pub(crate) is_overlay_child: bool,
+    pub(crate) label: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct MountedOverlay {
     instance: Instance,
@@ -953,6 +1167,7 @@ pub(crate) struct StandaloneSession<'a> {
     not_begun: Vec<(Trigger, Side, Declined)>,
     pub(crate) sends_made: Vec<Sent>,
     pub(crate) calls_made: Vec<(usize, ExternId, Vec<Value>)>,
+    pub(crate) call_args: std::collections::BTreeMap<u64, Vec<Value>>,
     pub(crate) haptics_made: Vec<HapticMade>,
     pub(crate) asks: Vec<(nux_machine::CallId, ExternId)>,
     step_seq: usize,
@@ -1023,6 +1238,7 @@ impl<'a> StandaloneSession<'a> {
             not_begun: Vec::new(),
             sends_made: Vec::new(),
             calls_made: Vec::new(),
+            call_args: std::collections::BTreeMap::new(),
             haptics_made: Vec::new(),
             asks: Vec::new(),
             step_seq: 0,
@@ -1131,6 +1347,57 @@ impl<'a> StandaloneSession<'a> {
 
     pub(crate) fn ended(&self) -> Option<Ending> {
         self.record().and_then(Record::ended)
+    }
+
+    pub(crate) fn clock(&self) -> Moment {
+        self.clock
+    }
+
+    pub(crate) fn has_live_overlay(&self) -> bool {
+        self.mounted_overlays.iter().any(|m| m.anchor_live)
+    }
+
+    pub(crate) fn live_overlay_count(&self) -> usize {
+        self.mounted_overlays.iter().filter(|m| m.anchor_live).count()
+    }
+
+    pub(crate) fn entry_point_name(&self) -> String {
+        let Some(entry_id) = self.record().and_then(Record::entry) else {
+            return "unknown".to_owned();
+        };
+        let t = self.plan.tables();
+        let Some(row) = t.entries.get(entry_id.index()) else {
+            return "unknown".to_owned();
+        };
+        match row.on {
+            primer_plan::On::Event(name) => t.string(name).unwrap_or("event").to_owned(),
+            primer_plan::On::Becomes(fact) => {
+                let name = t
+                    .facts
+                    .get(fact.index())
+                    .and_then(|f| t.string(f.name))
+                    .unwrap_or("fact");
+                format!("becomes:{name}")
+            }
+            primer_plan::On::BecomesNot(fact) => {
+                let name = t
+                    .facts
+                    .get(fact.index())
+                    .and_then(|f| t.string(f.name))
+                    .unwrap_or("fact");
+                format!("becomes_not:{name}")
+            }
+            primer_plan::On::Api => "api".to_owned(),
+            primer_plan::On::Rest(Some(task_id)) => {
+                let name = t
+                    .tasks
+                    .get(task_id.index())
+                    .and_then(|task| t.string(task.name))
+                    .unwrap_or("task");
+                format!("rest:{name}")
+            }
+            primer_plan::On::Rest(None) => "rest".to_owned(),
+        }
     }
 
     pub(crate) fn stack_routes(&self) -> Vec<String> {
@@ -1259,6 +1526,7 @@ impl<'a> StandaloneSession<'a> {
         for effect in effects {
             if let Effect::Call { id, ext, arguments, .. } = effect {
                 self.calls_made.push((self.step_seq, *ext, arguments.clone()));
+                self.call_args.insert(id.counter, arguments.clone());
                 if t.externs.get(ext.index()).is_some_and(|row| row.source) {
                     self.asks.push((*id, *ext));
                 }
@@ -1514,13 +1782,10 @@ impl<'a> StandaloneSession<'a> {
     /// stack with nothing else pending, completely empty visible text, or all
     /// live visible interactive controls disabled).
     pub(crate) fn read_screen_state(&self) -> ReadScreenState {
-        const PROP_OPACITY: u16 = 18; // WorldTransformComponentBase::opacityPropertyKey
         const PROP_COLOR_VALUE: u16 = 37; // SolidColorBase::colorValuePropertyKey
         const PROP_TEXT_RUN_TEXT: u16 = 268; // TextValueRunBase::textPropertyKey
         const PROP_TEXT_RUN_STYLE_ID: u16 = 272; // TextValueRunBase::styleIdPropertyKey
         const PROP_TEXT_INPUT_TEXT: u16 = 817; // TextInputBase::textPropertyKey
-        const PROP_DISPLAY: u16 = 61000; // LayoutCssStyleBase::displayPropertyKey
-        const PROP_VISIBILITY: u16 = 61109; // LayoutCssStyleBase::visibilityPropertyKey
         const INTERACTIVE_EVENTS: &[&str] = &[
             TAP,
             CHANGE,
@@ -1556,165 +1821,8 @@ impl<'a> StandaloneSession<'a> {
             return ReadScreenState::Blocking("no visible text on the active screen");
         };
 
-        // Group live `made` objects by physical artboard path so we can walk
-        // parent chains and sibling `LayoutCssStyle` records to determine
-        // effective visibility (`display="none"`, `opacity=0`, `visibility="hidden"`).
-        type ArtboardIndex<'a> = (
-            &'a [Step],
-            std::collections::BTreeMap<u64, &'a crate::Made>,
-            std::collections::BTreeMap<u64, Vec<&'a crate::Made>>,
-        );
-        let mut artboards: Vec<ArtboardIndex<'_>> = Vec::new();
-        for made in &scene.made {
-            if !self.engine.live(top_instance, &made.at) {
-                continue;
-            }
-            let at = made.at.as_slice();
-            let entry = match artboards.iter().position(|(p, _, _)| *p == at) {
-                Some(idx) => artboards.get_mut(idx),
-                None => {
-                    artboards.push((
-                        at,
-                        std::collections::BTreeMap::new(),
-                        std::collections::BTreeMap::new(),
-                    ));
-                    artboards.last_mut()
-                }
-            };
-            if let Some((_, by_id, css_children)) = entry {
-                by_id.insert(made.id, made);
-                if let Some(parent) = made.parent
-                    && made
-                        .properties
-                        .iter()
-                        .any(|(prop, _)| *prop == PROP_DISPLAY || *prop == PROP_VISIBILITY)
-                {
-                    css_children.entry(parent).or_default().push(made);
-                }
-            }
-        }
-
-        let is_made_visible = |at: &[Step], id: u64| -> bool {
-            let Some((_, by_id, css_children)) = artboards.iter().find(|(p, _, _)| *p == at) else {
-                return false;
-            };
-            let mut cur = Some(id);
-            let mut seen_visibility: Option<u32> = None;
-            let mut depth = 0usize;
-            while let Some(node_id) = cur {
-                if depth >= 128 {
-                    break;
-                }
-                depth = depth.saturating_add(1);
-                let Some(node) = by_id.get(&node_id) else {
-                    break;
-                };
-                for &(prop, ref val) in &node.properties {
-                    if prop == PROP_OPACITY && matches!(val, CommandValue::Number(v) if *v <= 0.0) {
-                        return false;
-                    }
-                    if prop == PROP_DISPLAY
-                        && matches!(val, CommandValue::Unsigned(d) if *d == primer_plan::property::look::DISPLAY_NONE)
-                    {
-                        return false;
-                    }
-                    if seen_visibility.is_none()
-                        && prop == PROP_VISIBILITY
-                        && let CommandValue::Unsigned(v) = val
-                    {
-                        seen_visibility = Some(*v);
-                    }
-                }
-                if let Some(styles) = css_children.get(&node_id) {
-                    for style in styles {
-                        for &(prop, ref val) in &style.properties {
-                            if prop == PROP_DISPLAY
-                                && matches!(val, CommandValue::Unsigned(d) if *d == primer_plan::property::look::DISPLAY_NONE)
-                            {
-                                return false;
-                            }
-                            if seen_visibility.is_none()
-                                && prop == PROP_VISIBILITY
-                                && let CommandValue::Unsigned(v) = val
-                            {
-                                seen_visibility = Some(*v);
-                            }
-                        }
-                    }
-                }
-                if seen_visibility == Some(primer_plan::property::look::HIDDEN) {
-                    return false;
-                }
-                cur = node.parent;
-            }
-            true
-        };
-
         let tables = self.plan.tables();
-        let object_visually_visible = |path: &[Step], comp: ComponentId, object: ObjectId| -> bool {
-            let Some((el_id, pos)) = self.plan.made_object(comp, object) else {
-                return true;
-            };
-            let Some((_, state)) = node_at(self.view(), top_instance, path) else {
-                return false;
-            };
-            let first = if let Some(before) = self.plan.instance_place(el_id) {
-                state.made_with.and_then(|base| base.checked_add(before))
-            } else if let Some((arm, before)) = self.plan.element_place(el_id) {
-                tables.arms.get(arm.index()).and_then(|arm_row| {
-                    let region_row = tables.regions.get(arm_row.region.index())?;
-                    let comp_row = tables.components.get(comp.index())?;
-                    let reg_offset =
-                        usize::try_from(arm_row.region.0.checked_sub(comp_row.regions.start)?)
-                            .ok()?;
-                    let arm_pos = arm.0.checked_sub(region_row.arms.start)?;
-                    if state.showing.get(reg_offset).copied().flatten() != Some(arm_pos) {
-                        return None;
-                    }
-                    state.made.get(reg_offset).copied().flatten()?.checked_add(before)
-                })
-            } else {
-                None
-            };
-            let Some(made_id) = first.and_then(|base| base.checked_add(u64::from(pos))) else {
-                return true;
-            };
-            let engine_path = physical_path(tables, path);
-            is_made_visible(&engine_path, made_id)
-        };
-
-        // Track hosted nested artboard paths whose enclosing region holder is
-        // hidden in an ancestor component, so hidden sub-artboards never count
-        // as visible fallback text or controls.
-        let mut hidden_engine_paths: Vec<Vec<Step>> = Vec::new();
-        for (path, _comp) in &components {
-            for prefix_len in 0..path.len() {
-                let Some(parent_path) = path.get(..prefix_len) else {
-                    continue;
-                };
-                let Some(step) = path.get(prefix_len) else {
-                    continue;
-                };
-                if is_placed_step(tables, step) {
-                    continue;
-                }
-                let Some(region) = tables.regions.get(step.region.index()) else {
-                    continue;
-                };
-                if !object_visually_visible(parent_path, region.component, region.object) {
-                    let phys = physical_path(tables, path);
-                    if !hidden_engine_paths.contains(&phys) {
-                        hidden_engine_paths.push(phys);
-                    }
-                    break;
-                }
-            }
-        }
-        let artboard_is_visible = |at: &[Step]| -> bool {
-            !hidden_engine_paths
-                .iter()
-                .any(|hidden| at.len() >= hidden.len() && at.get(..hidden.len()) == Some(hidden.as_slice()))
-        };
+        let vis = TopScreenVisibility::build(self, top_instance, scene, &components);
 
         // Returns `false` when a `TextValueRun` references a style whose solid
         // paint fill is fully transparent (`alpha == 0`, e.g. `color=#00000000`).
@@ -1732,7 +1840,7 @@ impl<'a> StandaloneSession<'a> {
             let Some(style_id) = style_id else {
                 return true;
             };
-            let Some((_, by_id, _)) = artboards.iter().find(|(p, _, _)| *p == at) else {
+            let Some((_, by_id, _)) = vis.artboards.iter().find(|(p, _, _)| *p == at) else {
                 return true;
             };
             let mut found_color = false;
@@ -1761,12 +1869,12 @@ impl<'a> StandaloneSession<'a> {
 
         let has_visible_text = scene.made.iter().any(|made| {
             self.engine.live(top_instance, &made.at)
-                && artboard_is_visible(&made.at)
+                && vis.artboard_is_visible(&made.at)
                 && made.properties.iter().any(|(prop, val)| {
                     (*prop == PROP_TEXT_RUN_TEXT || *prop == PROP_TEXT_INPUT_TEXT)
                         && matches!(val, CommandValue::Text(s) if !s.trim().is_empty())
                 })
-                && is_made_visible(&made.at, made.id)
+                && vis.is_made_visible(&made.at, made.id)
                 && text_paint_is_visible(&made.at, made)
         });
         if !has_visible_text {
@@ -1777,14 +1885,14 @@ impl<'a> StandaloneSession<'a> {
         let mut disabled_controls = 0usize;
         for (path, comp) in &components {
             let engine_path = physical_path(tables, path);
-            if !artboard_is_visible(&engine_path) {
+            if !vis.artboard_is_visible(&engine_path) {
                 continue;
             }
             let mut objects: std::collections::BTreeSet<ObjectId> = std::collections::BTreeSet::new();
             for island in &tables.islands {
                 if island.component == *comp
                     && self.object_live_in(top_instance, path, *comp, island.object)
-                    && object_visually_visible(path, *comp, island.object)
+                    && vis.object_visually_visible(self, top_instance, path, *comp, island.object)
                 {
                     objects.insert(island.object);
                 }
@@ -1795,7 +1903,7 @@ impl<'a> StandaloneSession<'a> {
                         .string(handler.event)
                         .is_some_and(|ev| INTERACTIVE_EVENTS.contains(&ev))
                     && self.object_live_in(top_instance, path, *comp, handler.object)
-                    && object_visually_visible(path, *comp, handler.object)
+                    && vis.object_visually_visible(self, top_instance, path, *comp, handler.object)
                 {
                     objects.insert(handler.object);
                 }
@@ -2726,7 +2834,13 @@ impl<'a> StandaloneSession<'a> {
         }
     }
 
-    fn app_closes(&mut self) -> Result<(), Vec<String>> {
+    pub(crate) fn clock_by(&mut self, times: &mut NextTimes, delta: i64) -> Result<(), Vec<String>> {
+        let to = self.clock.after(delta);
+        self.move_clock(times, to)?;
+        self.tell_settings()
+    }
+
+    pub(crate) fn app_closes(&mut self) -> Result<(), Vec<String>> {
         if !self.device.is_open() {
             return Ok(());
         }
@@ -2741,7 +2855,7 @@ impl<'a> StandaloneSession<'a> {
         Ok(())
     }
 
-    fn app_opens(&mut self, times: &mut NextTimes) -> Result<(), Vec<String>> {
+    pub(crate) fn app_opens(&mut self, times: &mut NextTimes) -> Result<(), Vec<String>> {
         if self.device.is_open() {
             return Ok(());
         }
@@ -2806,7 +2920,7 @@ impl<'a> StandaloneSession<'a> {
         } else {
             self.try_begin_at_rest()?;
         }
-        Ok(())
+        self.tell_settings()
     }
 
     fn tell_settings(&mut self) -> Result<(), Vec<String>> {
@@ -3473,7 +3587,7 @@ impl<'a> StandaloneSession<'a> {
         }
     }
 
-    fn swipe(&mut self) -> Result<(), Vec<String>> {
+    fn swipe_action(&self) -> Result<SwipeDoes, Vec<String>> {
         self.in_front()?;
         let stack: Vec<OnStack> = self.record().map(|r| r.stack().to_vec()).unwrap_or_default();
         let t = self.plan.tables();
@@ -3522,11 +3636,21 @@ impl<'a> StandaloneSession<'a> {
                 };
                 Err(vec![still.to_string()])
             }
-            Some(does) => self.swiped(does),
+            Some(does) => Ok(does),
         }
     }
 
-    fn swipe_back(&mut self) -> Result<(), Vec<String>> {
+    pub(crate) fn can_swipe(&self) -> bool {
+        self.swipe_action().is_ok()
+    }
+
+    pub(crate) fn swipe(&mut self) -> Result<(), Vec<String>> {
+        let does = self.swipe_action()?;
+        self.swiped(does)?;
+        self.tell_settings()
+    }
+
+    fn swipe_back_action(&self) -> Result<SwipeDoes, Vec<String>> {
         self.in_front()?;
         let stack: Vec<OnStack> = self.record().map(|r| r.stack().to_vec()).unwrap_or_default();
         let t = self.plan.tables();
@@ -3563,11 +3687,42 @@ impl<'a> StandaloneSession<'a> {
                 };
                 Err(vec![still.to_string()])
             }
-            Some(does) => self.swiped(does),
+            Some(does) => Ok(does),
         }
     }
 
-    fn back(&mut self) -> Result<(), Vec<String>> {
+    pub(crate) fn can_swipe_back(&self) -> bool {
+        self.swipe_back_action().is_ok()
+    }
+
+    pub(crate) fn swipe_back(&mut self) -> Result<(), Vec<String>> {
+        let does = self.swipe_back_action()?;
+        self.swiped(does)?;
+        self.tell_settings()
+    }
+
+    pub(crate) fn can_back(&self) -> bool {
+        if self.in_front().is_err() {
+            return false;
+        }
+        let stack: Vec<OnStack> = self.record().map(|r| r.stack().to_vec()).unwrap_or_default();
+        let t = self.plan.tables();
+        let Some(top) = stack.last().copied() else {
+            return false;
+        };
+        let index = page::bottom(t, &stack, stack.len().saturating_sub(1)).unwrap_or(0);
+        let bottom = stack.get(index).copied().unwrap_or(top);
+        let Some((_, presentation, _)) = self.route_shown(bottom.shown) else {
+            return false;
+        };
+        match presentation {
+            Presentation::Push if index > 0 => self.can_swipe_back(),
+            Presentation::Sheet => self.can_swipe(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn back(&mut self) -> Result<(), Vec<String>> {
         self.in_front()?;
         let stack: Vec<OnStack> = self.record().map(|r| r.stack().to_vec()).unwrap_or_default();
         let t = self.plan.tables();
@@ -3630,6 +3785,42 @@ impl<'a> StandaloneSession<'a> {
         self.there(element).is_ok()
     }
 
+    pub(crate) fn is_element_disabled(&self, element: &Element) -> bool {
+        let Ok((on, instance)) = self.there(element) else {
+            return true;
+        };
+        let path = path_of(on);
+        self.control_is_disabled(instance, &path, on.view, on.object)
+    }
+
+    pub(crate) fn element_maxlength(&self, element: &Element) -> Option<u32> {
+        let (on, _) = self.there(element).ok()?;
+        self.plan
+            .tables()
+            .islands
+            .iter()
+            .find(|island| island.component == on.view && island.object == on.object)
+            .map(|island| island.maxlength)
+    }
+
+    pub(crate) fn element_input_value(&self, element: &Element) -> Option<String> {
+        let (on, instance) = self.there(element).ok()?;
+        let path = path_of(on);
+        match property_in_view(
+            self.plan,
+            self.view(),
+            &self.engine,
+            instance,
+            &path,
+            on.view,
+            on.object,
+            VALUE,
+        ) {
+            Some(Value::Text(ref s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn tap_element(&mut self, element: &Element) -> Result<(), Vec<String>> {
         let (on, instance) = self.there(element)?;
         let path = path_of(on);
@@ -3637,6 +3828,350 @@ impl<'a> StandaloneSession<'a> {
         let obj = on.object;
         self.tapped(instance, comp, path, obj, &element.id, TAP, Vec::new())?;
         self.tell_settings()
+    }
+
+    pub(crate) fn tap_live_control(
+        &mut self,
+        instance: Instance,
+        path: Vec<Step>,
+        component: ComponentId,
+        object: ObjectId,
+        id: &str,
+    ) -> Result<(), Vec<String>> {
+        self.in_front()?;
+        self.tapped(instance, component, path, object, id, TAP, Vec::new())?;
+        self.tell_settings()
+    }
+
+    pub(crate) fn type_element(
+        &mut self,
+        element: &Element,
+        typed: &Typed,
+    ) -> Result<(), Vec<String>> {
+        let (on, instance) = self.there(element)?;
+        let path = path_of(on);
+        self.type_in(instance, path, on.view, on.object, typed)?;
+        self.tell_settings()
+    }
+
+    pub(crate) fn select_element(
+        &mut self,
+        element: &Element,
+        value: &str,
+    ) -> Result<(), Vec<String>> {
+        let (on, instance) = self.there(element)?;
+        let path = path_of(on);
+        self.select_in(instance, path, on.view, on.object, value)?;
+        self.tell_settings()
+    }
+
+    pub(crate) fn press_key(&mut self, key: &str) -> Result<(), Vec<String>> {
+        if key == "Escape" {
+            if let Some(ov) = self
+                .mounted_overlays
+                .iter()
+                .rev()
+                .find(|m| m.anchor_live)
+                .cloned()
+            {
+                self.last_focus_explicitly_set = false;
+                let delivered = if let Some(h) = ov.dismiss
+                    && let Some(event) = self.event_envelope(EventKind::Scene {
+                        instance: ov.instance,
+                        path: ov.path.clone(),
+                        heard: Heard::Handler(h),
+                        values: Vec::new(),
+                    }) {
+                    self.deliver(event).map(|_| ())
+                } else {
+                    Ok(())
+                };
+                let still_mounted = self.mounted_overlays.iter().any(|m| {
+                    m.instance == ov.instance
+                        && m.path == ov.path
+                        && m.component == ov.component
+                        && m.object == ov.object
+                });
+                if delivered.is_ok()
+                    && still_mounted
+                    && !self.last_focus_explicitly_set
+                    && let Some((top_instance, live_comps)) = self.live_top_components()
+                {
+                    let other_active_trap = self
+                        .mounted_overlays
+                        .iter()
+                        .rev()
+                        .find(|m| {
+                            m.instance == top_instance
+                                && m.anchor_live
+                                && m.trap_focus
+                                && !(m.instance == ov.instance
+                                    && m.path == ov.path
+                                    && m.component == ov.component
+                                    && m.object == ov.object)
+                        })
+                        .cloned();
+                    if let Some(restore) = self.overlay_restore_target_within(
+                        &ov,
+                        top_instance,
+                        &live_comps,
+                        other_active_trap.as_ref(),
+                    ) {
+                        self.focused = Some(restore);
+                    } else if let Some(trap) = other_active_trap.as_ref()
+                        && self
+                            .focused
+                            .as_ref()
+                            .is_none_or(|f| !self.control_within_overlay(f, trap))
+                    {
+                        self.focused =
+                            self.first_focusable_in_overlay(top_instance, &live_comps, trap);
+                    }
+                }
+                delivered?;
+                self.tell_settings()
+            } else if let Some((fi, fp, fc, fo)) = self.focused.clone() {
+                self.fire_object_handler(fi, fp, fc, fo, "keydown", vec![Value::text(key)])?;
+                self.tell_settings()
+            } else {
+                Ok(())
+            }
+        } else if let Some((fi, fp, fc, fo)) = self.focused.clone() {
+            self.fire_object_handler(fi, fp, fc, fo, "keydown", vec![Value::text(key)])?;
+            self.tell_settings()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn control_label(
+        &self,
+        instance: Instance,
+        path: &[Step],
+        component: ComponentId,
+        object: ObjectId,
+    ) -> Option<String> {
+        if let Some(Value::Text(ref text)) = self.written_binding_in(
+            instance,
+            path,
+            component,
+            object,
+            primer_plan::property::words::CONTROL_LABEL,
+        ) && !text.trim().is_empty()
+        {
+            return Some(text.clone());
+        }
+        const TYPE_SEMANTIC_DATA: u16 = 668;
+        const PROP_SEMANTIC_LABEL: u16 = 983;
+        let t = self.plan.tables();
+        if let Some((el_id, _)) = self.plan.made_object(component, object)
+            && let Some(objs) = t.element_objects_of(el_id)
+            && let Some(el) = t.elements.get(el_id.index())
+        {
+            for (pos, obj) in objs.iter().enumerate() {
+                if obj.kind != TYPE_SEMANTIC_DATA {
+                    continue;
+                }
+                if let Ok(off) = u32::try_from(pos)
+                    && let Some(consts) = t.constants_of(el.objects.start.saturating_add(off))
+                {
+                    for c in consts {
+                        if c.property == PROP_SEMANTIC_LABEL
+                            && let primer_plan::EngineValue::Text(str_id) = c.value
+                            && let Some(text) = t.string(str_id)
+                            && !text.trim().is_empty()
+                        {
+                            return Some(text.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn live_dismiss_candidates(&self) -> Vec<LiveControlCandidate> {
+        if self.in_front().is_err() {
+            return Vec::new();
+        }
+        let Some((top_instance, components)) = self.live_top_components() else {
+            return Vec::new();
+        };
+        let Some(scene) = self.engine.scene(top_instance) else {
+            return Vec::new();
+        };
+        let tables = self.plan.tables();
+
+        let mut swipe_controls = std::collections::BTreeSet::new();
+        if let Some(record) = self.record() {
+            let stack = record.stack();
+            if let Some(top) = stack.last()
+                && let Some((_, _, Swipe::Control { id, .. })) = self.route_shown(top.shown)
+                && let Some(name) = tables.string(id)
+            {
+                swipe_controls.insert(name.to_owned());
+            }
+            let mut at = page::bottom(tables, &stack, stack.len().saturating_sub(1));
+            while let Some(idx) = at {
+                if let Some(on) = stack.get(idx)
+                    && let Some((_, presentation, swipe)) = self.route_shown(on.shown)
+                {
+                    if let Swipe::Control { id, .. } = swipe
+                        && let Some(name) = tables.string(id)
+                    {
+                        swipe_controls.insert(name.to_owned());
+                    }
+                    if presentation == Presentation::Push && idx > 0 {
+                        at = page::bottom(tables, &stack, idx.saturating_sub(1));
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+
+        let vis = TopScreenVisibility::build(self, top_instance, scene, &components);
+
+        let active_overlays: Vec<&MountedOverlay> = self
+            .mounted_overlays
+            .iter()
+            .filter(|m| m.instance == top_instance && m.anchor_live)
+            .collect();
+
+        let mut out = Vec::new();
+        let mut seen_selectors = std::collections::BTreeSet::new();
+        for (path, comp) in &components {
+            let engine_path = physical_path(tables, path);
+            if !vis.artboard_is_visible(&engine_path) {
+                continue;
+            }
+            for handler in &tables.handlers {
+                if handler.component != *comp || tables.string(handler.event) != Some(TAP) {
+                    continue;
+                }
+                let Some(id) = self.names.name(*comp, handler.object) else {
+                    continue;
+                };
+                if !self.object_live_in(top_instance, path, *comp, handler.object)
+                    || self.control_is_disabled(top_instance, path, *comp, handler.object)
+                    || !vis.object_visually_visible(self, top_instance, path, *comp, handler.object)
+                {
+                    continue;
+                }
+                let is_swipe_control = swipe_controls.contains(id);
+                let is_overlay_child = active_overlays.iter().any(|ov| {
+                    if ov.path == *path && ov.component == *comp {
+                        self.object_is_descendant_of(*comp, handler.object, ov.object)
+                    } else if path.len() > ov.path.len()
+                        && path.get(..ov.path.len()) == Some(ov.path.as_slice())
+                        && let Some(step) = path.get(ov.path.len())
+                        && let Some(region) = tables.regions.get(step.region.index())
+                    {
+                        region.component == ov.component
+                            && self.object_is_descendant_of(ov.component, region.object, ov.object)
+                    } else {
+                        false
+                    }
+                });
+                let label = self.control_label(top_instance, path, *comp, handler.object);
+
+                let Some((selector, scoped_selector)) = self.format_live_selector(path, id) else {
+                    continue;
+                };
+                let dedup_key = scoped_selector.as_deref().unwrap_or(selector.as_str()).to_owned();
+                if !seen_selectors.insert(dedup_key) {
+                    continue;
+                }
+                out.push(LiveControlCandidate {
+                    id: id.to_owned(),
+                    selector,
+                    scoped_selector,
+                    instance: top_instance,
+                    path: path.clone(),
+                    component: *comp,
+                    object: handler.object,
+                    is_swipe_control,
+                    is_overlay_child,
+                    label,
+                });
+            }
+        }
+        out
+    }
+
+    fn format_live_selector(&self, path: &[Step], id: &str) -> Option<(String, Option<String>)> {
+        let tables = self.plan.tables();
+        let base_id = primer_compile::words::quoted(id)?;
+        let mut scopes: Vec<String> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        for step in path {
+            if let Some(region) = tables.regions.get(step.region.index())
+                && region.kind != primer_plan::RegionKind::For
+                && let Some(arm_id) = match step.key {
+                    Key::Arm(arm) => region.arms.nth(arm),
+                    Key::Row(_) => region.arms.nth(0),
+                }
+                && let Some(arm_row) = tables.arms.get(arm_id.index())
+                && matches!(arm_row.shows, primer_plan::Shows::Component { .. })
+                && let Some(scope_id) = self.names.name(region.component, region.object)
+            {
+                scopes.push(primer_compile::words::quoted(scope_id)?);
+            }
+            if let Key::Row(val) = &step.key {
+                let lit = match val {
+                    Value::Text(s) => primer_compile::words::quoted(s)?,
+                    Value::Number(n) => n.text(),
+                    Value::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+                    Value::Duration(ms) if *ms >= 0 => {
+                        if *ms > 0 && ms.checked_rem(1000) == Some(0) {
+                            format!("{}s", ms.checked_div(1000).unwrap_or(0))
+                        } else {
+                            format!("{ms}ms")
+                        }
+                    }
+                    _ => return None,
+                };
+                keys.push(lit);
+            }
+        }
+        let key_suffix = if keys.is_empty() {
+            String::new()
+        } else {
+            format!(" key={}", keys.join(", "))
+        };
+        let bare = format!("{base_id}{key_suffix}");
+        let scoped = if scopes.is_empty() {
+            None
+        } else {
+            let mut s = base_id;
+            for scope in scopes {
+                s.push_str(" in ");
+                s.push_str(&scope);
+            }
+            s.push_str(&key_suffix);
+            Some(s)
+        };
+        Some((bare, scoped))
+    }
+
+    pub(crate) fn resolve_reply(&self, ext: ExternId, reply: &ReplyParts) -> Option<Reply> {
+        let call = self.oldest_out(ext)?;
+        match reply {
+            ReplyParts::Fields(fields) => Some(Reply::Value(fields.clone())),
+            ReplyParts::One(value) => Some(Reply::Value(vec![value.clone()])),
+            ReplyParts::Written(written) => {
+                let t = self.plan.tables();
+                let record = self.record()?;
+                match waiting_type(t, record, call) {
+                    Some(WaitingTy::Send(ty)) => t.reply_taken_as(ty, written).map(Reply::Value),
+                    Some(WaitingTy::Read(ty)) => Some(
+                        t.reply_taken_as(ty, written)
+                            .map_or_else(|| Reply::Failure(MachineFailure::shape()), Reply::Value),
+                    ),
+                    None => Some(Reply::Failure(MachineFailure::shape())),
+                }
+            }
+        }
     }
 
     pub(crate) fn oldest_out(&self, ext: ExternId) -> Option<nux_machine::CallId> {
@@ -3735,7 +4270,7 @@ impl<'a> StandaloneSession<'a> {
         }) {
             self.deliver(event)?;
         }
-        Ok(())
+        self.tell_settings()
     }
 
     fn no_call_lines(&self) -> Vec<String> {
@@ -4510,7 +5045,7 @@ pub(crate) struct StepFailure {
 
 pub(crate) struct StepDriver<'a> {
     pub(crate) session: StandaloneSession<'a>,
-    times: NextTimes,
+    pub(crate) times: NextTimes,
     looked: Looked,
     leading_provide_idx: Option<usize>,
     pub(crate) needs_screen: Vec<NeedsScreen>,
@@ -4881,10 +5416,7 @@ impl<'a> StepDriver<'a> {
                 }
             }
             Act::ClockTo(at) => session.move_clock(times, Moment(*at)),
-            Act::ClockBy(delta) => {
-                let to = session.clock.after(*delta);
-                session.move_clock(times, to)
-            }
+            Act::ClockBy(delta) => session.clock_by(times, *delta),
             Act::Event { name, fields, .. } => session.trigger_event(name, fields.clone()),
             Act::Tap(element) | Act::Press(element) => match session.there(element) {
                 Ok((on, instance)) => {
@@ -4939,80 +5471,7 @@ impl<'a> StepDriver<'a> {
                 }
                 Err(err) => Err(err),
             },
-            Act::PressKey(key) => {
-                if key == "Escape" {
-                    if let Some(ov) = session.mounted_overlays.iter().rev().find(|m| m.anchor_live).cloned() {
-                        session.last_focus_explicitly_set = false;
-                        let delivered = if let Some(h) = ov.dismiss
-                            && let Some(event) = session.event_envelope(EventKind::Scene {
-                                instance: ov.instance,
-                                path: ov.path.clone(),
-                                heard: Heard::Handler(h),
-                                values: Vec::new(),
-                            })
-                        {
-                            session.deliver(event).map(|_| ())
-                        } else {
-                            Ok(())
-                        };
-                        let still_mounted = session.mounted_overlays.iter().any(|m| {
-                            m.instance == ov.instance
-                                && m.path == ov.path
-                                && m.component == ov.component
-                                && m.object == ov.object
-                        });
-                        if delivered.is_ok()
-                            && still_mounted
-                            && !session.last_focus_explicitly_set
-                            && let Some((top_instance, live_comps)) = session.live_top_components()
-                        {
-                            let other_active_trap = session
-                                .mounted_overlays
-                                .iter()
-                                .rev()
-                                .find(|m| {
-                                    m.instance == top_instance
-                                        && m.anchor_live
-                                        && m.trap_focus
-                                        && !(m.instance == ov.instance
-                                            && m.path == ov.path
-                                            && m.component == ov.component
-                                            && m.object == ov.object)
-                                })
-                                .cloned();
-                            if let Some(restore) = session.overlay_restore_target_within(
-                                &ov,
-                                top_instance,
-                                &live_comps,
-                                other_active_trap.as_ref(),
-                            ) {
-                                session.focused = Some(restore);
-                            } else if let Some(trap) = other_active_trap.as_ref()
-                                && session
-                                    .focused
-                                    .as_ref()
-                                    .is_none_or(|f| !session.control_within_overlay(f, trap))
-                            {
-                                session.focused =
-                                    session.first_focusable_in_overlay(top_instance, &live_comps, trap);
-                            }
-                        }
-                        delivered
-                    } else if let Some((fi, fp, fc, fo)) = session.focused.clone() {
-                        session
-                            .fire_object_handler(fi, fp, fc, fo, "keydown", vec![Value::text(key.as_str())])
-                            .map(|_| ())
-                    } else {
-                        Ok(())
-                    }
-                } else if let Some((fi, fp, fc, fo)) = session.focused.clone() {
-                    session
-                        .fire_object_handler(fi, fp, fc, fo, "keydown", vec![Value::text(key.as_str())])
-                        .map(|_| ())
-                } else {
-                    Ok(())
-                }
-            }
+            Act::PressKey(key) => session.press_key(key),
             Act::ExpectFocused(None) => {
                 if let Some((_, _, fc, fo)) = &session.focused {
                     let actual = session.names.name(*fc, *fo).unwrap_or("?");
@@ -5113,13 +5572,7 @@ impl<'a> StepDriver<'a> {
                 }
                 Err(err) => Err(err),
             },
-            Act::Type { element, typed } => match session.there(element) {
-                Ok((on, instance)) => {
-                    let path = path_of(on);
-                    session.type_in(instance, path, on.view, on.object, typed)
-                }
-                Err(err) => Err(err),
-            },
+            Act::Type { element, typed } => session.type_element(element, typed),
             Act::Slide { element, value } => match session.there(element) {
                 Ok((on, instance)) => {
                     let path = path_of(on);
@@ -5127,13 +5580,7 @@ impl<'a> StepDriver<'a> {
                 }
                 Err(err) => Err(err),
             },
-            Act::Select { element, value } => match session.there(element) {
-                Ok((on, instance)) => {
-                    let path = path_of(on);
-                    session.select_in(instance, path, on.view, on.object, value)
-                }
-                Err(err) => Err(err),
-            },
+            Act::Select { element, value } => session.select_element(element, value),
             Act::Provide(caps) => {
                 let set: std::collections::BTreeSet<String> = caps.iter().cloned().collect();
                 let has_ui = set.contains("ui");
