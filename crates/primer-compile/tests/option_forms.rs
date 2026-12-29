@@ -3722,6 +3722,26 @@ component App
     assert_eq!(plain_agree_direct_refused[0].id, "value.unquoted");
     assert_eq!(plain_agree_direct_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("\"pro\""));
 
+    // Agreement with `option<enum>[]` preserves `some("pro")` for list elements,
+    // while agreement with plain `enum[]` suggests plain `"pro"`.
+    let opt_list_agree_bare = app(
+        "",
+        "  state plans: option<enum<\"free\", \"pro\">>[] = []\n  state flag = true\n  derive pick = flag ? plans : [pro]\n",
+    );
+    let opt_list_refused = support::refused(&[("main.pr", opt_list_agree_bare.as_str())], "main");
+    assert_eq!(opt_list_refused.len(), 1, "{opt_list_refused:#?}");
+    assert_eq!(opt_list_refused[0].id, "value.unquoted");
+    assert_eq!(opt_list_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
+
+    let plain_list_agree_bare = app(
+        "",
+        "  state basics: enum<\"free\", \"pro\">[] = []\n  state flag = true\n  derive pick = flag ? basics : [pro]\n",
+    );
+    let plain_list_refused = support::refused(&[("main.pr", plain_list_agree_bare.as_str())], "main");
+    assert_eq!(plain_list_refused.len(), 1, "{plain_list_refused:#?}");
+    assert_eq!(plain_list_refused[0].id, "value.unquoted");
+    assert_eq!(plain_list_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("\"pro\""));
+
     // Plain enum comparison with coalescing fallback still compiles cleanly (`(plan ?? "pro") == "free"`).
     compiles(&app(
         "",
