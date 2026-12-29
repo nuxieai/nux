@@ -26,6 +26,7 @@
 //!
 //! Pure and deterministic (`BTreeMap` / `BTreeSet` only; zero `std::fs`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -1017,11 +1018,37 @@ struct NormVisited {
     matched: BTreeSet<usize>,
     /// Active lexical stack of collection lambda item binder ids (innermost last),
     /// used to assign alpha-equivalent de Bruijn indices to `Read::Matched(id)`.
-    matched_binders: Vec<usize>,
+    /// Entries temporarily masked to `None` preserve de Bruijn distances while
+    /// preventing caller argument thunks from capturing callee lambda binders.
+    matched_binders: Vec<Option<usize>>,
+    /// Work bound for `hash_expr` on pathological deep function DAGs.
+    hash_steps: usize,
     derive_cache: BTreeMap<(ComponentId, usize), String>,
     fact_cache: BTreeMap<checked::FactId, String>,
     derive_hashes: BTreeMap<(ComponentId, usize), u64>,
     fact_hashes: BTreeMap<checked::FactId, u64>,
+}
+
+/// Lexical parameter environment during expression normalization and hashing.
+///
+/// Action/event/send boundaries pass pre-normalized string arguments (`Top`),
+/// which have no free collection-lambda binders. Pure `fn` calls bind arguments
+/// as memoized AST thunks (`FnCall`) evaluated at the use site under the
+/// caller's lexical environment while preserving the active `matched_binders`
+/// depth — capture-avoiding beta-reduction invariant under both outer captures
+/// and argument-local lambdas.
+enum ParamScope<'e, 'b> {
+    Top(&'b [String]),
+    FnCall {
+        owner: checked::FunctionId,
+        args: Vec<Option<&'e Expr>>,
+        caller_comp: ComponentId,
+        caller_prop_env: &'b PropEnv,
+        caller_params: &'b ParamScope<'e, 'b>,
+        caller_locals: &'b BTreeMap<usize, String>,
+        caller_binders_len: usize,
+        norm_cache: RefCell<BTreeMap<(usize, usize), String>>,
+    },
 }
 
 struct Extractor<'a> {
@@ -3661,17 +3688,18 @@ impl<'a> Extractor<'a> {
         expr: &Expr,
     ) -> String {
         let mut visited = NormVisited::default();
-        bound_fp(self.norm_expr_inner(comp_id, prop_env, bound_params, locals, expr, 0, &mut visited))
+        let params = ParamScope::Top(bound_params);
+        bound_fp(self.norm_expr_inner(comp_id, prop_env, &params, locals, expr, 0, &mut visited))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn norm_expr_inner(
-        &self,
+    fn norm_expr_inner<'e>(
+        &'e self,
         comp_id: ComponentId,
         prop_env: &PropEnv,
-        bound_params: &[String],
+        bound_params: &ParamScope<'e, '_>,
         locals: &BTreeMap<usize, String>,
-        expr: &Expr,
+        expr: &'e Expr,
         depth: usize,
         visited: &mut NormVisited,
     ) -> String {
@@ -3768,7 +3796,7 @@ impl<'a> Extractor<'a> {
                                 bound_fp(self.norm_expr_inner(
                                     comp_id,
                                     prop_env,
-                                    &[],
+                                    &ParamScope::Top(&[]),
                                     &BTreeMap::new(),
                                     &d.value,
                                     0,
@@ -3786,10 +3814,60 @@ impl<'a> Extractor<'a> {
                         format!("derive:{name}")
                     }
                 }
-                Read::Parameter(idx) => bound_params
-                    .get(*idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("$p{idx}")),
+                Read::Parameter(idx) => match bound_params {
+                    ParamScope::Top(params) => params
+                        .get(*idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("$p{idx}")),
+                    ParamScope::FnCall {
+                        owner,
+                        args,
+                        caller_comp,
+                        caller_prop_env,
+                        caller_params,
+                        caller_locals,
+                        caller_binders_len,
+                        norm_cache,
+                    } => match args.get(*idx).copied() {
+                        Some(Some(arg_expr)) => {
+                            let cur_len = visited.matched_binders.len();
+                            let key = (*idx, cur_len);
+                            if let Some(cached) = norm_cache.borrow().get(&key).cloned() {
+                                cached
+                            } else {
+                                let mask_start = (*caller_binders_len).min(cur_len);
+                                let saved: Vec<Option<usize>> = visited.matched_binders
+                                    [mask_start..cur_len]
+                                    .iter_mut()
+                                    .map(Option::take)
+                                    .collect();
+                                let removed = visited.functions.remove(owner);
+                                let val = self.norm_expr_inner(
+                                    *caller_comp,
+                                    caller_prop_env,
+                                    caller_params,
+                                    caller_locals,
+                                    arg_expr,
+                                    depth.saturating_add(1),
+                                    visited,
+                                );
+                                if removed {
+                                    visited.functions.insert(*owner);
+                                }
+                                for (slot, orig) in visited.matched_binders[mask_start..cur_len]
+                                    .iter_mut()
+                                    .zip(saved)
+                                {
+                                    *slot = orig;
+                                }
+                                norm_cache.borrow_mut().insert(key, val.clone());
+                                val
+                            }
+                        }
+                        Some(None) => "none".to_owned(),
+                        None => format!("$p{idx}"),
+                    },
+                },
                 Read::Let(idx) => locals
                     .get(idx)
                     .cloned()
@@ -3809,7 +3887,7 @@ impl<'a> Extractor<'a> {
                                 bound_fp(self.norm_expr_inner(
                                     self.checked.root,
                                     &PropEnv::default(),
-                                    &[],
+                                    &ParamScope::Top(&[]),
                                     &BTreeMap::new(),
                                     &f.value,
                                     0,
@@ -3872,8 +3950,15 @@ impl<'a> Extractor<'a> {
                                 visited,
                             )
                         )
-                    } else if let Some(level) = visited.matched_binders.iter().rposition(|&b| b == *id) {
-                        format!("$matched#{level}")
+                    } else if let Some(pos) =
+                        visited.matched_binders.iter().rposition(|&b| b == Some(*id))
+                    {
+                        let db = visited
+                            .matched_binders
+                            .len()
+                            .saturating_sub(1)
+                            .saturating_sub(pos);
+                        format!("$matched@{db}")
                     } else {
                         "$matched".to_owned()
                     }
@@ -4082,13 +4167,13 @@ impl<'a> Extractor<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn norm_call(
-        &self,
+    fn norm_call<'e>(
+        &'e self,
         comp_id: ComponentId,
         prop_env: &PropEnv,
-        bound_params: &[String],
+        bound_params: &ParamScope<'e, '_>,
         locals: &BTreeMap<usize, String>,
-        call: &Call,
+        call: &'e Call,
         depth: usize,
         visited: &mut NormVisited,
     ) -> String {
@@ -4103,27 +4188,28 @@ impl<'a> Extractor<'a> {
                 };
                 // Bind arguments strictly by their resolved `To::Parameter(pos)`
                 // index so named-argument reordering stays invariant.
-                let mut arg_vals = vec![String::from("none"); decl.parameters.len()];
-                for a in arguments {
-                    let To::Parameter(pos) = a.to;
-                    let val = self.norm_expr_inner(
-                        comp_id,
-                        prop_env,
-                        bound_params,
-                        locals,
-                        &a.value,
-                        depth,
-                        visited,
-                    );
-                    if let Some(slot) = arg_vals.get_mut(pos) {
-                        *slot = val;
-                    }
-                }
                 if visited.functions.insert(*function) {
+                    let mut arg_exprs: Vec<Option<&'e Expr>> = vec![None; decl.parameters.len()];
+                    for a in arguments {
+                        let To::Parameter(pos) = a.to;
+                        if let Some(slot) = arg_exprs.get_mut(pos) {
+                            *slot = Some(&a.value);
+                        }
+                    }
+                    let fn_scope = ParamScope::FnCall {
+                        owner: *function,
+                        args: arg_exprs,
+                        caller_comp: comp_id,
+                        caller_prop_env: prop_env,
+                        caller_params: bound_params,
+                        caller_locals: locals,
+                        caller_binders_len: visited.matched_binders.len(),
+                        norm_cache: RefCell::new(BTreeMap::new()),
+                    };
                     let res = self.norm_expr_inner(
                         comp_id,
                         &PropEnv::default(),
-                        &arg_vals,
+                        &fn_scope,
                         &BTreeMap::new(),
                         &decl.body,
                         depth,
@@ -4132,6 +4218,22 @@ impl<'a> Extractor<'a> {
                     visited.functions.remove(function);
                     res
                 } else {
+                    let mut arg_vals = vec![String::from("none"); decl.parameters.len()];
+                    for a in arguments {
+                        let To::Parameter(pos) = a.to;
+                        let val = self.norm_expr_inner(
+                            comp_id,
+                            prop_env,
+                            bound_params,
+                            locals,
+                            &a.value,
+                            depth.saturating_add(1),
+                            visited,
+                        );
+                        if let Some(slot) = arg_vals.get_mut(pos) {
+                            *slot = val;
+                        }
+                    }
                     format!("fn:{}({})", decl.name.text, arg_vals.join(","))
                 }
             }
@@ -4350,42 +4452,42 @@ impl<'a> Extractor<'a> {
             ),
             Call::BuiltinMap { list, item_id, body } => {
                 let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
-                visited.matched_binders.push(*item_id);
+                visited.matched_binders.push(Some(*item_id));
                 let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
                 visited.matched_binders.pop();
                 format!("map({l},{b})")
             }
             Call::BuiltinFilter { list, item_id, body } => {
                 let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
-                visited.matched_binders.push(*item_id);
+                visited.matched_binders.push(Some(*item_id));
                 let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
                 visited.matched_binders.pop();
                 format!("filter({l},{b})")
             }
             Call::BuiltinFind { list, item_id, body } => {
                 let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
-                visited.matched_binders.push(*item_id);
+                visited.matched_binders.push(Some(*item_id));
                 let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
                 visited.matched_binders.pop();
                 format!("find({l},{b})")
             }
             Call::BuiltinAny { list, item_id, body } => {
                 let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
-                visited.matched_binders.push(*item_id);
+                visited.matched_binders.push(Some(*item_id));
                 let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
                 visited.matched_binders.pop();
                 format!("any({l},{b})")
             }
             Call::BuiltinAll { list, item_id, body } => {
                 let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
-                visited.matched_binders.push(*item_id);
+                visited.matched_binders.push(Some(*item_id));
                 let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
                 visited.matched_binders.pop();
                 format!("all({l},{b})")
             }
             Call::BuiltinCount { list, item_id, body } => {
                 let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
-                visited.matched_binders.push(*item_id);
+                visited.matched_binders.push(Some(*item_id));
                 let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
                 visited.matched_binders.pop();
                 format!("count({l},{b})")
@@ -4416,13 +4518,13 @@ impl<'a> Extractor<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn hash_expr(
-        &self,
+    fn hash_expr<'e>(
+        &'e self,
         comp_id: ComponentId,
         prop_env: &PropEnv,
-        bound_params: &[String],
+        bound_params: &ParamScope<'e, '_>,
         locals: &BTreeMap<usize, String>,
-        expr: &Expr,
+        expr: &'e Expr,
         visited: &mut NormVisited,
         hash: &mut u64,
     ) {
@@ -4436,6 +4538,11 @@ impl<'a> Extractor<'a> {
             mix(h, tag);
             mix(h, &(text.len() as u64).to_le_bytes());
             mix(h, text.as_bytes());
+        }
+        visited.hash_steps = visited.hash_steps.saturating_add(1);
+        if visited.hash_steps > 32_768 {
+            mix(hash, b"HASH_LIMIT");
+            return;
         }
         let comp = self.checked.components.get(comp_id.0);
         let root = self.checked.components.get(self.checked.root.0);
@@ -4498,7 +4605,7 @@ impl<'a> Extractor<'a> {
                             self.hash_expr(
                                 comp_id,
                                 prop_env,
-                                &[],
+                                &ParamScope::Top(&[]),
                                 &BTreeMap::new(),
                                 &d.value,
                                 visited,
@@ -4516,14 +4623,60 @@ impl<'a> Extractor<'a> {
                         mix_str(hash, b"DRV_CYC:", name);
                     }
                 }
-                Read::Parameter(idx) => {
-                    if let Some(v) = bound_params.get(*idx) {
-                        mix_str(hash, b"PARAM_SUB:", v);
-                    } else {
-                        mix(hash, b"PARAM:");
-                        mix(hash, &idx.to_le_bytes());
+                Read::Parameter(idx) => match bound_params {
+                    ParamScope::Top(params) => {
+                        if let Some(v) = params.get(*idx) {
+                            mix_str(hash, b"PARAM_SUB:", v);
+                        } else {
+                            mix(hash, b"PARAM:");
+                            mix(hash, &idx.to_le_bytes());
+                        }
                     }
-                }
+                    ParamScope::FnCall {
+                        owner,
+                        args,
+                        caller_comp,
+                        caller_prop_env,
+                        caller_params,
+                        caller_locals,
+                        caller_binders_len,
+                        ..
+                    } => match args.get(*idx).copied() {
+                        Some(Some(arg_expr)) => {
+                            let cur_len = visited.matched_binders.len();
+                            let mask_start = (*caller_binders_len).min(cur_len);
+                            let saved: Vec<Option<usize>> = visited.matched_binders
+                                [mask_start..cur_len]
+                                .iter_mut()
+                                .map(Option::take)
+                                .collect();
+                            let removed = visited.functions.remove(owner);
+                            self.hash_expr(
+                                *caller_comp,
+                                caller_prop_env,
+                                caller_params,
+                                caller_locals,
+                                arg_expr,
+                                visited,
+                                hash,
+                            );
+                            if removed {
+                                visited.functions.insert(*owner);
+                            }
+                            for (slot, orig) in visited.matched_binders[mask_start..cur_len]
+                                .iter_mut()
+                                .zip(saved)
+                            {
+                                *slot = orig;
+                            }
+                        }
+                        Some(None) => mix(hash, b"NONE"),
+                        None => {
+                            mix(hash, b"PARAM:");
+                            mix(hash, &idx.to_le_bytes());
+                        }
+                    },
+                },
                 Read::Let(idx) => {
                     if let Some(v) = locals.get(idx) {
                         mix_str(hash, b"LET_SUB:", v);
@@ -4544,7 +4697,7 @@ impl<'a> Extractor<'a> {
                             self.hash_expr(
                                 self.checked.root,
                                 &PropEnv::default(),
-                                &[],
+                                &ParamScope::Top(&[]),
                                 &BTreeMap::new(),
                                 &f.value,
                                 visited,
@@ -4597,9 +4750,16 @@ impl<'a> Extractor<'a> {
                     if let Some(subj) = self.checked.matched_subject(*id) {
                         mix(hash, b"MATCHED:");
                         self.hash_expr(comp_id, prop_env, bound_params, locals, subj, visited, hash);
-                    } else if let Some(level) = visited.matched_binders.iter().rposition(|&b| b == *id) {
-                        mix(hash, b"MATCHED_LVL:");
-                        mix(hash, &level.to_le_bytes());
+                    } else if let Some(pos) =
+                        visited.matched_binders.iter().rposition(|&b| b == Some(*id))
+                    {
+                        let db = visited
+                            .matched_binders
+                            .len()
+                            .saturating_sub(1)
+                            .saturating_sub(pos);
+                        mix(hash, b"MATCHED_DB:");
+                        mix(hash, &db.to_le_bytes());
                     } else {
                         mix(hash, b"MATCHED:");
                     }
@@ -4682,30 +4842,30 @@ impl<'a> Extractor<'a> {
                     function,
                     arguments,
                 } => {
-                    mix(hash, b"FN:");
                     if let Some(decl) = self.checked.functions.get(function.0) {
-                        let mut arg_vals = vec![String::from("none"); decl.parameters.len()];
-                        for a in arguments {
-                            let To::Parameter(pos) = a.to;
-                            let mut ah = 0xcbf2_9ce4_8422_2325_u64;
-                            self.hash_expr(
-                                comp_id,
-                                prop_env,
-                                bound_params,
-                                locals,
-                                &a.value,
-                                visited,
-                                &mut ah,
-                            );
-                            if let Some(slot) = arg_vals.get_mut(pos) {
-                                *slot = format!("#h:{ah:016x}");
-                            }
-                        }
                         if visited.functions.insert(*function) {
+                            let mut arg_exprs: Vec<Option<&'e Expr>> =
+                                vec![None; decl.parameters.len()];
+                            for a in arguments {
+                                let To::Parameter(pos) = a.to;
+                                if let Some(slot) = arg_exprs.get_mut(pos) {
+                                    *slot = Some(&a.value);
+                                }
+                            }
+                            let fn_scope = ParamScope::FnCall {
+                                owner: *function,
+                                args: arg_exprs,
+                                caller_comp: comp_id,
+                                caller_prop_env: prop_env,
+                                caller_params: bound_params,
+                                caller_locals: locals,
+                                caller_binders_len: visited.matched_binders.len(),
+                                norm_cache: RefCell::new(BTreeMap::new()),
+                            };
                             self.hash_expr(
                                 comp_id,
                                 &PropEnv::default(),
-                                &arg_vals,
+                                &fn_scope,
                                 &BTreeMap::new(),
                                 &decl.body,
                                 visited,
@@ -4714,10 +4874,32 @@ impl<'a> Extractor<'a> {
                             visited.functions.remove(function);
                         } else {
                             mix_str(hash, b"FN_CYC:", &decl.name.text);
-                            for v in &arg_vals {
-                                mix_str(hash, b",", v);
+                            let mut arg_exprs: Vec<Option<&'e Expr>> =
+                                vec![None; decl.parameters.len()];
+                            for a in arguments {
+                                let To::Parameter(pos) = a.to;
+                                if let Some(slot) = arg_exprs.get_mut(pos) {
+                                    *slot = Some(&a.value);
+                                }
+                            }
+                            for arg in arg_exprs {
+                                mix(hash, b",");
+                                match arg {
+                                    Some(e) => self.hash_expr(
+                                        comp_id,
+                                        prop_env,
+                                        bound_params,
+                                        locals,
+                                        e,
+                                        visited,
+                                        hash,
+                                    ),
+                                    None => mix(hash, b"NONE"),
+                                }
                             }
                         }
+                    } else {
+                        mix(hash, b"FN:?");
                     }
                 }
                 Call::Shape { shape, spread, fields } => {
@@ -4863,7 +5045,7 @@ impl<'a> Extractor<'a> {
                     mix(hash, b"MAP:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
-                    visited.matched_binders.push(*item_id);
+                    visited.matched_binders.push(Some(*item_id));
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
                     visited.matched_binders.pop();
                 }
@@ -4871,7 +5053,7 @@ impl<'a> Extractor<'a> {
                     mix(hash, b"FILT:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
-                    visited.matched_binders.push(*item_id);
+                    visited.matched_binders.push(Some(*item_id));
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
                     visited.matched_binders.pop();
                 }
@@ -4879,7 +5061,7 @@ impl<'a> Extractor<'a> {
                     mix(hash, b"FIND:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
-                    visited.matched_binders.push(*item_id);
+                    visited.matched_binders.push(Some(*item_id));
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
                     visited.matched_binders.pop();
                 }
@@ -4887,7 +5069,7 @@ impl<'a> Extractor<'a> {
                     mix(hash, b"ANY:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
-                    visited.matched_binders.push(*item_id);
+                    visited.matched_binders.push(Some(*item_id));
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
                     visited.matched_binders.pop();
                 }
@@ -4895,7 +5077,7 @@ impl<'a> Extractor<'a> {
                     mix(hash, b"ALL:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
-                    visited.matched_binders.push(*item_id);
+                    visited.matched_binders.push(Some(*item_id));
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
                     visited.matched_binders.pop();
                 }
@@ -4903,7 +5085,7 @@ impl<'a> Extractor<'a> {
                     mix(hash, b"CNT:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
-                    visited.matched_binders.push(*item_id);
+                    visited.matched_binders.push(Some(*item_id));
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
                     visited.matched_binders.pop();
                 }
