@@ -917,6 +917,8 @@ component App
             false,
         )
         .unwrap_or_else(|e| panic!("nested multiline Boxed must succeed: {e}"));
+        assert_eq!(r3.files[0].edits_applied, 2, "must count exactly 2 wrappers");
+
         // Case 4: comment-only line before a deeper sibling does not mask the indent jump.
         let commented_sibling = "\
 component App
