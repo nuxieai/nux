@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::check::meter::Meter;
 use crate::checked::{
     AttributeDecl, Call, Checked, ComponentDecl, ComponentId, Content, ElementDecl, Environed, Expr, ExprKind, FaceDecl, FieldDecl, Fill,
-    ForDecl, MatchedExtract, Part, Press, Read, RouterCall, Scheme, Shown, SlotConst, Step as ActionStep, Ty, UseDecl, ViewNode,
-    match_slot_case,
+    ForDecl, MatchedExtract, Part, Press, Read, RouterCall, Scheme, Shown, Step as ActionStep, Ty, UseDecl, ViewNode,
+    match_slot_case, reachable_folded_arms, slot_const_of_literal, slot_consts_eq,
 };
 use crate::syntax::{Name, Operator, Pos, Span};
 use crate::words;
@@ -1522,6 +1522,8 @@ fn specialize_slots_in_nodes(
                     replaced = true;
                     continue;
                 }
+                let mut specialized_cases: Vec<(Vec<ViewNode>, Vec<(Span, ComponentId)>, Vec<Span>, Vec<(Span, Option<u32>)>, Vec<Span>)> =
+                    Vec::with_capacity(cases.len());
                 for case in meter.each(cases.iter_mut()) {
                     let mut case_nodes = vec![core::mem::replace(
                         case.shows.as_mut(),
@@ -1537,6 +1539,27 @@ fn specialize_slots_in_nodes(
                     ) {
                         replaced = true;
                     }
+                    specialized_cases.push((case_nodes, case_direct, case_fwd, case_folded, case_flipped));
+                }
+                let reachable = if folded_cond_spans.contains(&span) {
+                    reachable_folded_arms(&arm, cases.len(), meter, 0)
+                } else {
+                    None
+                };
+                let any_reachable_survives = match &reachable {
+                    Some(set) => meter.each(set).any(|&idx| {
+                        specialized_cases.get(idx).is_some_and(|(nodes, ..)| !nodes.is_empty())
+                    }),
+                    None => meter.each(&specialized_cases).any(|(nodes, ..)| !nodes.is_empty()),
+                };
+                if !any_reachable_survives {
+                    folded_ifs.push((span, None));
+                    replaced = true;
+                    continue;
+                }
+                for (case, (case_nodes, case_direct, case_fwd, case_folded, case_flipped)) in
+                    meter.each(cases.iter_mut().zip(specialized_cases))
+                {
                     *case.shows = pack_branch_node(
                         program, meter, owner, case.span, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
                         case_nodes, in_use_children, in_for, spec_depth, case_direct, case_fwd, case_folded, case_flipped,
@@ -3921,14 +3944,11 @@ impl ExprMutVisitor for HasSlotFolder<'_> {
                     }
                     _ => {}
                 },
-                Operator::Equal => {
-                    if let (ExprKind::Boolean(a), ExprKind::Boolean(b)) = (&left.kind, &right.kind) {
-                        expr.kind = ExprKind::Boolean(*a == *b);
-                    }
-                }
-                Operator::NotEqual => {
-                    if let (ExprKind::Boolean(a), ExprKind::Boolean(b)) = (&left.kind, &right.kind) {
-                        expr.kind = ExprKind::Boolean(*a != *b);
+                Operator::Equal | Operator::NotEqual => {
+                    if let (Some(lv), Some(rv)) = (slot_const_of_literal(left), slot_const_of_literal(right))
+                        && let Some(eq) = slot_consts_eq(&lv, &rv)
+                    {
+                        expr.kind = ExprKind::Boolean(if *operator == Operator::Equal { eq } else { !eq });
                     }
                 }
                 _ => {}
@@ -3962,14 +3982,7 @@ impl ExprMutVisitor for HasSlotFolder<'_> {
                 }
             }
             ExprKind::Match { value, cases } => {
-                let const_val = match &value.kind {
-                    ExprKind::None => Some(SlotConst::None),
-                    ExprKind::Text(s) => Some(SlotConst::Text(s.clone())),
-                    ExprKind::Number(n) => Some(SlotConst::Number(*n)),
-                    ExprKind::Read(Read::Value { of, value: v }) => Some(SlotConst::Enum(*of, *v)),
-                    _ => None,
-                };
-                if let Some(val) = const_val
+                if let Some(val) = slot_const_of_literal(value)
                     && let Some(idx) = match_slot_case(cases, &val, Some(self.meter))
                     && let Some(case) = cases.get_mut(idx)
                 {

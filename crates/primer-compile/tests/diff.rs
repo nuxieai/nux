@@ -2336,6 +2336,97 @@ component Home
         !diff_programs(&c_eb, &c_el).is_empty(),
         "editing live operand of `has_slot(badge) ? \"dead\" : \"live\"` must surface in diff"
     );
+
+    // 6. Codex R2-3: no-`else` mixed conditional chain preserves its runtime guard (`n == 0` -> `n == 1`)
+    //    when the `has_slot(a)` arm is omitted.
+    let no_else_a = r#"routes nav
+  home "/"
+
+event client started()
+send ping()  needs client
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action do_ping
+    ping()
+  view
+    for e in stack(nav) key=e.id
+      Home(go=do_ping)
+
+component Card
+  props
+    go: action
+  slot a
+  state n = 0
+  view
+    column
+      if has_slot(a)
+        text "A"
+      else if n == 0
+        button id="act" press=go
+          text "Act"
+
+component Home
+  props
+    go: action
+  view
+    Card(go=go)
+"#;
+    let no_else_b = no_else_a.replace("else if n == 0", "else if n == 1");
+    let c_ne_a = check_ok(&[("main.pr", no_else_a)]);
+    let c_ne_b = check_ok(&[("main.pr", &no_else_b)]);
+    assert!(
+        !diff_programs(&c_ne_a, &c_ne_b).is_empty(),
+        "changing remaining runtime condition `n == 0` -> `n == 1` in a no-else mixed chain must surface in diff"
+    );
+
+    // 7. Codex R2-4: folded short-circuit boolean `has_slot(a) and flag` (with omitted `a`)
+    //    must not attribute `flag`'s resource capability to the control.
+    let bool_cap_a = r#"routes nav
+  home "/"
+
+event client started()
+resource flag: boolean  needs client
+send save(v: boolean)  needs client
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action do_save(v: boolean)
+    save(v)
+  view
+    for e in stack(nav) key=e.id
+      Home(on_save=do_save, flag=flag)
+
+component Card
+  props
+    on_save: action(boolean)
+    flag: boolean
+  slot a
+  view
+    button id="save" press=on_save(has_slot(a) and flag)
+      text "Save"
+
+component Home
+  props
+    on_save: action(boolean)
+    flag: boolean
+  view
+    Card(on_save=on_save, flag=flag)
+"#;
+    let bool_cap_b = bool_cap_a.replace("has_slot(a) and flag", "has_slot(a) and true");
+    let c_bc_a = check_ok(&[("main.pr", bool_cap_a)]);
+    let c_bc_b = check_ok(&[("main.pr", &bool_cap_b)]);
+    assert!(
+        diff_programs(&c_bc_a, &c_bc_b).is_empty(),
+        "folded `has_slot(a) and flag` vs `has_slot(a) and true` when `a` is omitted must produce empty diff, got: {:?}",
+        diff_programs(&c_bc_a, &c_bc_b)
+    );
 }
 
 
