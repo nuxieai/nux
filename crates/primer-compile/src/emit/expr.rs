@@ -752,14 +752,44 @@ impl<'p> Emit<'p> {
                 let inner = Cx { at: cx.at, component: cx.component, frame: Some(locals), params: Vec::new(), held: Vec::new(), file: declared.file };
                 self.expr_as(code, &inner, body, ty)?;
             }
-            Call::Shape { shape, fields } => {
+            Call::Shape { shape, spread, fields } => {
                 let declared = program.shapes.get(shape.0).map(|shape| &shape.fields);
                 let Some(declared) = declared else {
                     return Err(self.fault("a shape the program does not declare"));
                 };
+                let base_local = match spread {
+                    Some(base) => {
+                        let local = self.within(code.local())?;
+                        self.expr(code, cx, base)?;
+                        code.i(Instr::SetLocal(local));
+                        Some(local)
+                    }
+                    None => None,
+                };
                 let count = self.within(Code::count(declared.len()))?;
                 for (field, value) in self.m().each(declared.iter().zip(fields)) {
-                    self.expr_as(code, cx, value, &field.ty)?;
+                    match value {
+                        crate::checked::ShapeField::Explicit(expr) => {
+                            self.expr_as(code, cx, expr, &field.ty)?;
+                        }
+                        crate::checked::ShapeField::Copied { src_shape, src_index, .. } => {
+                            let Some(local) = base_local else {
+                                return Err(self.fault("a copied shape field without a spread base"));
+                            };
+                            let Some(src_field_ty) = program
+                                .shapes
+                                .get(src_shape.0)
+                                .and_then(|s| s.fields.get(*src_index))
+                                .map(|f| &f.ty)
+                            else {
+                                return Err(self.fault("a copied shape field past its source shape"));
+                            };
+                            let idx = self.within(Code::count(*src_index))?;
+                            code.i(Instr::Local(local));
+                            code.i(Instr::Field(idx));
+                            self.convert(code, src_field_ty, &field.ty)?;
+                        }
+                    }
                 }
                 code.of(Instr::Record(count), &Ty::Shape(*shape));
             }
@@ -870,6 +900,96 @@ impl<'p> Emit<'p> {
                 self.in_reach.pop();
                 result?;
                 code.end_filter(head, local, &list.ty);
+            }
+            Call::BuiltinFind { list, item_id, body } => {
+                let Ty::List(element) = bare(&list.ty) else {
+                    return Err(self.fault("`find` over a value that is not a list"));
+                };
+                self.expr(code, cx, list)?;
+                let local = self.within(code.local())?;
+                let head = self.within(code.start_filter(local))?;
+                self.in_reach.push((*item_id, local, false));
+                let result = self.expr_as(code, cx, body, &Ty::Boolean);
+                self.in_reach.pop();
+                result?;
+                code.end_filter(head, local, &list.ty);
+                code.i(Instr::Number(0.0));
+                code.i(Instr::Item);
+                if let Ty::Optional(_) = element.as_ref() {
+                    flatten(code, element);
+                }
+                self.convert(code, &optional(element.as_ref().clone()), ty)?;
+            }
+            Call::BuiltinAny { list, item_id, body } => {
+                self.expr(code, cx, list)?;
+                let local = self.within(code.local())?;
+                let head = self.within(code.start_filter(local))?;
+                self.in_reach.push((*item_id, local, false));
+                let result = self.expr_as(code, cx, body, &Ty::Boolean);
+                self.in_reach.pop();
+                result?;
+                code.end_filter(head, local, &list.ty);
+                code.i(Instr::Call(Builtin::Length.number()));
+                code.i(Instr::Number(0.0));
+                code.i(Instr::Greater);
+            }
+            Call::BuiltinAll { list, item_id, body } => {
+                self.expr(code, cx, list)?;
+                let local = self.within(code.local())?;
+                let head = self.within(code.start_filter(local))?;
+                self.in_reach.push((*item_id, local, false));
+                let result = self.expr_as(code, cx, body, &Ty::Boolean);
+                self.in_reach.pop();
+                result?;
+                code.i(Instr::Not);
+                code.end_filter(head, local, &list.ty);
+                code.i(Instr::Call(Builtin::Length.number()));
+                code.i(Instr::Number(0.0));
+                code.i(Instr::Equal);
+            }
+            Call::BuiltinCount { list, item_id, body } => {
+                self.expr(code, cx, list)?;
+                let local = self.within(code.local())?;
+                let head = self.within(code.start_filter(local))?;
+                self.in_reach.push((*item_id, local, false));
+                let result = self.expr_as(code, cx, body, &Ty::Boolean);
+                self.in_reach.pop();
+                result?;
+                code.end_filter(head, local, &list.ty);
+                code.i(Instr::Call(Builtin::Length.number()));
+            }
+            Call::BuiltinContains { list, value } => {
+                let Ty::List(element) = bare(&list.ty) else {
+                    return Err(self.fault("`contains` over a value that is not a list"));
+                };
+                self.expr(code, cx, list)?;
+                let val_local = self.within(code.local())?;
+                self.expr_as(code, cx, value, element)?;
+                code.i(Instr::SetLocal(val_local));
+                let item_local = self.within(code.local())?;
+                let head = self.within(code.start_filter(item_local))?;
+                code.i(Instr::Local(item_local));
+                code.i(Instr::Local(val_local));
+                code.i(Instr::Equal);
+                code.end_filter(head, item_local, &list.ty);
+                code.i(Instr::Call(Builtin::Length.number()));
+                code.i(Instr::Number(0.0));
+                code.i(Instr::Greater);
+            }
+            Call::BuiltinRemove { list, value } => {
+                let Ty::List(element) = bare(&list.ty) else {
+                    return Err(self.fault("`remove` over a value that is not a list"));
+                };
+                self.expr(code, cx, list)?;
+                let val_local = self.within(code.local())?;
+                self.expr_as(code, cx, value, element)?;
+                code.i(Instr::SetLocal(val_local));
+                let item_local = self.within(code.local())?;
+                let head = self.within(code.start_filter(item_local))?;
+                code.i(Instr::Local(item_local));
+                code.i(Instr::Local(val_local));
+                code.i(Instr::NotEqual);
+                code.end_filter(head, item_local, &list.ty);
             }
             Call::BuiltinRound { .. } | Call::BuiltinSum { .. } | Call::BuiltinSortBy { .. } => {
                 return Err(self.fault("operation-only builtin reached client plan emitter"));
@@ -1319,6 +1439,58 @@ impl<'p> Emit<'p> {
                             code.place(matched);
                         }
                     },
+                    Pattern::Text(values) => match values.as_slice() {
+                        [] => code.jump(next),
+                        [only] => {
+                            code.i(Instr::Local(local));
+                            code.text(only.as_str());
+                            code.i(Instr::Equal);
+                            code.jump_if_false(next);
+                        }
+                        many => {
+                            let matched = code.label();
+                            for (vi, v) in self.m().each(many.iter().enumerate()) {
+                                code.i(Instr::Local(local));
+                                code.text(v.as_str());
+                                code.i(Instr::Equal);
+                                if vi.saturating_add(1) < many.len() {
+                                    let try_next = code.label();
+                                    code.jump_if_false(try_next);
+                                    code.jump(matched);
+                                    code.place(try_next);
+                                } else {
+                                    code.jump_if_false(next);
+                                }
+                            }
+                            code.place(matched);
+                        }
+                    },
+                    Pattern::Number(values) => match values.as_slice() {
+                        [] => code.jump(next),
+                        [only] => {
+                            code.i(Instr::Local(local));
+                            code.i(Instr::Number(*only));
+                            code.i(Instr::Equal);
+                            code.jump_if_false(next);
+                        }
+                        many => {
+                            let matched = code.label();
+                            for (vi, &v) in self.m().each(many.iter().enumerate()) {
+                                code.i(Instr::Local(local));
+                                code.i(Instr::Number(v));
+                                code.i(Instr::Equal);
+                                if vi.saturating_add(1) < many.len() {
+                                    let try_next = code.label();
+                                    code.jump_if_false(try_next);
+                                    code.jump(matched);
+                                    code.place(try_next);
+                                } else {
+                                    code.jump_if_false(next);
+                                }
+                            }
+                            code.place(matched);
+                        }
+                    },
                     Pattern::Else => {}
                 }
             }
@@ -1676,14 +1848,35 @@ impl<'p> Emit<'p> {
                 }
                 Value::List(values)
             }
-            ExprKind::Call(Call::Shape { shape, fields }) => {
+            ExprKind::Call(Call::Shape { shape, spread, fields }) => {
                 let Some(declared) = program.shapes.get(shape.0) else { return Ok(None) };
+                let src_base = match spread {
+                    Some(base) => match self.fixed(base, &base.ty)? {
+                        Some(base_val) => Some(base_val),
+                        None => return Ok(None),
+                    },
+                    None => None,
+                };
+                let src_values = match &src_base {
+                    Some(Value::Record(values)) => Some(values.as_slice()),
+                    Some(_) => return Ok(None),
+                    None => None,
+                };
                 let mut values = Vec::new();
                 for (field, value) in self.m().each(declared.fields.iter().zip(fields)) {
-                    match self.fixed(value, &field.ty)? {
-                        Some(value) => values.push(value),
-                        None => return Ok(None),
-                    }
+                    let fixed_value = match value {
+                        crate::checked::ShapeField::Explicit(expr) => match self.fixed(expr, &field.ty)? {
+                            Some(value) => value,
+                            None => return Ok(None),
+                        },
+                        crate::checked::ShapeField::Copied { src_index, .. } => {
+                            let Some(copied) = src_values.and_then(|src| src.get(*src_index)) else {
+                                return Ok(None);
+                            };
+                            copied.clone()
+                        }
+                    };
+                    values.push(fixed_value);
                 }
                 Value::Record(values)
             }

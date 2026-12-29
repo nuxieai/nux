@@ -899,6 +899,9 @@ impl<'a> Checker<'a> {
         if text == words::QUERY {
             return Some(self.query_call(cx, span, arguments));
         }
+        if self.refuse_spread_arguments(file, arguments, &format!("`{text}`")) {
+            return Some(super::poisoned(span));
+        }
         let change = match text {
             words::PATH => {
                 self.location(file, span, Location::Other);
@@ -975,6 +978,9 @@ impl<'a> Checker<'a> {
     /// `type.mismatch`).
     fn query_call(&mut self, cx: &mut Cx<'a>, span: Span, arguments: &'a [syn::Argument]) -> Expr {
         let file = cx.file();
+        if self.refuse_spread_arguments(file, arguments, &format!("`{}`", words::QUERY)) {
+            return super::poisoned(span);
+        }
         let [entry, name] = arguments else {
             self.ruled(file, span, ids::CALL_ARGUMENTS, ids::CALL_ARGUMENTS.remedy());
             return super::poisoned(span);
@@ -1315,6 +1321,9 @@ impl<'a> Checker<'a> {
     /// parameter its path names, in order (`path.parameters`).
     pub(super) fn path_call(&mut self, cx: &mut Cx<'a>, span: Span, arguments: &'a [syn::Argument]) -> Option<Expr> {
         let file = cx.file();
+        if self.refuse_spread_arguments(file, arguments, &format!("`{}`", words::PATH)) {
+            return None;
+        }
         let Some(first) = arguments.first() else {
             self.location(file, span, Location::Other);
             return None;

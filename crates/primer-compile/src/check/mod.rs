@@ -5437,7 +5437,7 @@ impl<'a> Checker<'a> {
             If { ty: Ty },
             Match { ty: Ty, cases: Vec<(out::Pattern, Option<usize>)> },
             FnCall { ty: Ty, function: out::FunctionId, tos: Vec<out::To> },
-            ShapeCall { ty: Ty, shape: out::ShapeId, len: usize },
+            ShapeCall { ty: Ty, shape: out::ShapeId, has_spread: bool, fields: Vec<Option<(out::ShapeId, usize, String)>> },
             Valid { ty: Ty, shape: out::ShapeId },
             Problem { ty: Ty, shape: out::ShapeId, field: usize },
             Since { ty: Ty },
@@ -5451,6 +5451,12 @@ impl<'a> Checker<'a> {
             BuiltinSortBy { ty: Ty, field: String, desc: bool },
             BuiltinMap { ty: Ty, item_id: usize },
             BuiltinFilter { ty: Ty, item_id: usize },
+            BuiltinFind { ty: Ty, item_id: usize },
+            BuiltinAny { ty: Ty, item_id: usize },
+            BuiltinAll { ty: Ty, item_id: usize },
+            BuiltinCount { ty: Ty, item_id: usize },
+            BuiltinContains { ty: Ty },
+            BuiltinRemove { ty: Ty },
             RouterPath { ty: Ty, route: usize, len: usize },
             RouterChange { ty: Ty, change: out::Change, has_place: bool },
             RouterTop { ty: Ty },
@@ -5589,10 +5595,25 @@ impl<'a> Checker<'a> {
                             let mut case_meta = Vec::new();
                             let mut binders: Vec<Option<(usize, usize)>> = Vec::new();
                             for case in self.meter.each(cases) {
-                                if let out::Pattern::Enum { values, .. } = &case.pattern
-                                    && !self.meter.charge(values.len().max(1))
-                                {
-                                    return None;
+                                match &case.pattern {
+                                    out::Pattern::Enum { values, .. } => {
+                                        if !self.meter.charge(values.len().max(1)) {
+                                            return None;
+                                        }
+                                    }
+                                    out::Pattern::Text(values) => {
+                                        for value in self.meter.each(values) {
+                                            if !self.meter.charge(value.len().max(1)) {
+                                                return None;
+                                            }
+                                        }
+                                    }
+                                    out::Pattern::Number(values) => {
+                                        if !self.meter.charge(values.len().max(1)) {
+                                            return None;
+                                        }
+                                    }
+                                    out::Pattern::None | out::Pattern::NotGiven | out::Pattern::Else => {}
                                 }
                                 let new_bind = case.declares.map(|old_id| {
                                     let new_id = self.matched.len();
@@ -5631,10 +5652,30 @@ impl<'a> Checker<'a> {
                                     work.push(Step::Visit(&arg.value));
                                 }
                             }
-                            out::Call::Shape { shape, fields } => {
-                                work.push(Step::ShapeCall { ty, shape: *shape, len: fields.len() });
+                            out::Call::Shape { shape, spread, fields } => {
+                                let mut field_meta = Vec::new();
+                                for f in self.meter.each(fields) {
+                                    match f {
+                                        out::ShapeField::Explicit(_) => field_meta.push(None),
+                                        out::ShapeField::Copied { src_shape, src_index, field_name } => {
+                                            if !self.meter.charge(field_name.len().max(1)) {
+                                                return None;
+                                            }
+                                            field_meta.push(Some((*src_shape, *src_index, field_name.clone())));
+                                        }
+                                    }
+                                }
+                                if self.meter.out() {
+                                    return None;
+                                }
+                                work.push(Step::ShapeCall { ty, shape: *shape, has_spread: spread.is_some(), fields: field_meta });
                                 for f in self.meter.each(fields.iter().rev()) {
-                                    work.push(Step::Visit(f));
+                                    if let out::ShapeField::Explicit(expr) = f {
+                                        work.push(Step::Visit(expr));
+                                    }
+                                }
+                                if let Some(base) = spread.as_deref() {
+                                    work.push(Step::Visit(base));
                                 }
                             }
                             out::Call::Valid { shape, of } => {
@@ -5706,6 +5747,52 @@ impl<'a> Checker<'a> {
                                 work.push(Step::PopBinder);
                                 work.push(Step::Visit(body));
                                 work.push(Step::PushBinder { old_id: *item_id, new_id });
+                                work.push(Step::Visit(list));
+                            }
+                            out::Call::BuiltinFind { list, item_id, body } => {
+                                let new_id = self.matched.len();
+                                self.matched.push(None);
+                                work.push(Step::BuiltinFind { ty, item_id: new_id });
+                                work.push(Step::PopBinder);
+                                work.push(Step::Visit(body));
+                                work.push(Step::PushBinder { old_id: *item_id, new_id });
+                                work.push(Step::Visit(list));
+                            }
+                            out::Call::BuiltinAny { list, item_id, body } => {
+                                let new_id = self.matched.len();
+                                self.matched.push(None);
+                                work.push(Step::BuiltinAny { ty, item_id: new_id });
+                                work.push(Step::PopBinder);
+                                work.push(Step::Visit(body));
+                                work.push(Step::PushBinder { old_id: *item_id, new_id });
+                                work.push(Step::Visit(list));
+                            }
+                            out::Call::BuiltinAll { list, item_id, body } => {
+                                let new_id = self.matched.len();
+                                self.matched.push(None);
+                                work.push(Step::BuiltinAll { ty, item_id: new_id });
+                                work.push(Step::PopBinder);
+                                work.push(Step::Visit(body));
+                                work.push(Step::PushBinder { old_id: *item_id, new_id });
+                                work.push(Step::Visit(list));
+                            }
+                            out::Call::BuiltinCount { list, item_id, body } => {
+                                let new_id = self.matched.len();
+                                self.matched.push(None);
+                                work.push(Step::BuiltinCount { ty, item_id: new_id });
+                                work.push(Step::PopBinder);
+                                work.push(Step::Visit(body));
+                                work.push(Step::PushBinder { old_id: *item_id, new_id });
+                                work.push(Step::Visit(list));
+                            }
+                            out::Call::BuiltinContains { list, value } => {
+                                work.push(Step::BuiltinContains { ty });
+                                work.push(Step::Visit(value));
+                                work.push(Step::Visit(list));
+                            }
+                            out::Call::BuiltinRemove { list, value } => {
+                                work.push(Step::BuiltinRemove { ty });
+                                work.push(Step::Visit(value));
                                 work.push(Step::Visit(list));
                             }
                             out::Call::Router(out::RouterCall::Path { route, values }) => {
@@ -5818,10 +5905,20 @@ impl<'a> Checker<'a> {
                     }
                     vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Function { function, arguments: out_args }) });
                 }
-                Step::ShapeCall { ty, shape, len } => {
-                    let start = vals.len().checked_sub(len)?;
-                    let fields: Vec<out::Expr> = vals.drain(start..).collect(); // unmetered: drained slice bounded by len already charged on Visit
-                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Shape { shape, fields }) });
+                Step::ShapeCall { ty, shape, has_spread, fields } => {
+                    let explicit_count = self.meter.each(&fields).filter(|f| f.is_none()).count();
+                    let start = vals.len().checked_sub(explicit_count)?;
+                    let mut exp_iter = vals.drain(start..); // unmetered: drained slice bounded by explicit_count already charged on Visit
+                    let mut out_fields = Vec::new();
+                    for meta in self.meter.each(fields) {
+                        out_fields.push(match meta {
+                            None => out::ShapeField::Explicit(exp_iter.next()?),
+                            Some((src_shape, src_index, field_name)) => out::ShapeField::Copied { src_shape, src_index, field_name },
+                        });
+                    }
+                    drop(exp_iter);
+                    let spread = if has_spread { Some(Box::new(vals.pop()?)) } else { None };
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Shape { shape, spread, fields: out_fields }) });
                 }
                 Step::Valid { ty, shape } => {
                     let of = Box::new(vals.pop()?);
@@ -5877,6 +5974,36 @@ impl<'a> Checker<'a> {
                     let body = Box::new(vals.pop()?);
                     let list = Box::new(vals.pop()?);
                     vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinFilter { list, item_id, body }) });
+                }
+                Step::BuiltinFind { ty, item_id } => {
+                    let body = Box::new(vals.pop()?);
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinFind { list, item_id, body }) });
+                }
+                Step::BuiltinAny { ty, item_id } => {
+                    let body = Box::new(vals.pop()?);
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinAny { list, item_id, body }) });
+                }
+                Step::BuiltinAll { ty, item_id } => {
+                    let body = Box::new(vals.pop()?);
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinAll { list, item_id, body }) });
+                }
+                Step::BuiltinCount { ty, item_id } => {
+                    let body = Box::new(vals.pop()?);
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinCount { list, item_id, body }) });
+                }
+                Step::BuiltinContains { ty } => {
+                    let value = Box::new(vals.pop()?);
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinContains { list, value }) });
+                }
+                Step::BuiltinRemove { ty } => {
+                    let value = Box::new(vals.pop()?);
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinRemove { list, value }) });
                 }
                 Step::RouterPath { ty, route, len } => {
                     let start = vals.len().checked_sub(len)?;
@@ -6783,7 +6910,11 @@ impl<'a> Checker<'a> {
                 self.any_reads_device(component, values, walk)
             }
             out::ExprKind::Call(call) => match call {
-                out::Call::Shape { fields, .. } => self.any_reads_device(component, self.meter.each(fields.iter()), walk),
+                out::Call::Shape { spread, fields, .. } => self.any_reads_device(
+                    component,
+                    spread.as_deref().into_iter().chain(self.meter.each(fields.iter()).filter_map(out::ShapeField::explicit)),
+                    walk,
+                ),
                 out::Call::Valid { of, .. }
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
@@ -6796,8 +6927,16 @@ impl<'a> Checker<'a> {
                 out::Call::BuiltinParseDigits { text, width } => {
                     self.reads_device(component, text, walk) || self.reads_device(component, width, walk)
                 }
-                out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
+                out::Call::BuiltinMap { list, body, .. }
+                | out::Call::BuiltinFilter { list, body, .. }
+                | out::Call::BuiltinFind { list, body, .. }
+                | out::Call::BuiltinAny { list, body, .. }
+                | out::Call::BuiltinAll { list, body, .. }
+                | out::Call::BuiltinCount { list, body, .. } => {
                     self.reads_device(component, list, walk) || self.reads_device(component, body, walk)
+                }
+                out::Call::BuiltinContains { list, value } | out::Call::BuiltinRemove { list, value } => {
+                    self.reads_device(component, list, walk) || self.reads_device(component, value, walk)
                 }
                 out::Call::Function { function, arguments } => {
                     let body = Self::walked(Walked::Function(function.0), walk);
@@ -6937,7 +7076,7 @@ impl<'a> Checker<'a> {
         self.meter.each(cases.iter()).any(|case| match &case.pattern {
             out::Pattern::None | out::Pattern::NotGiven => false,
             out::Pattern::Else => case.declares.is_none_or(|id| !self.reads_case_name(&case.value, id)),
-            out::Pattern::Enum { .. } => true,
+            out::Pattern::Enum { .. } | out::Pattern::Text(_) | out::Pattern::Number(_) => true,
         })
     }
 
@@ -7125,7 +7264,10 @@ impl<'a> Checker<'a> {
                 any(self, &mut self.meter.each(cases.iter()).map(|case| &case.value), walk)
             }
             out::ExprKind::Call(call) => match call {
-                out::Call::Shape { fields, .. } => any(self, &mut self.meter.each(fields.iter()), walk),
+                out::Call::Shape { spread, fields, .. } => {
+                    let mut exprs = spread.as_deref().into_iter().chain(self.meter.each(fields.iter()).filter_map(out::ShapeField::explicit));
+                    any(self, &mut exprs, walk)
+                }
                 out::Call::Function { function, arguments } => {
                     let body = Self::walked(Walked::Function(function.0), walk);
                     if body.found() {
@@ -7148,9 +7290,18 @@ impl<'a> Checker<'a> {
                     let first = self.outside_read(component, text, walk);
                     if first.found() { first } else { self.outside_read(component, width, walk) }
                 }
-                out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
+                out::Call::BuiltinMap { list, body, .. }
+                | out::Call::BuiltinFilter { list, body, .. }
+                | out::Call::BuiltinFind { list, body, .. }
+                | out::Call::BuiltinAny { list, body, .. }
+                | out::Call::BuiltinAll { list, body, .. }
+                | out::Call::BuiltinCount { list, body, .. } => {
                     let first = self.outside_read(component, list, walk);
                     if first.found() { first } else { self.outside_read(component, body, walk) }
+                }
+                out::Call::BuiltinContains { list, value } | out::Call::BuiltinRemove { list, value } => {
+                    let first = self.outside_read(component, list, walk);
+                    if first.found() { first } else { self.outside_read(component, value, walk) }
                 }
                 out::Call::Pending(_)
                 | out::Call::Failed(_)
@@ -7312,7 +7463,11 @@ impl<'a> Checker<'a> {
                 self.first_phone_read(component, values, walk)
             }
             out::ExprKind::Call(call) => match call {
-                out::Call::Shape { fields, .. } => self.first_phone_read(component, self.meter.each(fields.iter()), walk),
+                out::Call::Shape { spread, fields, .. } => self.first_phone_read(
+                    component,
+                    spread.as_deref().into_iter().chain(self.meter.each(fields.iter()).filter_map(out::ShapeField::explicit)),
+                    walk,
+                ),
                 out::Call::Function { function, arguments } => {
                     let body = through(Self::walked(Walked::Function(function.0), walk));
                     body.or_else(|| self.first_phone_read(component, self.meter.each(arguments.iter()).map(|argument| &argument.value), walk))
@@ -7330,8 +7485,16 @@ impl<'a> Checker<'a> {
                 out::Call::BuiltinParseDigits { text, width } => {
                     self.phone_read(component, text, walk).or_else(|| self.phone_read(component, width, walk))
                 }
-                out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
+                out::Call::BuiltinMap { list, body, .. }
+                | out::Call::BuiltinFilter { list, body, .. }
+                | out::Call::BuiltinFind { list, body, .. }
+                | out::Call::BuiltinAny { list, body, .. }
+                | out::Call::BuiltinAll { list, body, .. }
+                | out::Call::BuiltinCount { list, body, .. } => {
                     self.phone_read(component, list, walk).or_else(|| self.phone_read(component, body, walk))
+                }
+                out::Call::BuiltinContains { list, value } | out::Call::BuiltinRemove { list, value } => {
+                    self.phone_read(component, list, walk).or_else(|| self.phone_read(component, value, walk))
                 }
                 out::Call::Pending(_)
                 | out::Call::Failed(_)

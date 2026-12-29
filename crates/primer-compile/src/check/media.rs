@@ -2351,13 +2351,29 @@ impl<'a> Checker<'a> {
             return Err(EvalError::Refused);
         }
         match call {
-            Call::Shape { shape, fields } => {
+            Call::Shape { shape, spread, fields } => {
                 if !self.meter.charge(fields.len()) {
                     return Err(EvalError::Refused);
                 }
+                let src_fields = match spread {
+                    Some(base) => match self.eval_expr_at(env, base, file, eval_depth)? {
+                        MediaValue::Record { fields, .. } => Some(fields),
+                        _ => return Err(EvalError::Refused),
+                    },
+                    None => None,
+                };
                 let mut evaluated = Vec::with_capacity(fields.len());
                 for field in fields {
-                    evaluated.push(self.eval_expr_at(env, field, file, eval_depth)?);
+                    let value = match field {
+                        crate::checked::ShapeField::Explicit(expr) => self.eval_expr_at(env, expr, file, eval_depth)?,
+                        crate::checked::ShapeField::Copied { src_index, .. } => {
+                            let Some(copied) = src_fields.as_ref().and_then(|src| src.get(*src_index)) else {
+                                return Err(EvalError::Refused);
+                            };
+                            self.clone_media_value(copied)?
+                        }
+                    };
+                    evaluated.push(value);
                 }
                 Ok(MediaValue::Record { shape: *shape, fields: evaluated })
             }
@@ -3568,19 +3584,37 @@ impl<'a> Checker<'a> {
                             pending.push((of, cur_proj));
                         }
                     }
-                    ExprKind::Call(Call::Shape { shape, fields }) => {
+                    ExprKind::Call(Call::Shape { shape, spread, fields }) => {
                         if let Some((proj_shape, field_idx)) = cur_proj.pop() {
                             if proj_shape == shape.0
                                 && let Some(field) = fields.get(field_idx)
                             {
-                                pending.push((field, cur_proj));
+                                match field {
+                                    crate::checked::ShapeField::Explicit(expr) => pending.push((expr, cur_proj)),
+                                    crate::checked::ShapeField::Copied { src_shape, src_index, .. } => {
+                                        if let Some(base) = spread.as_deref()
+                                            && cur_proj.len() < MAX_EMIT_DEPTH
+                                        {
+                                            cur_proj.push((src_shape.0, *src_index));
+                                            pending.push((base, cur_proj));
+                                        }
+                                    }
+                                }
                             }
                         } else {
-                            for field in fields {
+                            if let Some(base) = spread.as_deref() {
                                 if !self.meter.charge(1) {
                                     return FnProjSummary::default();
                                 }
-                                pending.push((field, Vec::new()));
+                                pending.push((base, Vec::new()));
+                            }
+                            for field in fields {
+                                if let crate::checked::ShapeField::Explicit(expr) = field {
+                                    if !self.meter.charge(1) {
+                                        return FnProjSummary::default();
+                                    }
+                                    pending.push((expr, Vec::new()));
+                                }
                             }
                         }
                     }
@@ -3891,12 +3925,22 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if let Some(&(proj_shape, field_idx)) = cur_proj.last()
-                && let ExprKind::Call(Call::Shape { shape, fields }) = &cur.kind
+                && let ExprKind::Call(Call::Shape { shape, spread, fields }) = &cur.kind
                 && shape.0 == proj_shape
             {
                 if let Some(field) = fields.get(field_idx) {
                     cur_proj.pop();
-                    work.push((field, cur_proj));
+                    match field {
+                        crate::checked::ShapeField::Explicit(expr) => work.push((expr, cur_proj)),
+                        crate::checked::ShapeField::Copied { src_shape, src_index, .. } => {
+                            if let Some(base) = spread.as_deref()
+                                && cur_proj.len() < MAX_EMIT_DEPTH
+                            {
+                                cur_proj.push((src_shape.0, *src_index));
+                                work.push((base, cur_proj));
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -3911,9 +3955,14 @@ impl<'a> Checker<'a> {
                     }
                     continue;
                 }
-                ExprKind::Call(Call::Shape { fields, .. }) if cur_proj.is_empty() => {
+                ExprKind::Call(Call::Shape { spread, fields, .. }) if cur_proj.is_empty() => {
+                    if let Some(base) = spread.as_deref() {
+                        work.push((base, Vec::new()));
+                    }
                     for field in self.meter.each(fields) {
-                        work.push((field, Vec::new()));
+                        if let crate::checked::ShapeField::Explicit(expr) = field {
+                            work.push((expr, Vec::new()));
+                        }
                     }
                     continue;
                 }
@@ -4239,19 +4288,37 @@ impl<'a> Checker<'a> {
                         work.push((cur_comp, origin, of, proj));
                     }
                 }
-                ExprKind::Call(Call::Shape { shape, fields }) => {
+                ExprKind::Call(Call::Shape { shape, spread, fields }) => {
                     if let Some((proj_shape, field_idx)) = proj.pop() {
                         if proj_shape == shape.0
                             && let Some(field) = fields.get(field_idx)
                         {
-                            work.push((cur_comp, origin, field, proj));
+                            match field {
+                                crate::checked::ShapeField::Explicit(expr) => work.push((cur_comp, origin, expr, proj)),
+                                crate::checked::ShapeField::Copied { src_shape, src_index, .. } => {
+                                    if let Some(base) = spread.as_deref()
+                                        && proj.len() < MAX_EMIT_DEPTH
+                                    {
+                                        proj.push((src_shape.0, *src_index));
+                                        work.push((cur_comp, origin, base, proj));
+                                    }
+                                }
+                            }
                         }
                     } else {
-                        for field in fields {
+                        if let Some(base) = spread.as_deref() {
                             if !self.meter.charge(1) {
                                 return;
                             }
-                            work.push((cur_comp, origin, field, Vec::new()));
+                            work.push((cur_comp, origin, base, Vec::new()));
+                        }
+                        for field in fields {
+                            if let crate::checked::ShapeField::Explicit(expr) = field {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                work.push((cur_comp, origin, expr, Vec::new()));
+                            }
                         }
                     }
                 }
@@ -4593,16 +4660,31 @@ impl<'a> Checker<'a> {
                         work.push((cur_comp, origin, of, proj));
                     }
                 }
-                ExprKind::Call(Call::Shape { shape, fields }) => {
+                ExprKind::Call(Call::Shape { shape, spread, fields }) => {
                     if let Some((proj_shape, field_idx)) = proj.pop() {
                         if proj_shape == shape.0
                             && let Some(field) = fields.get(field_idx)
                         {
-                            work.push((cur_comp, origin, field, proj));
+                            match field {
+                                crate::checked::ShapeField::Explicit(expr) => work.push((cur_comp, origin, expr, proj)),
+                                crate::checked::ShapeField::Copied { src_shape, src_index, .. } => {
+                                    if let Some(base) = spread.as_deref()
+                                        && proj.len() < MAX_EMIT_DEPTH
+                                    {
+                                        proj.push((src_shape.0, *src_index));
+                                        work.push((cur_comp, origin, base, proj));
+                                    }
+                                }
+                            }
                         }
                     } else {
+                        if let Some(base) = spread.as_deref() {
+                            work.push((cur_comp, origin, base, Vec::new()));
+                        }
                         for field in fields {
-                            work.push((cur_comp, origin, field, Vec::new()));
+                            if let crate::checked::ShapeField::Explicit(expr) = field {
+                                work.push((cur_comp, origin, expr, Vec::new()));
+                            }
                         }
                     }
                 }
@@ -9342,35 +9424,71 @@ impl<'a> Checker<'a> {
                     }
                     Field::Entry(_) => {}
                 },
-                ExprKind::Call(Call::Shape { shape, fields }) => {
+                ExprKind::Call(Call::Shape { shape, spread, fields }) => {
                     if let Some((proj_shape, field_idx)) = proj.pop() {
                         if proj_shape == shape.0
                             && let Some(field) = fields.get(field_idx)
                         {
-                            work.push(WorkItem {
-                                comp: cur_comp,
-                                origin,
-                                expr: field,
-                                proj,
-                                for_lists: cur_for_lists,
-                                fn_env,
-                                matched_env,
-                            });
+                            match field {
+                                crate::checked::ShapeField::Explicit(expr) => {
+                                    work.push(WorkItem {
+                                        comp: cur_comp,
+                                        origin,
+                                        expr,
+                                        proj,
+                                        for_lists: cur_for_lists,
+                                        fn_env,
+                                        matched_env,
+                                    });
+                                }
+                                crate::checked::ShapeField::Copied { src_shape, src_index, .. } => {
+                                    if let Some(base) = spread.as_deref()
+                                        && proj.len() < MAX_EMIT_DEPTH
+                                    {
+                                        proj.push((src_shape.0, *src_index));
+                                        work.push(WorkItem {
+                                            comp: cur_comp,
+                                            origin,
+                                            expr: base,
+                                            proj,
+                                            for_lists: cur_for_lists,
+                                            fn_env,
+                                            matched_env,
+                                        });
+                                    }
+                                }
+                            }
                         }
                     } else {
-                        for field in fields {
+                        if let Some(base) = spread.as_deref() {
                             if !self.meter.charge(1) {
                                 return;
                             }
                             work.push(WorkItem {
                                 comp: cur_comp,
                                 origin,
-                                expr: field,
+                                expr: base,
                                 proj: Vec::new(),
                                 for_lists: cur_for_lists.clone(),
                                 fn_env: fn_env.clone(),
                                 matched_env: matched_env.clone(),
                             });
+                        }
+                        for field in fields {
+                            if let crate::checked::ShapeField::Explicit(expr) = field {
+                                if !self.meter.charge(1) {
+                                    return;
+                                }
+                                work.push(WorkItem {
+                                    comp: cur_comp,
+                                    origin,
+                                    expr,
+                                    proj: Vec::new(),
+                                    for_lists: cur_for_lists.clone(),
+                                    fn_env: fn_env.clone(),
+                                    matched_env: matched_env.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -9467,7 +9585,12 @@ impl<'a> Checker<'a> {
                         });
                     }
                 }
-                ExprKind::Call(Call::BuiltinFilter { list, .. } | Call::BuiltinSortBy { list, .. }) => {
+                ExprKind::Call(
+                    Call::BuiltinFilter { list, .. }
+                    | Call::BuiltinFind { list, .. }
+                    | Call::BuiltinRemove { list, .. }
+                    | Call::BuiltinSortBy { list, .. },
+                ) => {
                     work.push(WorkItem {
                         comp: cur_comp,
                         origin,
@@ -9855,6 +9978,14 @@ impl<'a> Checker<'a> {
                 MediaValue::Text { value: word, .. } => {
                     self.member_of(*of, word).is_some_and(|mapped| values.contains(&mapped))
                 }
+                _ => false,
+            },
+            Pattern::Text(values) => match value {
+                MediaValue::Text { value: text, .. } => values.iter().any(|candidate| candidate == text),
+                _ => false,
+            },
+            Pattern::Number(values) => match value {
+                MediaValue::Number(num) => values.iter().any(|candidate| candidate == num),
                 _ => false,
             },
         }

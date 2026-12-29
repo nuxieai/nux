@@ -1679,7 +1679,7 @@ impl<'a> Checker<'a> {
                 })
             }
             syn::ExprKind::Call { name, arguments } if name.text == words::CALC => match arguments.as_slice() {
-                [argument] if argument.name.is_none() => self.calc(file, &argument.value),
+                [argument] if argument.name.is_none() && argument.spread.is_none() => self.calc(file, &argument.value),
                 _ => refused(self, format!("`{}()` takes one length, worked out from lengths and numbers", words::CALC)),
             },
             syn::ExprKind::Call { name, .. } if name.text == words::ENV => self.env(file, value),
@@ -1696,7 +1696,7 @@ impl<'a> Checker<'a> {
     fn env(&mut self, file: usize, value: &syn::Expr) -> Option<Calc> {
         let named = match &value.kind {
             syn::ExprKind::Call { arguments, .. } => match arguments.as_slice() {
-                [argument] if argument.name.is_none() => match &argument.value.kind {
+                [argument] if argument.name.is_none() && argument.spread.is_none() => match &argument.value.kind {
                     syn::ExprKind::Name(name) => Some(name.as_str()),
                     _ => None,
                 },

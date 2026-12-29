@@ -15,7 +15,7 @@
 //! Each function here recurses once a level of the expression tree, which
 //! the reader built no deeper than [`crate::limits::MAX_DEPTH`].
 
-use crate::hashed::HashSet;
+use crate::hashed::{HashMap, HashSet};
 use std::borrow::Cow;
 
 use super::expected::{Condition, Expected, Need, Operand, Part, Plain, Set, Want};
@@ -1849,6 +1849,9 @@ impl<'a> Checker<'a> {
     /// at place 0.
     fn option_call(&mut self, cx: &mut Cx<'a>, span: Span, name: &'a syn::Name, arguments: &'a [syn::Argument], want: Option<Want<'_, 'a>>) -> Expr {
         let word = name.text.as_str();
+        if self.refuse_spread_arguments(cx.file(), arguments, &format!("`{word}`")) {
+            return super::poisoned(span);
+        }
         let [syn::Argument { name: None, value, .. }] = arguments else {
             let message = format!("`{word}` takes one value, in parentheses: `{word}(…)`");
             return self.refused_with(cx, span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
@@ -1923,8 +1926,48 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// A call that gives a value: a function, a shape written out, or
-    /// `pending(x)`, `failed(x)` or `failure(x)` of a mutation.
+    /// Refuses any `..base` spread argument passed to a non-shape call.
+    pub(super) fn refuse_spread_arguments(&mut self, file: usize, arguments: &[syn::Argument], what: &str) -> bool {
+        let mut refused = false;
+        for argument in self.meter.each(arguments) {
+            if let Some(spread_span) = argument.spread {
+                refused = true;
+                let message = format!("`{}` spread is only supported on a `shape` literal, not {what}", words::SPREAD);
+                let fix = Remedy::of_form(format!("Remove `{}` and pass explicit arguments to {what}.", words::SPREAD));
+                self.refuse(file, spread_span, ids::CALL_ARGUMENTS, message, fix);
+            }
+        }
+        refused
+    }
+
+    /// Whether `name` in expression call position resolves to one of the
+    /// bounded collection primitives (`find`, `any`, `all`, `count`,
+    /// `contains`, `remove`): resolves before `call_verdict` whenever no
+    /// callable `fn`, `shape`, or `extern` of that name is in scope, so
+    /// `state count = 0`, `derive all`, or `action remove` do not shadow
+    /// builtin calls while `nuxie/person::count` and user `fn`/`shape` keep
+    /// full precedence.
+    fn collection_builtin_word(&self, cx: &Cx<'a>, name: &str) -> Option<&'static str> {
+        let builtin = match name {
+            words::app::BUILTIN_FIND => words::app::BUILTIN_FIND,
+            words::app::BUILTIN_ANY => words::app::BUILTIN_ANY,
+            words::app::BUILTIN_ALL => words::app::BUILTIN_ALL,
+            words::app::BUILTIN_COUNT => words::app::BUILTIN_COUNT,
+            words::app::BUILTIN_CONTAINS => words::app::BUILTIN_CONTAINS,
+            words::app::BUILTIN_REMOVE => words::app::BUILTIN_REMOVE,
+            _ => return None,
+        };
+        if matches!(
+            self.find(cx, name, Space::Value),
+            Found::Item(Item::Function(_) | Item::Shape(_) | Item::Extern(_) | Item::Broken)
+        ) {
+            return None;
+        }
+        Some(builtin)
+    }
+
+    /// A call that gives a value: a function, a shape written out, a bounded
+    /// collection builtin, or `pending(x)`, `failed(x)` or `failure(x)` of a mutation.
     fn call(&mut self, cx: &mut Cx<'a>, span: Span, name: &'a syn::Name, arguments: &'a [syn::Argument], want: Option<Want<'_, 'a>>) -> Expr {
         let text = name.text.as_str();
         if let Some(expr) = self.router_call(cx, span, name, arguments) {
@@ -1947,6 +1990,9 @@ impl<'a> Checker<'a> {
                 ),
             };
             return self.refused_with(cx, span, ids::NAME_WRONG_ROLE, message, fix);
+        }
+        if let Some(builtin) = self.collection_builtin_word(cx, text) {
+            return self.collection_builtin_call(cx, span, builtin, arguments, want);
         }
         let found = self.find(cx, text, Space::Value);
         let verdict = self.call_verdict(cx, span, name.span, text, found, arguments);
@@ -2258,6 +2304,9 @@ impl<'a> Checker<'a> {
     /// root that asks a source, by its name. `current(free)`: of such a
     /// resource alone.
     fn asked(&mut self, cx: &mut Cx<'a>, span: Span, word: &str, arguments: &'a [syn::Argument]) -> Expr {
+        if self.refuse_spread_arguments(cx.file(), arguments, &format!("`{word}`")) {
+            return super::poisoned(span);
+        }
         let current = word == words::CURRENT;
         let expected = if current {
             format!("`{word}` takes one resource of the root that asks a source, by its name, such as `{word}(free)`")
@@ -2353,6 +2402,9 @@ impl<'a> Checker<'a> {
     /// component), an `option<duration>`, `none` while it never was true.
     fn since(&mut self, cx: &mut Cx<'a>, span: Span, arguments: &'a [syn::Argument]) -> Expr {
         let since = words::SINCE;
+        if self.refuse_spread_arguments(cx.file(), arguments, &format!("`{since}`")) {
+            return super::poisoned(span);
+        }
         let only = match arguments {
             [only] if only.name.is_none() => only,
             _ => {
@@ -2408,6 +2460,9 @@ impl<'a> Checker<'a> {
     /// Global pure ASCII number-parsing builtins: `parse_digits(text, width)`,
     /// `parse_int(text)`, and `parse_number(text)`, each returning `option<number>`.
     fn parse_builtin_call(&mut self, cx: &mut Cx<'a>, span: Span, name: &str, arguments: &'a [syn::Argument]) -> Expr {
+        if self.refuse_spread_arguments(cx.file(), arguments, &format!("`{name}`")) {
+            return super::poisoned(span);
+        }
         let opt_num = optional(Ty::Number);
         match name {
             words::PARSE_DIGITS => {
@@ -2464,10 +2519,194 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Bounded collection primitives (compile-only): `find`, `any`, `all`,
+    /// `count`, `contains`, and `remove`.
+    fn collection_builtin_call(
+        &mut self,
+        cx: &mut Cx<'a>,
+        span: Span,
+        name: &'static str,
+        arguments: &'a [syn::Argument],
+        want: Option<Want<'_, 'a>>,
+    ) -> Expr {
+        if self.refuse_spread_arguments(cx.file(), arguments, &format!("`{name}`")) {
+            return super::poisoned(span);
+        }
+        match name {
+            words::app::BUILTIN_FIND
+            | words::app::BUILTIN_ANY
+            | words::app::BUILTIN_ALL
+            | words::app::BUILTIN_COUNT => {
+                let [syn::Argument { name: None, value: list_arg, .. }, syn::Argument { name: None, value: fn_arg, .. }] = arguments else {
+                    let message = format!("`{name}` takes a list and a predicate lambda: `{name}(xs, x => …)`");
+                    return self.refused_with(cx, span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
+                };
+                let list = self.part(cx, list_arg, None);
+                let unguarded = matches!(list.ty, Ty::Optional(_));
+                let elem_ty = match bare(&list.ty).clone() {
+                    ty if is_poison(&ty) => return super::poisoned(span),
+                    Ty::List(elem_ty) => {
+                        if unguarded {
+                            let form = format!("{name}( )");
+                            self.optional_list_read(cx.file(), &list, list_arg, &form, Some(format!("{name}(xs, x => …)")));
+                        }
+                        *elem_ty
+                    }
+                    _ => {
+                        let shown = self.show(&list.ty);
+                        let message = format!("`{name}` takes a list first, and this is `{shown}`");
+                        return self.refused_with(cx, list_arg.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                    }
+                };
+                let syn::ExprKind::Lambda { receives, value: body_syn } = &fn_arg.kind else {
+                    let message = format!("`{name}` takes a lambda second, such as `x => …`");
+                    return self.refused_with(cx, fn_arg.span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
+                };
+                let item_id = self.matched.len();
+                self.matched.push(None);
+                let matched = super::scope::Matched {
+                    subject: list_arg,
+                    ty: elem_ty.clone(),
+                    id: item_id,
+                    refused: false,
+                    fact: None,
+                };
+                cx.declare_matched(receives.text.as_str(), matched);
+                let body = self.condition(cx, body_syn, Condition::Value);
+                cx.leave_matched();
+                if unguarded || is_poison(&body.ty) {
+                    return super::poisoned(span);
+                }
+                match name {
+                    words::app::BUILTIN_FIND => Expr {
+                        span,
+                        ty: optional(elem_ty),
+                        kind: ExprKind::Call(Call::BuiltinFind { list: Box::new(list), item_id, body: Box::new(body) }),
+                    },
+                    words::app::BUILTIN_ANY => Expr {
+                        span,
+                        ty: Ty::Boolean,
+                        kind: ExprKind::Call(Call::BuiltinAny { list: Box::new(list), item_id, body: Box::new(body) }),
+                    },
+                    words::app::BUILTIN_ALL => Expr {
+                        span,
+                        ty: Ty::Boolean,
+                        kind: ExprKind::Call(Call::BuiltinAll { list: Box::new(list), item_id, body: Box::new(body) }),
+                    },
+                    _ => Expr {
+                        span,
+                        ty: Ty::Number,
+                        kind: ExprKind::Call(Call::BuiltinCount { list: Box::new(list), item_id, body: Box::new(body) }),
+                    },
+                }
+            }
+            words::app::BUILTIN_CONTAINS | words::app::BUILTIN_REMOVE => {
+                let is_contains = name == words::app::BUILTIN_CONTAINS;
+                let [syn::Argument { name: None, value: list_arg, .. }, syn::Argument { name: None, value: val_arg, .. }] = arguments else {
+                    let message = format!("`{name}` takes a list and a value: `{name}(xs, val)`");
+                    return self.refused_with(cx, span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
+                };
+                let remove_list_hint = if !is_contains
+                    && want.is_some_and(|w| matches!(bare(w.ty()), Ty::List(_)))
+                {
+                    want.map(Want::hint)
+                } else {
+                    None
+                };
+                let is_empty_list_lit = matches!(&list_arg.kind, syn::ExprKind::List(items) if items.is_empty());
+                let (list, val) = if is_empty_list_lit && remove_list_hint.is_none() {
+                    let val = self.expr(cx, val_arg, None);
+                    if is_poison(&val.ty) {
+                        return super::poisoned(span);
+                    }
+                    if !self.check_collection_comparable(cx.file(), span, &val.ty) {
+                        return super::poisoned(span);
+                    }
+                    let list_ty = Ty::List(Box::new(val.ty.clone()));
+                    let list = self.expr(cx, list_arg, Some(Want::Hint(&list_ty)));
+                    if is_poison(&list.ty) {
+                        return super::poisoned(span);
+                    }
+                    (list, val)
+                } else {
+                    let list = match &list_arg.kind {
+                        syn::ExprKind::Name(_) if remove_list_hint.is_none() => self.part(cx, list_arg, None),
+                        _ => self.expr(cx, list_arg, remove_list_hint),
+                    };
+                    let unguarded = matches!(list.ty, Ty::Optional(_));
+                    let elem_ty = match bare(&list.ty).clone() {
+                        ty if is_poison(&ty) => return super::poisoned(span),
+                        Ty::List(elem_ty) => {
+                            if unguarded {
+                                let form = format!("{name}( )");
+                                self.optional_list_read(cx.file(), &list, list_arg, &form, Some(format!("{name}(xs, val)")));
+                            }
+                            *elem_ty
+                        }
+                        _ => {
+                            let shown = self.show(&list.ty);
+                            let message = format!("`{name}` takes a list first, and this is `{shown}`");
+                            return self.refused_with(cx, list_arg.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                        }
+                    };
+                    if !self.check_collection_comparable(cx.file(), span, &elem_ty) {
+                        return super::poisoned(span);
+                    }
+                    let val = self.value(cx, val_arg, &elem_ty, Expected::by(Plain::CollectionValue(name)));
+                    if unguarded || is_poison(&val.ty) {
+                        return super::poisoned(span);
+                    }
+                    (list, val)
+                };
+                if is_contains {
+                    Expr {
+                        span,
+                        ty: Ty::Boolean,
+                        kind: ExprKind::Call(Call::BuiltinContains { list: Box::new(list), value: Box::new(val) }),
+                    }
+                } else {
+                    let ty = list.ty.clone();
+                    Expr {
+                        span,
+                        ty,
+                        kind: ExprKind::Call(Call::BuiltinRemove { list: Box::new(list), value: Box::new(val) }),
+                    }
+                }
+            }
+            _ => super::poisoned(span),
+        }
+    }
+
+    /// Rejects non-comparable element types (`Router`, `Entry`, `Action`, `Location`)
+    /// in `contains` and `remove` with the same diagnostics as `==`.
+    fn check_collection_comparable(&mut self, file: usize, span: Span, elem_ty: &Ty) -> bool {
+        if holds_router(elem_ty) {
+            self.handed_refused(file, span, true, Handed::Compared);
+            return false;
+        }
+        if self.holds_entry(elem_ty) {
+            self.ruled(file, span, ids::ENTRY_COMPARED, ids::ENTRY_COMPARED.remedy());
+            return false;
+        }
+        if holds_action(elem_ty) {
+            let message = "actions cannot be compared for equality".to_string();
+            self.refuse(file, span, ids::ACTION_HELD, message, ids::ACTION_HELD.remedy());
+            return false;
+        }
+        if matches!(bare(elem_ty), Ty::Place) {
+            self.ruled(file, span, ids::LOCATION_VALUE, ids::LOCATION_VALUE.remedy());
+            return false;
+        }
+        true
+    }
+
     /// Pure built-in helpers admitted only under `profile = "app"`:
     /// `length(list)`, `abs(number)`, `map(list, x => expr)`, and
     /// `filter(list, x => pred)`.
     fn app_builtin_call(&mut self, cx: &mut Cx<'a>, span: Span, name: &str, arguments: &'a [syn::Argument], want: Option<Want<'_, 'a>>) -> Expr {
+        if self.refuse_spread_arguments(cx.file(), arguments, &format!("`{name}`")) {
+            return super::poisoned(span);
+        }
         match name {
             words::app::BUILTIN_LENGTH => {
                 let [syn::Argument { name: None, value, .. }] = arguments else {
@@ -2594,6 +2833,9 @@ impl<'a> Checker<'a> {
     /// (root, top-level functions, steps) or with safe-area inset names are
     /// refused with `env.in_logic`.
     fn env_expr(&mut self, cx: &mut Cx<'a>, span: Span, arguments: &'a [syn::Argument]) -> Expr {
+        if self.refuse_spread_arguments(cx.file(), arguments, &format!("`{}`", words::ENV)) {
+            return super::poisoned(span);
+        }
         let named = match arguments {
             [argument] if argument.name.is_none() => match &argument.value.kind {
                 syn::ExprKind::Name(name) => Some(name.as_str()),
@@ -2835,7 +3077,14 @@ impl<'a> Checker<'a> {
                 out::Part::Value(value) => Some(value.span),
             }),
             ExprKind::List(items) => self.meter.each(items.iter()).find_map(|item| self.not_written_out(item)),
-            ExprKind::Call(Call::Shape { fields, .. }) => self.meter.each(fields.iter()).find_map(|field| self.not_written_out(field)),
+            ExprKind::Call(Call::Shape { spread, fields, .. }) => {
+                spread.as_deref().and_then(|base| self.not_written_out(base)).or_else(|| {
+                    self.meter.each(fields.iter()).find_map(|field| match field {
+                        out::ShapeField::Explicit(expr) => self.not_written_out(expr),
+                        out::ShapeField::Copied { .. } => None,
+                    })
+                })
+            }
             _ => Some(expr.span),
         }
     }
@@ -2903,9 +3152,14 @@ impl<'a> Checker<'a> {
                     work.push((index, outer_span));
                     work.push((of, outer_span));
                 }
-                ExprKind::Call(Call::Shape { fields, .. }) => {
+                ExprKind::Call(Call::Shape { spread, fields, .. }) => {
                     for field in self.meter.each(fields.iter().rev()) {
-                        work.push((field, outer_span));
+                        if let out::ShapeField::Explicit(expr) = field {
+                            work.push((expr, outer_span));
+                        }
+                    }
+                    if let Some(base) = spread.as_deref() {
+                        work.push((base, outer_span));
                     }
                 }
                 ExprKind::Call(
@@ -2923,8 +3177,19 @@ impl<'a> Checker<'a> {
                     work.push((width, outer_span));
                     work.push((text, outer_span));
                 }
-                ExprKind::Call(Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. }) => {
+                ExprKind::Call(
+                    Call::BuiltinMap { list, body, .. }
+                    | Call::BuiltinFilter { list, body, .. }
+                    | Call::BuiltinFind { list, body, .. }
+                    | Call::BuiltinAny { list, body, .. }
+                    | Call::BuiltinAll { list, body, .. }
+                    | Call::BuiltinCount { list, body, .. },
+                ) => {
                     work.push((body, outer_span));
+                    work.push((list, outer_span));
+                }
+                ExprKind::Call(Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value }) => {
+                    work.push((value, outer_span));
                     work.push((list, outer_span));
                 }
                 // A function's body reads only what it is handed, so a call is
@@ -2982,8 +3247,10 @@ impl<'a> Checker<'a> {
         None
     }
 
-    /// A shape written out. Names are copied only into a refusal's
-    /// message: each literal reads its fields' names in place.
+    /// A shape written out, with optional leading `..base` spread for
+    /// same-shape copy/update or cross-shape projection. Names are copied
+    /// only into a refusal's message: each literal reads its fields' names
+    /// in place.
     fn shape_literal(&mut self, cx: &mut Cx<'a>, span: Span, shape: usize, arguments: &'a [syn::Argument]) -> Expr {
         let count = self.shapes.get(shape).map_or(0, |info| info.fields.len());
         // A slot for each field, however few are written: the product of
@@ -2997,7 +3264,42 @@ impl<'a> Checker<'a> {
         let declared: Option<(&'a syn::Shape, usize)> = self.shapes.get(shape).map(|info| (info.syntax, info.file));
         // The shape's name as written, read in place.
         let shape_name: &'a str = declared.map_or("", |(syntax, _)| syntax.name.text.as_str());
-        for argument in self.meter.each(arguments) {
+
+        let mut spread_arg: Option<(Span, &'a syn::Expr)> = None;
+        let mut spread_refused = false;
+        for (arg_idx, argument) in self.meter.each(arguments.iter().enumerate()) {
+            if let Some(spread_span) = argument.spread {
+                if argument.name.is_some() {
+                    spread_refused = true;
+                    let message = format!(
+                        "a spread `{}base` cannot be named; write `{}base` first without a field name",
+                        words::SPREAD,
+                        words::SPREAD
+                    );
+                    let fix = Remedy::of_form(format!(
+                        "Write `{shape_name}({}base, …)` with the spread first and unnamed.",
+                        words::SPREAD
+                    ));
+                    self.refuse(cx.file(), argument.span, ids::CALL_ARGUMENTS, message, fix);
+                } else if arg_idx != 0 {
+                    spread_refused = true;
+                    let (message, fix_text) = if spread_arg.is_some() {
+                        (
+                            format!("`{shape_name}` takes at most one leading `{}base` spread", words::SPREAD),
+                            format!("Keep a single leading `{}base` spread in `{shape_name}(…)`.", words::SPREAD),
+                        )
+                    } else {
+                        (
+                            format!("a spread `{}base` must appear first in `{shape_name}(…)`", words::SPREAD),
+                            format!("Move `{}base` to the first argument of `{shape_name}(…)`.", words::SPREAD),
+                        )
+                    };
+                    self.refuse(cx.file(), spread_span, ids::CALL_ARGUMENTS, message, Remedy::of_form(fix_text));
+                } else {
+                    spread_arg = Some((spread_span, &argument.value));
+                }
+                continue;
+            }
             let (name_text, name_span) = match &argument.name {
                 Some(name) => (name.text.as_str(), name.span),
                 None => match &argument.value.kind {
@@ -3048,15 +3350,115 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+
+        // Resolve the optional leading `..base` spread expression.
+        let spread_source: Option<(Span, out::ShapeId, Expr, &'a syn::Expr)> = if let Some((spread_span, base_syn)) = spread_arg {
+            let base_expr = self.part(cx, base_syn, None);
+            match &base_expr.ty {
+                Ty::Shape(src_shape) => Some((spread_span, *src_shape, base_expr, base_syn)),
+                ty if is_poison(ty) => {
+                    spread_refused = true;
+                    None
+                }
+                Ty::Optional(inner) if matches!(inner.as_ref(), Ty::Shape(_)) => {
+                    spread_refused = true;
+                    let subject = super::expected::spelled(base_syn).unwrap_or_else(|| "…".to_string());
+                    let message = format!(
+                        "this may be `{}`: take it apart with `{}` before spreading `{}` into `{shape_name}`",
+                        words::NONE,
+                        words::MATCH,
+                        words::SPREAD
+                    );
+                    let fix = Remedy::of_form(format!(
+                        "Take `{subject}` apart with `{} {subject}` (`{} {}(v)`) before spreading `{}v` into `{shape_name}`.",
+                        words::MATCH,
+                        words::CASE,
+                        words::SOME,
+                        words::SPREAD
+                    ));
+                    self.refuse(cx.file(), base_expr.span, ids::OPTIONAL_UNGUARDED, message, fix);
+                    None
+                }
+                other => {
+                    spread_refused = true;
+                    let shown = self.show(other);
+                    let a = super::article(&shown);
+                    let message = format!(
+                        "`{}` spreads a `{}` value into `{shape_name}`, and this is {a} `{shown}`",
+                        words::SPREAD,
+                        words::SHAPE
+                    );
+                    let fix = Remedy::of_form(format!(
+                        "Spread a value whose type is a declared `{}`.",
+                        words::SHAPE
+                    ));
+                    self.refuse(cx.file(), base_expr.span, ids::TYPE_MISMATCH, message, fix);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // What is left out, which the strays may say.
         let mut needs = Needs::nothing();
-        let mut out = Vec::new();
+        let mut out: Vec<out::ShapeField> = Vec::new();
+        let mut copied_count = 0usize;
+        let mut cross_shape_mismatch = false;
         for (index, slot) in self.meter.each(fields.into_iter().enumerate()) {
-            let Some(field) = self.shapes.get(shape).and_then(|info| info.fields.get(index)) else { continue };
-            let field_ty = field.ty.clone();
+            let Some((dst_name, field_ty)) = self
+                .shapes
+                .get(shape)
+                .and_then(|info| info.fields.get(index))
+                .map(|field| (field.name.text.clone(), field.ty.clone()))
+            else {
+                continue;
+            };
             match slot {
-                Some(value) => out.push(value),
+                Some(value) => out.push(out::ShapeField::Explicit(value)),
                 None => {
+                    if let Some((_, src_shape, ref base_expr, base_syn)) = spread_source
+                        && let Some(src_index) = self
+                            .shapes
+                            .get(src_shape.0)
+                            .and_then(|info| info.by_name.get(dst_name.as_str()))
+                            .copied()
+                    {
+                        let src_ty = self
+                            .shapes
+                            .get(src_shape.0)
+                            .and_then(|info| info.fields.get(src_index))
+                            .map_or_else(poison, |f| f.ty.clone());
+                        if src_shape.0 == shape || src_ty == field_ty {
+                            copied_count = copied_count.saturating_add(1);
+                            out.push(out::ShapeField::Copied {
+                                src_shape,
+                                src_index,
+                                field_name: dst_name,
+                            });
+                            continue;
+                        }
+                        cross_shape_mismatch = true;
+                        if !is_poison(&src_ty) && !is_poison(&field_ty) {
+                            let src_name = self
+                                .shapes
+                                .get(src_shape.0)
+                                .map_or("", |info| info.syntax.name.text.as_str());
+                            let src_shown = self.show(&src_ty);
+                            let dst_shown = self.show(&field_ty);
+                            let base_label = super::expected::spelled(base_syn).unwrap_or_else(|| "base".to_string());
+                            let message = format!(
+                                "cannot copy field `{dst_name}` from `{src_name}` (`{src_shown}`) into `{shape_name}` (`{dst_shown}`): cross-shape spread requires exact type identity"
+                            );
+                            let fix = Remedy::of_form(format!(
+                                "Override `{dst_name}` explicitly: `{shape_name}({}{base_label}, {dst_name}=…)`.",
+                                words::SPREAD
+                            ));
+                            self.refuse(cx.file(), base_expr.span, ids::TYPE_MISMATCH, message, fix);
+                        }
+                        out.push(out::ShapeField::Explicit(super::poisoned(span)));
+                        continue;
+                    }
                     if let Some(default_expr) = self
                         .shapes
                         .get(shape)
@@ -3064,20 +3466,37 @@ impl<'a> Checker<'a> {
                         .and_then(Option::as_ref)
                         .cloned()
                     {
-                        out.push(self.instantiate_default_expr(cx.file(), &default_expr, span));
+                        out.push(out::ShapeField::Explicit(self.instantiate_default_expr(cx.file(), &default_expr, span)));
                     } else if matches!(field_ty, Ty::Optional(_)) {
-                        out.push(Expr { span, ty: field_ty, kind: ExprKind::None });
-                    } else if meant_fields.contains(&index) {
+                        out.push(out::ShapeField::Explicit(Expr { span, ty: field_ty, kind: ExprKind::None }));
+                    } else if meant_fields.contains(&index) || spread_refused || self.incomplete_shape(shape) {
                         // unmetered: at most MAX_LOOKUPS
-                        out.push(super::poisoned(span));
-                    } else if self.incomplete_shape(shape) {
-                        // A field the reader refused a line of the shape beside.
-                        out.push(super::poisoned(span));
+                        out.push(out::ShapeField::Explicit(super::poisoned(span)));
                     } else if let Some(syntax) = declared.and_then(|(syntax, _)| syntax.fields.get(index)) {
                         needs.names.push(syntax.name.text.clone());
                     }
                 }
             }
+        }
+        // Refuse zero-overlap cross-shape spreads (`src_shape != dst_shape` with 0 copied fields).
+        if let Some((spread_span, src_shape, _, _)) = &spread_source
+            && src_shape.0 != shape
+            && copied_count == 0
+            && !cross_shape_mismatch
+            && !spread_refused
+            && !self.incomplete_shape(shape)
+            && !self.incomplete_shape(src_shape.0)
+        {
+            let src_name = self
+                .shapes
+                .get(src_shape.0)
+                .map_or("", |info| info.syntax.name.text.as_str());
+            let message = format!("`{}` from `{src_name}` copies no fields into `{shape_name}`", words::SPREAD);
+            let fix = Remedy::of_form(format!(
+                "Remove the unused `{}` spread, or spread a shape that shares unoverridden matching fields with `{shape_name}`.",
+                words::SPREAD
+            ));
+            self.refuse(cx.file(), *spread_span, ids::CALL_ARGUMENTS, message, fix);
         }
         // Said only for a shape written with a mistake in its names.
         if let (Some((syntax, file)), false) = (declared, strays.is_empty() && needs.names.is_empty()) {
@@ -3096,7 +3515,15 @@ impl<'a> Checker<'a> {
             needs.missing = Some(Missing { at: span, kind: ids::CALL_ARGUMENTS, message, fix, also });
         }
         self.given_by_name(cx.file(), strays, needs);
-        Expr { span, ty: Ty::Shape(out::ShapeId(shape)), kind: ExprKind::Call(Call::Shape { shape: out::ShapeId(shape), fields: out }) }
+        Expr {
+            span,
+            ty: Ty::Shape(out::ShapeId(shape)),
+            kind: ExprKind::Call(Call::Shape {
+                shape: out::ShapeId(shape),
+                spread: spread_source.map(|(_, _, base_expr, _)| Box::new(base_expr)),
+                fields: out,
+            }),
+        }
     }
 
     /// Binds a call's arguments to what it is handed to: each in order to
@@ -3107,6 +3534,18 @@ impl<'a> Checker<'a> {
     /// parameters, to name the one left out.
     pub(super) fn arguments(&mut self, cx: &mut Cx<'a>, span: Span, callee: Callee, arguments: &[&'a syn::Argument]) -> Bound {
         let callee_name = self.callee_name(callee);
+        let mut had_spread = false;
+        for argument in self.meter.each(arguments) {
+            if let Some(spread_span) = argument.spread {
+                had_spread = true;
+                let message = format!("`{}` spread is only supported on a `shape` literal, not `{callee_name}`", words::SPREAD);
+                let fix = Remedy::of_form(format!("Remove `{}` and pass explicit arguments to `{callee_name}`.", words::SPREAD));
+                self.refuse(cx.file(), spread_span, ids::CALL_ARGUMENTS, message, fix);
+            }
+        }
+        if had_spread {
+            return Bound { arguments: Vec::new() };
+        }
         let callee_file = self.callee_declared(callee).map(|(file, _)| file);
         // `unset_customer("plan", "goal")`: several bare strings in order
         // where one list of names is expected. Check each argument once; if
@@ -4432,6 +4871,17 @@ impl<'a> Checker<'a> {
         if let Ty::Enum(enumeration) = subject.ty {
             return self.enum_cases(cx, subject, enumeration, cases, chooser, place);
         }
+        if matches!(subject.ty, Ty::Text | Ty::Number) {
+            // unmetered: the cases, walked again below and charged there
+            let all_option_patterns = !cases.is_empty()
+                && self.meter.each(cases).any(|case| matches!(case.pattern, syn::Pattern::Some(_)))
+                && self.meter.each(cases).all(|case| matches!(case.pattern, syn::Pattern::Some(_) | syn::Pattern::None));
+            if all_option_patterns {
+                let ty = subject.ty.clone();
+                return self.option_cases(cx, subject, ty, cases, chooser, place);
+            }
+            return self.open_value_cases(cx, subject, cases, chooser, place);
+        }
         let maybe = matches!(subject.ty, Ty::Optional(_));
         let ty = bare(&subject.ty).clone();
         let by_value = !maybe && !is_poison(&ty);
@@ -4510,6 +4960,180 @@ impl<'a> Checker<'a> {
             some_first: false,
             declares,
             enum_of: None,
+            open: false,
+            covered: HashSet::new(),
+        }
+    }
+
+    /// The cases of an open-value `match` on a `string` or `number` subject.
+    /// Accepts literal values (and comma-separated OR lists) of the subject's
+    /// type, canonicalizes `-0.0` to `0.0` before duplicate checking, requires
+    /// a single trailing `case _` catch-all arm, and refuses `_` before the
+    /// final arm, `_` inside an OR list, `else`, wrong-type patterns, and
+    /// duplicate literals.
+    #[inline(never)]
+    fn open_value_cases(&mut self, cx: &mut Cx<'a>, subject: Expr, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided {
+        use words::{CASE, LAMBDA, MATCH};
+        let file = cx.file();
+        let is_text = subject.ty == Ty::Text;
+        let ty = subject.ty.clone();
+        let expected_lit = if is_text { "a quoted string literal (e.g., `case \"a\"`)" } else { "a numeric literal (e.g., `case 1`)" };
+        let mut seen_text: HashMap<String, Span> = HashMap::new();
+        let mut seen_num: HashMap<u64, Span> = HashMap::new();
+        let mut patterns = Vec::new();
+        let mut refused = false;
+        let mut wildcard_seen = false;
+        let mut has_trailing_wildcard = false;
+        for held in self.meter.each(chooser.held.iter()) {
+            refused = true;
+            self.raise(super::from_reader(file, held.clone()));
+        }
+        let count = cases.len();
+        for (index, case) in self.meter.each(cases.iter().enumerate()) {
+            let is_last = index.saturating_add(1) == count;
+            let is_standalone_wildcard = matches!(case.pattern, syn::Pattern::Name(name) if name == "_");
+            let mut head_refused = false;
+            if let Some(written) = chooser.cases.get(index) {
+                let one_line = written.value.is_some() || matches!(written.lines, Some(syn::CaseLines::One(_))) || place == Place::Value;
+                let joined = match written.mark {
+                    syn::CaseMark::Lambda => one_line,
+                    syn::CaseMark::None => !one_line,
+                    syn::CaseMark::Arrow | syn::CaseMark::Colon => false,
+                };
+                if !written.word || !joined {
+                    let head = self.written_at(file, written.head).filter(|text| !text.contains('\n'));
+                    let (at, was) = match head {
+                        Some(was) => (written.head, was.to_string()),
+                        None => (case.at, written.pattern.clone()),
+                    };
+                    let (pat_text, pat_valid) = match case.pattern {
+                        syn::Pattern::Text(_) if is_text => (written.pattern.clone(), true),
+                        syn::Pattern::Number(_) if !is_text => (written.pattern.clone(), true),
+                        syn::Pattern::Name(name) if name == "_" && is_last => ("_".to_string(), true),
+                        syn::Pattern::Else if is_last => ("_".to_string(), true),
+                        syn::Pattern::Or(items) => {
+                            let valid = self.meter.each(items).all(|(_, p)| {
+                                (is_text && matches!(p, syn::Pattern::Text(_)))
+                                    || (!is_text && matches!(p, syn::Pattern::Number(_)))
+                            });
+                            (written.pattern.clone(), valid)
+                        }
+                        _ => (written.pattern.clone(), false),
+                    };
+                    let now = if one_line {
+                        format!("{CASE} {pat_text} {LAMBDA}")
+                    } else {
+                        format!("{CASE} {pat_text}")
+                    };
+                    let shown = self.show(&ty);
+                    let message = format!("a case of a `{MATCH}` on `{shown}` is written `{CASE} …`, and this one is written `{was}`");
+                    let fix = Remedy::of_form(format!("Write `{now}` in place of `{was}`."));
+                    let write = (head.is_some() && pat_valid).then(|| ids::Edit { at, text: now });
+                    self.raise(Raised { write, ..Raised::new(file, at, ids::MATCH_CASE_FORM, message, fix) });
+                    refused = true;
+                    head_refused = true;
+                }
+            }
+            if is_standalone_wildcard {
+                if wildcard_seen {
+                    refused = true;
+                    let message = format!("`_` is already handled by an earlier case in this `{MATCH}`");
+                    self.refuse(file, case.at, ids::MATCH_DUPLICATE_CASE, message, ids::MATCH_DUPLICATE_CASE.remedy());
+                } else if !is_last {
+                    refused = true;
+                    let message = format!("`{CASE} _` must be the final case of a `{MATCH}`: cases after it are unreachable");
+                    let fix = Remedy::of_form(format!("Move `{CASE} _` to the final case of this `{MATCH}`."));
+                    self.refuse(file, case.at, ids::MATCH_CASE_FORM, message, fix);
+                } else {
+                    has_trailing_wildcard = true;
+                }
+                wildcard_seen = true;
+                patterns.push(out::Pattern::Else);
+                continue;
+            }
+            let single = [(case.at, case.pattern.clone())];
+            let (is_or, items): (bool, &[(Span, syn::Pattern)]) = match case.pattern {
+                syn::Pattern::Or(items) => (true, items.as_slice()),
+                _ => (false, &single),
+            };
+            let mut arm_texts: Vec<String> = Vec::new();
+            let mut arm_nums: Vec<f64> = Vec::new();
+            for (item_span, item_pat) in self.meter.each(items) {
+                match item_pat {
+                    syn::Pattern::Text(text) if is_text => {
+                        if let Some(&first_span) = seen_text.get(text.as_str()) {
+                            refused = true;
+                            let shown = words::quoted(text).unwrap_or_else(|| text.clone());
+                            let message = format!("`{shown}` is already handled by an earlier case in this `{MATCH}`");
+                            let also = vec![Seen { file, at: first_span, note: format!("`{shown}` is first handled here") }];
+                            self.raise(Raised { also, ..Raised::new(file, *item_span, ids::MATCH_DUPLICATE_CASE, message, ids::MATCH_DUPLICATE_CASE.remedy()) });
+                        } else {
+                            seen_text.insert(text.clone(), *item_span);
+                            arm_texts.push(text.clone());
+                        }
+                    }
+                    syn::Pattern::Number(n) if !is_text => {
+                        let canon = if *n == 0.0 { 0.0 } else { *n };
+                        let bits = canon.to_bits();
+                        if let Some(&first_span) = seen_num.get(&bits) {
+                            refused = true;
+                            let message = format!("`{canon}` is already handled by an earlier case in this `{MATCH}`");
+                            let also = vec![Seen { file, at: first_span, note: format!("`{canon}` is first handled here") }];
+                            self.raise(Raised { also, ..Raised::new(file, *item_span, ids::MATCH_DUPLICATE_CASE, message, ids::MATCH_DUPLICATE_CASE.remedy()) });
+                        } else {
+                            seen_num.insert(bits, *item_span);
+                            arm_nums.push(canon);
+                        }
+                    }
+                    syn::Pattern::Name(name) if name == "_" && is_or => {
+                        refused = true;
+                        let message = format!("`_` cannot be combined with other patterns in a `{CASE}` list");
+                        let fix = Remedy::of_form(format!("Write `{CASE} _` alone as the final case of this `{MATCH}`."));
+                        self.refuse(file, *item_span, ids::MATCH_CASE_FORM, message, fix);
+                    }
+                    syn::Pattern::Else => {
+                        refused = true;
+                        if !head_refused {
+                            let message = format!("an open `{MATCH}` uses `{CASE} _` as its trailing catch-all, not `{}`", words::ELSE);
+                            let fix = Remedy::of_form(format!("Write `{CASE} _` as the final case of this `{MATCH}`."));
+                            self.refuse(file, *item_span, ids::MATCH_CASE_FORM, message, fix);
+                        }
+                    }
+                    _ => {
+                        refused = true;
+                        if !head_refused {
+                            let shown = self.show(&ty);
+                            let message = format!("a case of a `{MATCH}` on `{shown}` takes {expected_lit} or trailing `{CASE} _`");
+                            let fix = Remedy::of_form(format!("Write {expected_lit} or trailing `{CASE} _`."));
+                            self.refuse(file, *item_span, ids::MATCH_CASE_FORM, message, fix);
+                        }
+                    }
+                }
+            }
+            if is_text {
+                patterns.push(out::Pattern::Text(arm_texts));
+            } else {
+                patterns.push(out::Pattern::Number(arm_nums));
+            }
+        }
+        self.meter.charge(cases.len());
+        let declares = vec![false; cases.len()]; // unmetered: charged above
+        Decided {
+            subject,
+            patterns,
+            ty,
+            maybe: false,
+            by_value: false,
+            valid: !refused,
+            closed: has_trailing_wildcard,
+            refused,
+            none_seen: false,
+            else_seen: has_trailing_wildcard,
+            option: false,
+            some_first: false,
+            declares,
+            enum_of: None,
+            open: true,
             covered: HashSet::new(),
         }
     }
@@ -4673,6 +5297,7 @@ impl<'a> Checker<'a> {
             some_first: false,
             declares,
             enum_of: Some(enumeration),
+            open: false,
             covered,
         }
     }
@@ -4756,6 +5381,7 @@ impl<'a> Checker<'a> {
             some_first,
             declares,
             enum_of: None,
+            open: false,
             covered: HashSet::new(),
         }
     }
@@ -4933,7 +5559,11 @@ impl<'a> Checker<'a> {
         use words::MATCH;
         let shown = self.show(&decided.ty);
         let subject = if chooser.subject.is_empty() { "the value matched".to_string() } else { format!("`{}`", chooser.subject) };
-        let message = format!("a `{MATCH}` takes an `option<T>` or closed `enum<…>`, and {subject} is {} `{shown}`", super::article(&shown));
+        let message = if decided.option {
+            format!("a `{MATCH}` with `{} {}(v)` takes an `option<T>`, and {subject} is {} `{shown}`", words::CASE, words::SOME, super::article(&shown))
+        } else {
+            format!("a `{MATCH}` takes an `option<T>`, closed `enum<…>`, `string` or `number`, and {subject} is {} `{shown}`", super::article(&shown))
+        };
         // Cases that take an option apart give no comparison to write.
         if decided.option {
             self.refuse(file, decided.subject.span, ids::MATCH_SUBJECT, message, ids::MATCH_SUBJECT.remedy());
@@ -5075,6 +5705,15 @@ impl<'a> Checker<'a> {
             let missing_list = missing.join(", "); // unmetered: charged above
             let message = format!("this `{}` does not cover {missing_list}", words::MATCH);
             self.refuse(cx.file(), span, ids::MATCH_NOT_EXHAUSTIVE, message, ids::MATCH_NOT_EXHAUSTIVE.remedy());
+            return;
+        }
+        if decided.open {
+            if !decided.closed {
+                let shown = self.show(&decided.ty);
+                let message = format!("this `{}` on `{shown}` needs a trailing `{} _` case to cover all other values", words::MATCH, words::CASE);
+                let fix = Remedy::of_form(format!("Add a trailing `{} _` case as the final arm of this `{}`.", words::CASE, words::MATCH));
+                self.refuse(cx.file(), span, ids::MATCH_NOT_EXHAUSTIVE, message, fix);
+            }
             return;
         }
         if !decided.maybe || (decided.else_seen && decided.none_seen) {
@@ -5225,6 +5864,8 @@ pub(super) struct Decided {
     pub declares: Vec<bool>,
     /// When matching a closed `enum<…>`, the enum matched.
     pub enum_of: Option<out::EnumId>,
+    /// When matching an open `string` or `number` subject (requiring trailing `case _`).
+    pub open: bool,
     /// For a closed `enum<…>` match, the set indices covered across all arms.
     pub covered: HashSet<usize>,
 }
@@ -5600,7 +6241,7 @@ pub(super) fn origin(kind: &ExprKind) -> Origin {
         ExprKind::Call(call) => match call {
             // The program's own function, its result type declared.
             Call::Function { function: _, arguments: _ } => Origin::May,
-            Call::Shape { shape: _, fields: _ } => Origin::May,
+            Call::Shape { shape: _, spread: _, fields: _ } => Origin::May,
             Call::Router(RouterCall::New) => Origin::May,
             Call::Router(RouterCall::Change { change: _, router: _, place: _ }) => Origin::May,
             Call::Router(RouterCall::Top { router: _ }) => Origin::May,
@@ -5626,12 +6267,28 @@ pub(super) fn origin(kind: &ExprKind) -> Origin {
             Call::BuiltinParseNumber(_) => Origin::Never,
             Call::BuiltinMap { list: _, item_id: _, body: _ } => Origin::May,
             Call::BuiltinFilter { list: _, item_id: _, body: _ } => Origin::May,
+            Call::BuiltinFind { list: _, item_id: _, body: _ } => Origin::May,
+            Call::BuiltinAny { list: _, item_id: _, body: _ } => Origin::Never,
+            Call::BuiltinAll { list: _, item_id: _, body: _ } => Origin::Never,
+            Call::BuiltinCount { list: _, item_id: _, body: _ } => Origin::Never,
+            Call::BuiltinContains { list: _, value: _ } => Origin::Never,
+            Call::BuiltinRemove { list: _, value: _ } => Origin::May,
             Call::BuiltinRound { value: _, digits: _ } => Origin::Never,
             Call::BuiltinSum { list: _, field: _ } => Origin::Never,
             Call::BuiltinSortBy { list: _, field: _, desc: _ } => Origin::May,
         },
         // Refused already: it stands for nothing, and is not refused twice.
         ExprKind::Refused => Origin::May,
+    }
+}
+
+/// Whether `ty` is or holds a `Ty::Action` (non-comparable).
+fn holds_action(ty: &Ty) -> bool {
+    match ty {
+        Ty::Action(_) => true,
+        Ty::Optional(inner) | Ty::List(inner) => holds_action(inner),
+        Ty::Map { value, .. } => holds_action(value),
+        _ => false,
     }
 }
 

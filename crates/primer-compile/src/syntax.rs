@@ -2479,11 +2479,13 @@ impl Made {
     }
 }
 
-/// `(value, name=value)` after a call or a route's component.
+/// `(value, name=value, ..base)` after a call or a route's component.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Argument {
     pub span: Span,
     pub name: Option<Name>,
+    /// When written `..base`, the span of the leading `..` spread mark.
+    pub spread: Option<Span>,
     /// Where the value's text starts, its brackets among it: `(1 + 2)`
     /// starts at `(`, where its expression's span starts at `1`.
     pub value_at: Pos,

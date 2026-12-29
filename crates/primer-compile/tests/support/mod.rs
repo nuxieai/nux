@@ -1338,7 +1338,12 @@ impl Walk<'_> {
                 self.expr(at, value);
                 for Case { span: _, pattern, value, declares: _ } in cases {
                     match pattern {
-                        Pattern::None | Pattern::NotGiven | Pattern::Else | Pattern::Enum { .. } => {}
+                        Pattern::None
+                        | Pattern::NotGiven
+                        | Pattern::Else
+                        | Pattern::Enum { .. }
+                        | Pattern::Text(_)
+                        | Pattern::Number(_) => {}
                     }
                     self.expr(at, value);
                 }
@@ -1349,9 +1354,14 @@ impl Walk<'_> {
     /// A call, of type `ty`.
     fn call(&mut self, at: &str, call: &Call, ty: &Ty) {
         match call {
-            Call::Shape { shape: _, fields } => {
+            Call::Shape { shape: _, spread, fields } => {
+                if let Some(base) = spread.as_deref() {
+                    self.expr(at, base);
+                }
                 for field in fields {
-                    self.expr(at, field);
+                    if let primer_compile::checked::ShapeField::Explicit(expr) = field {
+                        self.expr(at, expr);
+                    }
                 }
             }
             Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_) | Call::Env(_) => {}
@@ -1366,9 +1376,18 @@ impl Walk<'_> {
                 self.expr(at, text);
                 self.expr(at, width);
             }
-            Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
+            Call::BuiltinMap { list, body, .. }
+            | Call::BuiltinFilter { list, body, .. }
+            | Call::BuiltinFind { list, body, .. }
+            | Call::BuiltinAny { list, body, .. }
+            | Call::BuiltinAll { list, body, .. }
+            | Call::BuiltinCount { list, body, .. } => {
                 self.expr(at, list);
                 self.expr(at, body);
+            }
+            Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                self.expr(at, list);
+                self.expr(at, value);
             }
             Call::Router(router) => match router {
                 RouterCall::New => {}
@@ -1516,7 +1535,12 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
                     }
                     left.extend(arguments.iter().map(|argument| &argument.value));
                 }
-                Call::Shape { shape: _, fields } => left.extend(fields),
+                Call::Shape { shape: _, spread, fields } => {
+                    if let Some(base) = spread.as_deref() {
+                        left.push(base);
+                    }
+                    left.extend(fields.iter().filter_map(primer_compile::checked::ShapeField::explicit));
+                }
                 Call::Valid { shape: _, of }
                 | Call::Problem { shape: _, field: _, of }
                 | Call::BuiltinLength(of)
@@ -1530,9 +1554,18 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
                     left.push(text);
                     left.push(width);
                 }
-                Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
+                Call::BuiltinMap { list, body, .. }
+                | Call::BuiltinFilter { list, body, .. }
+                | Call::BuiltinFind { list, body, .. }
+                | Call::BuiltinAny { list, body, .. }
+                | Call::BuiltinAll { list, body, .. }
+                | Call::BuiltinCount { list, body, .. } => {
                     left.push(list);
                     left.push(body);
+                }
+                Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                    left.push(list);
+                    left.push(value);
                 }
                 Call::Router(RouterCall::Path { values, .. }) => left.extend(values),
                 // A router is a value handed on: a call on one reads what
@@ -1564,7 +1597,7 @@ fn chooses_by_value(case: &Case) -> bool {
     match &case.pattern {
         Pattern::None | Pattern::NotGiven => false,
         Pattern::Else => case.declares.is_none_or(|id| !reads_case_name(&case.value, id)),
-        Pattern::Enum { .. } => true,
+        Pattern::Enum { .. } | Pattern::Text(_) | Pattern::Number(_) => true,
     }
 }
 
@@ -1831,13 +1864,19 @@ impl Shower<'_> {
                 let names: Vec<String> = declared.parameters.iter().map(|p| p.name.text.clone()).collect();
                 format!("fn:{}({})", declared.name.text, self.arguments(&names, arguments))
             }
-            ExprKind::Call(Call::Shape { shape, fields }) => {
+            ExprKind::Call(Call::Shape { shape, spread, fields }) => {
                 let declared = &self.program.shapes[shape.0];
+                let base_shown = spread.as_deref().map(|b| self.expr(b));
                 let shown: Vec<String> = declared
                     .fields
                     .iter()
                     .zip(fields)
-                    .map(|(field, value)| format!("{}={}", field.name.text, self.expr(value)))
+                    .map(|(field, value)| match value {
+                        primer_compile::checked::ShapeField::Explicit(expr) => format!("{}={}", field.name.text, self.expr(expr)),
+                        primer_compile::checked::ShapeField::Copied { field_name, .. } => {
+                            format!("{}={}.{field_name}", field.name.text, base_shown.as_deref().unwrap_or("?"))
+                        }
+                    })
                     .collect();
                 format!("{}({})", declared.name.text, shown.join(", "))
             }
@@ -1856,6 +1895,12 @@ impl Shower<'_> {
             ExprKind::Call(Call::BuiltinParseNumber(of)) => format!("parse_number({})", self.expr(of)),
             ExprKind::Call(Call::BuiltinMap { list, body, .. }) => format!("map({}, {})", self.expr(list), self.expr(body)),
             ExprKind::Call(Call::BuiltinFilter { list, body, .. }) => format!("filter({}, {})", self.expr(list), self.expr(body)),
+            ExprKind::Call(Call::BuiltinFind { list, body, .. }) => format!("find({}, {})", self.expr(list), self.expr(body)),
+            ExprKind::Call(Call::BuiltinAny { list, body, .. }) => format!("any({}, {})", self.expr(list), self.expr(body)),
+            ExprKind::Call(Call::BuiltinAll { list, body, .. }) => format!("all({}, {})", self.expr(list), self.expr(body)),
+            ExprKind::Call(Call::BuiltinCount { list, body, .. }) => format!("count({}, {})", self.expr(list), self.expr(body)),
+            ExprKind::Call(Call::BuiltinContains { list, value }) => format!("contains({}, {})", self.expr(list), self.expr(value)),
+            ExprKind::Call(Call::BuiltinRemove { list, value }) => format!("remove({}, {})", self.expr(list), self.expr(value)),
             ExprKind::Call(Call::BuiltinRound { value, digits }) => format!("round({}, {digits:?})", self.expr(value)),
             ExprKind::Call(Call::BuiltinSum { list, field }) => format!("sum({}, {field:?})", self.expr(list)),
             ExprKind::Call(Call::BuiltinSortBy { list, field, desc }) => format!("sort_by({}, {field:?}, {desc})", self.expr(list)),
@@ -1905,6 +1950,8 @@ impl Shower<'_> {
                 let members = self.program.members(*of);
                 values.iter().map(|v| format!("{:?}", members.get(*v).map(String::as_str).unwrap_or("?"))).collect::<Vec<_>>().join(", ")
             }
+            Pattern::Text(values) => values.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(", "),
+            Pattern::Number(values) => values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "),
         }
     }
 }

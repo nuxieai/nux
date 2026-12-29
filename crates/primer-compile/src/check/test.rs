@@ -1888,7 +1888,12 @@ impl<'a> Checker<'a> {
                     pending.extend(self.meter.each(cases).map(|case| &case.value));
                 }
                 ExprKind::Call(Call::Function { arguments, .. }) => pending.extend(self.meter.each(arguments).map(|argument| &argument.value)),
-                ExprKind::Call(Call::Shape { fields, .. }) => pending.extend(self.meter.each(fields)),
+                ExprKind::Call(Call::Shape { spread, fields, .. }) => {
+                    if let Some(base) = spread.as_deref() {
+                        pending.push(base);
+                    }
+                    pending.extend(self.meter.each(fields).filter_map(crate::checked::ShapeField::explicit));
+                }
                 ExprKind::Call(
                     Call::Since(of)
                     | Call::Valid { of, .. }
@@ -1905,9 +1910,20 @@ impl<'a> Checker<'a> {
                     pending.push(text);
                     pending.push(width);
                 }
-                ExprKind::Call(Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. }) => {
+                ExprKind::Call(
+                    Call::BuiltinMap { list, body, .. }
+                    | Call::BuiltinFilter { list, body, .. }
+                    | Call::BuiltinFind { list, body, .. }
+                    | Call::BuiltinAny { list, body, .. }
+                    | Call::BuiltinAll { list, body, .. }
+                    | Call::BuiltinCount { list, body, .. },
+                ) => {
                     pending.push(list);
                     pending.push(body);
+                }
+                ExprKind::Call(Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value }) => {
+                    pending.push(list);
+                    pending.push(value);
                 }
                 ExprKind::Call(
                     Call::Pending(_)
@@ -4484,13 +4500,27 @@ impl<'a> Checker<'a> {
                 AsWritten::Case(case.clone())
             }
             ExprKind::List(items) => AsWritten::List(self.meter.each(items).map(|item| self.written_of(item)).collect::<Option<Vec<_>>>()?),
-            ExprKind::Call(Call::Shape { shape, fields }) => {
+            ExprKind::Call(Call::Shape { shape, spread, fields }) => {
                 let info = self.shapes.get(shape.0)?;
+                let base_fields = match spread {
+                    Some(base) => match self.written_of(*base)? {
+                        AsWritten::Fields(base_fields) => Some(base_fields),
+                        _ => return None,
+                    },
+                    None => None,
+                };
                 let mut out = Vec::new();
                 for (field, value) in self.meter.each(info.fields.iter().zip(fields)) {
                     // Each name copied once for the step.
                     self.meter.charge(field.name.text.len());
-                    out.push((field.name.text.clone(), self.written_of(value)?));
+                    let written = match value {
+                        crate::checked::ShapeField::Explicit(expr) => self.written_of(expr)?,
+                        crate::checked::ShapeField::Copied { src_index, .. } => {
+                            let (_, copied) = base_fields.as_ref()?.get(src_index)?;
+                            copied.clone()
+                        }
+                    };
+                    out.push((field.name.text.clone(), written));
                 }
                 AsWritten::Fields(out)
             }

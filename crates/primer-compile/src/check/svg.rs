@@ -2824,7 +2824,7 @@ impl<'a> Checker<'a> {
             syn::ExprKind::Call { name, arguments } if matches!(name.text.as_str(), "rgb" | "rgba" | "hsl" | "hsla") => {
                 let mut written = Vec::new();
                 for argument in self.meter.each(arguments) {
-                    if argument.name.is_some() {
+                    if argument.name.is_some() || argument.spread.is_some() {
                         return Err(Bad::Runs);
                     }
                     // A signed number or percent is written out too, as a

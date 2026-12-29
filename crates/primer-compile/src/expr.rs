@@ -1671,8 +1671,15 @@ impl Cursor {
             } else {
                 None
             };
+            let spread = if self.is_mark(words::SPREAD) {
+                let spread_start = self.here();
+                self.advance();
+                Some(self.since(spread_start))
+            } else {
+                None
+            };
             let value_at = self.here();
-            let value = if matches!(self.peek(0), Some(Token::Name(_))) && self.mark_at(1, words::LAMBDA) {
+            let value = if spread.is_none() && matches!(self.peek(0), Some(Token::Name(_))) && self.mark_at(1, words::LAMBDA) {
                 let lambda_start = self.here();
                 let receives = self.name("a name")?;
                 self.expect(words::LAMBDA)?;
@@ -1683,7 +1690,7 @@ impl Cursor {
                 self.tall_expression()?
             };
             heights.push(value.height);
-            arguments.push(Argument { span: self.since(start), name, value_at, value: value.value });
+            arguments.push(Argument { span: self.since(start), name, spread, value_at, value: value.value });
         }
         Ok((arguments, heights))
     }

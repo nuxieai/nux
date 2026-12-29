@@ -478,6 +478,9 @@ impl<'a> Checker<'a> {
     /// `valid(<value>)`: whether a value of a shape with rules passes
     /// them.
     pub(super) fn valid(&mut self, cx: &mut Cx<'a>, span: Span, arguments: &'a [syn::Argument]) -> Expr {
+        if self.refuse_spread_arguments(cx.file(), arguments, &format!("`{}`", words::VALID)) {
+            return super::poisoned(span);
+        }
         let general = format!(
             "`{}` takes one value of a shape, such as `{}(intake)` where `{} intake: Intake`.",
             words::VALID,
@@ -545,6 +548,9 @@ impl<'a> Checker<'a> {
     /// `problem(<value>.<field>)`: the first rule a field's value breaks,
     /// or `none`.
     pub(super) fn problem(&mut self, cx: &mut Cx<'a>, span: Span, arguments: &'a [syn::Argument]) -> Expr {
+        if self.refuse_spread_arguments(cx.file(), arguments, &format!("`{}`", words::PROBLEM)) {
+            return super::poisoned(span);
+        }
         let general = format!("`{}` takes one field of a shape value, such as `{}(intake.email)`.", words::PROBLEM, words::PROBLEM);
         let [only] = arguments else { return self.refuse_read(cx, span, ids::PROBLEM_ARGUMENT, general) };
         if only.name.is_some() {

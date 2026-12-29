@@ -2292,7 +2292,7 @@ impl<'a> Extractor<'a> {
                     );
                     self.collect_expr_resource_needs(comp_id, prop_env, subject, &mut acc.needs);
                     for case in cases {
-                        let pat = self.norm_pattern(&case.pattern);
+                        let pat = self.norm_pattern(&subject.ty, &case.pattern);
                         branch_path.push(format!("match({fp}=={pat})"));
                         acc.guards.insert(branch_path.join(" & "));
                         let mut case_locals = locals.clone();
@@ -2783,7 +2783,7 @@ impl<'a> Extractor<'a> {
                         &mut acc.needs,
                     );
                     for case in cases {
-                        let pat = self.norm_pattern(&case.pattern);
+                        let pat = self.norm_pattern(&subject.ty, &case.pattern);
                         branch_path.push(format!("match({fp}=={pat})"));
                         acc.guards.insert(branch_path.join(" & "));
                         let mut case_locals = step_locals.clone();
@@ -3548,7 +3548,7 @@ impl<'a> Extractor<'a> {
                 let subj_fp =
                     self.norm_action_expr(comp_id, prop_env, bound_params, locals, value);
                 for case in cases {
-                    let pat = self.norm_pattern(&case.pattern);
+                    let pat = self.norm_pattern(&value.ty, &case.pattern);
                     let mut case_path = branch_path.to_vec();
                     case_path.push(format!("match({subj_fp}=={pat})"));
                     self.collect_nav_ops(
@@ -4035,7 +4035,7 @@ impl<'a> Extractor<'a> {
                 let arms: Vec<String> = cases
                     .iter()
                     .map(|c| {
-                        let pat = self.norm_pattern(&c.pattern);
+                        let pat = self.norm_pattern(&value.ty, &c.pattern);
                         let val = self.norm_expr_inner(
                             comp_id,
                             prop_env,
@@ -4130,11 +4130,24 @@ impl<'a> Extractor<'a> {
                     format!("fn:{}({})", decl.name.text, arg_vals.join(","))
                 }
             }
-            Call::Shape { shape, fields } => {
+            Call::Shape { shape, spread, fields } => {
                 let s = self.checked.shapes.get(shape.0);
                 let name = s.map_or("?", |sh| sh.name.text.as_str());
+                let base_norm = spread.as_deref().map(|base| {
+                    self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        base,
+                        depth.saturating_add(1),
+                        visited,
+                    )
+                });
                 // Canonicalize shape fields sorted by field name so declaration
-                // reordering does not create spurious diffs.
+                // reordering does not create spurious diffs, and expand copied
+                // spread fields to `<base>.<field>` so explicit field copies
+                // and `..base` normalize identically.
                 let mut pairs: Vec<(String, String)> = fields
                     .iter()
                     .enumerate()
@@ -4142,15 +4155,21 @@ impl<'a> Extractor<'a> {
                         let fname = s
                             .and_then(|sh| sh.fields.get(idx))
                             .map_or_else(|| format!("${idx}"), |fd| fd.name.text.clone());
-                        let fval = self.norm_expr_inner(
-                            comp_id,
-                            prop_env,
-                            bound_params,
-                            locals,
-                            f,
-                            depth,
-                            visited,
-                        );
+                        let fval = match f {
+                            crate::checked::ShapeField::Explicit(expr) => self.norm_expr_inner(
+                                comp_id,
+                                prop_env,
+                                bound_params,
+                                locals,
+                                expr,
+                                depth,
+                                visited,
+                            ),
+                            crate::checked::ShapeField::Copied { field_name, .. } => {
+                                let base = base_norm.as_deref().unwrap_or("?");
+                                format!("{base}.{field_name}")
+                            }
+                        };
                         (fname, fval)
                     })
                     .collect();
@@ -4333,6 +4352,36 @@ impl<'a> Extractor<'a> {
                 "filter({},{})",
                 self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
                 self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited)
+            ),
+            Call::BuiltinFind { list, body, .. } => format!(
+                "find({},{})",
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited)
+            ),
+            Call::BuiltinAny { list, body, .. } => format!(
+                "any({},{})",
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited)
+            ),
+            Call::BuiltinAll { list, body, .. } => format!(
+                "all({},{})",
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited)
+            ),
+            Call::BuiltinCount { list, body, .. } => format!(
+                "count({},{})",
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited)
+            ),
+            Call::BuiltinContains { list, value } => format!(
+                "contains({},{})",
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, value, depth, visited)
+            ),
+            Call::BuiltinRemove { list, value } => format!(
+                "remove({},{})",
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, value, depth, visited)
             ),
             Call::BuiltinRound { value, digits } => format!(
                 "round({},{digits:?})",
@@ -4598,7 +4647,7 @@ impl<'a> Extractor<'a> {
                 mix(hash, b"MATCH:");
                 self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
                 for case in cases {
-                    mix_str(hash, b"ARM:", &self.norm_pattern(&case.pattern));
+                    mix_str(hash, b"ARM:", &self.norm_pattern(&value.ty, &case.pattern));
                     self.hash_expr(comp_id, prop_env, bound_params, locals, &case.value, visited, hash);
                 }
             }
@@ -4649,7 +4698,7 @@ impl<'a> Extractor<'a> {
                         }
                     }
                 }
-                Call::Shape { shape, fields } => {
+                Call::Shape { shape, spread, fields } => {
                     let s = self.checked.shapes.get(shape.0);
                     mix_str(hash, b"SHAPE:", s.map_or("?", |sh| sh.name.text.as_str()));
                     let mut pairs: Vec<(String, u64)> = fields
@@ -4660,7 +4709,18 @@ impl<'a> Extractor<'a> {
                                 .and_then(|sh| sh.fields.get(idx))
                                 .map_or_else(|| format!("${idx}"), |fd| fd.name.text.clone());
                             let mut fh = 0xcbf2_9ce4_8422_2325_u64;
-                            self.hash_expr(comp_id, prop_env, bound_params, locals, f, visited, &mut fh);
+                            match f {
+                                crate::checked::ShapeField::Explicit(expr) => {
+                                    self.hash_expr(comp_id, prop_env, bound_params, locals, expr, visited, &mut fh);
+                                }
+                                crate::checked::ShapeField::Copied { field_name, .. } => {
+                                    mix(&mut fh, b"FLD:");
+                                    if let Some(base) = spread.as_deref() {
+                                        self.hash_expr(comp_id, prop_env, bound_params, locals, base, visited, &mut fh);
+                                    }
+                                    mix_str(&mut fh, b".", field_name);
+                                }
+                            }
                             (fname, fh)
                         })
                         .collect();
@@ -4789,6 +4849,42 @@ impl<'a> Extractor<'a> {
                     mix(hash, b",");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
                 }
+                Call::BuiltinFind { list, body, .. } => {
+                    mix(hash, b"FIND:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                    mix(hash, b",");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                }
+                Call::BuiltinAny { list, body, .. } => {
+                    mix(hash, b"ANY:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                    mix(hash, b",");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                }
+                Call::BuiltinAll { list, body, .. } => {
+                    mix(hash, b"ALL:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                    mix(hash, b",");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                }
+                Call::BuiltinCount { list, body, .. } => {
+                    mix(hash, b"CNT:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                    mix(hash, b",");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                }
+                Call::BuiltinContains { list, value } => {
+                    mix(hash, b"CONTAINS:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                    mix(hash, b",");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
+                }
+                Call::BuiltinRemove { list, value } => {
+                    mix(hash, b"REMOVE:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                    mix(hash, b",");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
+                }
                 Call::BuiltinRound { value, digits } => {
                     mix_str(hash, b"RND:", &format!("{digits:?}"));
                     self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
@@ -4806,10 +4902,16 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    fn norm_pattern(&self, pattern: &Pattern) -> String {
+    fn norm_pattern(&self, subject_ty: &Ty, pattern: &Pattern) -> String {
         match pattern {
             Pattern::None | Pattern::NotGiven => "none".to_owned(),
-            Pattern::Else => "some".to_owned(),
+            Pattern::Else => {
+                if matches!(subject_ty, Ty::Optional(_)) {
+                    "some".to_owned()
+                } else {
+                    "_".to_owned()
+                }
+            }
             Pattern::Enum { of, values } => {
                 let members = self.checked.members(*of);
                 let mut names: Vec<&str> = values
@@ -4818,6 +4920,22 @@ impl<'a> Extractor<'a> {
                     .collect();
                 names.sort_unstable();
                 names.join("|")
+            }
+            Pattern::Text(values) => {
+                let mut parts: Vec<String> = values.iter().map(|s| format!("{s:?}")).collect();
+                parts.sort_unstable();
+                parts.join("|")
+            }
+            Pattern::Number(values) => {
+                let mut nums: Vec<f64> = values
+                    .iter()
+                    .map(|&v| if v == 0.0 { 0.0 } else { v })
+                    .collect();
+                nums.sort_by(f64::total_cmp);
+                nums.into_iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("|")
             }
         }
     }

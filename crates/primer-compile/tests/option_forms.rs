@@ -3796,5 +3796,704 @@ component App
         3,
         "expected exactly 3 redundant some() calls (state opt, S(x=...), map body), got: {:#?}",
         collected.redundant_somes
+#[test]
+fn wave_a1_collections_runtime_non_shadowing_and_refusals() {
+    // 1. Runtime execution of all 6 bounded collection builtins (`find`, `any`, `all`, `count`,
+    //    `contains`, `remove`) including `option<T>[]` flattening, vacuous `all([])`, empty
+    //    lists, duplicate removal preserving order, typed option lifting in `contains`/`remove`,
+    //    and non-shadowing alongside `state count`, `derive all`, `action remove`.
+    let src = r#"shape Item
+  id: string
+  active: boolean
+  score: number
+
+fn target_val(x: number): number = x + 1
+
+component App
+  state count = 99
+  state items: Item[] = [
+    Item(id="a", active=false, score=10),
+    Item(id="b", active=true, score=20),
+    Item(id="c", active=true, score=30)
+  ]
+  state empty_items: Item[] = []
+  state nums: number[] = [1, 2, 2, 3, 2]
+  state opt_words: option<string>[] = [none, some("beta"), some("gamma")]
+  state opt_only_none: option<string>[] = [none, none]
+  derive all = false
+
+  derive found_id = match find(items, i => i.active) { case some(i) => i.id, case none => "none" }
+  derive found_none = match find(items, i => i.score > 100) { case some(i) => i.id, case none => "missing" }
+  derive found_flat = find(opt_words, w => w != none) ?? "empty"
+  derive found_flat_none = find(opt_only_none, w => w != none) ?? "empty"
+  derive found_empty = match find(empty_items, i => i.active) { case some(i) => i.id, case none => "empty" }
+
+  derive has_active = any(items, i => i.active)
+  derive has_huge = any(items, i => i.score > 100)
+  derive has_empty = any(empty_items, i => i.active)
+
+  derive all_pos = all(items, i => i.score > 0)
+  derive all_active = all(items, i => i.active)
+  derive all_empty = all(empty_items, i => i.active)
+
+  derive active_count = count(items, i => i.active)
+  derive huge_count = count(items, i => i.score > 100)
+  derive empty_count = count(empty_items, i => i.active)
+
+  derive has_two = contains(nums, target_val(1))
+  derive has_nine = contains(nums, 9)
+  derive empty_contains = contains([], 1 + 2)
+  derive opt_contains_plain = contains(opt_words, "beta")
+  derive opt_contains_missing = contains(opt_words, "delta")
+  derive opt_contains_none = contains(opt_words, none)
+
+  derive removed_twos = remove(nums, target_val(1))
+  derive removed_absent = remove(nums, 99)
+  derive removed_empty = remove([], 1)
+
+  action remove
+    count = count + 1
+"#;
+    let plan = compile(&[("main.pr", src)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("collections runtime failed:\n{r:#?}"));
+    // Zero PRMP bump: PLAN_FORMAT_VERSION MUST stay 42.
+    let bytes = encode_plan(plan.tables()).expect("encode plan");
+    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 42);
+    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 42);
+
+    // Verify `contains(nums, target_val(1))` evaluates `target_val(1)` ONCE into a local (`SetLocal`)
+    // before entering `Instr::Filter`.
+    let has_two_id = plan_derive(&plan, "has_two");
+    let has_two_body = plan.tables().derives[has_two_id.0 as usize].body;
+    let slice = &plan.tables().code[has_two_body.start as usize..(has_two_body.start + has_two_body.len) as usize];
+    let set_local_pos = slice.iter().position(|i| matches!(i, Instr::SetLocal(_)));
+    let filter_pos = slice.iter().position(|i| matches!(i, Instr::Filter { .. }));
+    assert!(
+        set_local_pos.is_some() && filter_pos.is_some() && set_local_pos < filter_pos,
+        "expected SetLocal before Filter for single-eval `contains` value: {slice:?}"
+    );
+
+    let state = State::new(&plan).expect("state init");
+    assert_eq!(state.derive(plan_derive(&plan, "found_id")), Some(&Value::text("b")));
+    assert_eq!(state.derive(plan_derive(&plan, "found_none")), Some(&Value::text("missing")));
+    assert_eq!(state.derive(plan_derive(&plan, "found_flat")), Some(&Value::text("beta")));
+    assert_eq!(state.derive(plan_derive(&plan, "found_flat_none")), Some(&Value::text("empty")));
+    assert_eq!(state.derive(plan_derive(&plan, "found_empty")), Some(&Value::text("empty")));
+
+    assert_eq!(state.derive(plan_derive(&plan, "has_active")), Some(&Value::Bool(true)));
+    assert_eq!(state.derive(plan_derive(&plan, "has_huge")), Some(&Value::Bool(false)));
+    assert_eq!(state.derive(plan_derive(&plan, "has_empty")), Some(&Value::Bool(false)));
+
+    assert_eq!(state.derive(plan_derive(&plan, "all_pos")), Some(&Value::Bool(true)));
+    assert_eq!(state.derive(plan_derive(&plan, "all_active")), Some(&Value::Bool(false)));
+    assert_eq!(state.derive(plan_derive(&plan, "all_empty")), Some(&Value::Bool(true)));
+
+    assert_eq!(state.derive(plan_derive(&plan, "active_count")), Some(&Value::number(2.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "huge_count")), Some(&Value::number(0.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "empty_count")), Some(&Value::number(0.0).unwrap()));
+
+    assert_eq!(state.derive(plan_derive(&plan, "has_two")), Some(&Value::Bool(true)));
+    assert_eq!(state.derive(plan_derive(&plan, "has_nine")), Some(&Value::Bool(false)));
+    assert_eq!(state.derive(plan_derive(&plan, "empty_contains")), Some(&Value::Bool(false)));
+    assert_eq!(state.derive(plan_derive(&plan, "opt_contains_plain")), Some(&Value::Bool(true)));
+    assert_eq!(state.derive(plan_derive(&plan, "opt_contains_missing")), Some(&Value::Bool(false)));
+    assert_eq!(state.derive(plan_derive(&plan, "opt_contains_none")), Some(&Value::Bool(true)));
+
+    assert_eq!(
+        state.derive(plan_derive(&plan, "removed_twos")),
+        Some(&Value::List(vec![Value::number(1.0).unwrap(), Value::number(3.0).unwrap()]))
+    );
+    assert_eq!(
+        state.derive(plan_derive(&plan, "removed_absent")),
+        Some(&Value::List(vec![
+            Value::number(1.0).unwrap(),
+            Value::number(2.0).unwrap(),
+            Value::number(2.0).unwrap(),
+            Value::number(3.0).unwrap(),
+            Value::number(2.0).unwrap(),
+        ]))
+    );
+    assert_eq!(state.derive(plan_derive(&plan, "removed_empty")), Some(&Value::List(vec![])));
+
+    // 2. Shadowing precedence: user `fn find`, `shape All`, and `use count from "nuxie/person"`
+    //    keep full precedence over the collection builtins.
+    let shadowed_person = r#"use count from "nuxie/person"
+
+component App
+  resource bought = count(event="purchased")
+  derive total = bought + 1
+"#;
+    let _ = compile_with_server(&[("main.pr", shadowed_person)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("shadowed nuxie/person::count failed:\n{r:#?}"));
+
+    let shadowed_user = r#"fn find(x: number): number = x * 10
+shape All
+  v: number
+
+component App
+  derive f = find(4)
+  derive s = All(v=f).v
+"#;
+    let shadowed_plan = compile(&[("main.pr", shadowed_user)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("shadowed user fn/shape failed:\n{r:#?}"));
+    let shadowed_state = State::new(&shadowed_plan).expect("shadowed state");
+    assert_eq!(shadowed_state.derive(plan_derive(&shadowed_plan, "f")), Some(&Value::number(40.0).unwrap()));
+    assert_eq!(shadowed_state.derive(plan_derive(&shadowed_plan, "s")), Some(&Value::number(40.0).unwrap()));
+
+    // 3. Refusals: `option<T[]>` -> `optional.unguarded`, non-list -> `type.mismatch`,
+    //    `contains(str_list, opt_str)` -> `optional.unguarded`, enum typo -> `enum.not_member`,
+    //    non-comparable element types (`Entry` / `Router` / `Action`).
+    let opt_list = r#"component App
+  state xs: option<number[]> = none
+  derive d = any(xs, x => x > 0)
+"#;
+    let r = support::refused(&[("main.pr", opt_list)], "main");
+    assert!(r.iter().any(|e| e.id == "optional.unguarded"), "expected optional.unguarded: {r:#?}");
+
+    let non_list = r#"component App
+  state n = 42
+  derive d = count(n, x => x > 0)
+"#;
+    let r = support::refused(&[("main.pr", non_list)], "main");
+    assert!(r.iter().any(|e| e.id == "type.mismatch"), "expected type.mismatch: {r:#?}");
+
+    let opt_val_in_plain_list = r#"component App
+  state xs: string[] = ["a"]
+  state v: option<string> = some("a")
+  derive d = contains(xs, v)
+"#;
+    let r = support::refused(&[("main.pr", opt_val_in_plain_list)], "main");
+    assert!(r.iter().any(|e| e.id == "optional.unguarded"), "expected optional.unguarded: {r:#?}");
+
+    let enum_typo = r#"type Status = enum<"active", "paused">
+component App
+  state xs: Status[] = ["active"]
+  derive d = contains(xs, "actve")
+"#;
+    let r = support::refused(&[("main.pr", enum_typo)], "main");
+    assert!(r.iter().any(|e| e.id == "enum.not_member"), "expected enum.not_member: {r:#?}");
+
+    let entry_list = r#"routes nav
+  home "/"
+component App
+  derive bad = match top(nav) { case some(e) => contains([e], e), case none => false }
+  view
+    for e in stack(nav) key=e.id
+      text "hi"
+"#;
+    let r = support::refused(&[("main.pr", entry_list)], "main");
+    assert!(r.iter().any(|e| e.id == "entry.compared"), "expected entry.compared: {r:#?}");
+}
+
+#[test]
+fn wave_a1_open_value_match_all_sites_runtime_and_refusals() {
+    // 1. All 5 sites compile and execute accurately:
+    //    inline braced expr, block expr, action step (with empty no-op arm), server step, view,
+    //    plus negative numbers and `-0.0` matching `0.0`.
+    let src = r#"routes nav
+  home "/"
+
+shape CodeResult
+  value: string
+
+send notify(msg: string)  needs server
+
+send handle_code(code: number): CodeResult  needs server
+  match code
+    case 0
+    case 404, 410
+      notify(msg="gone")
+    case _
+      notify(msg="other")
+  CodeResult(value=match code { case -1, -2 => "neg", case 0 => "zero", case _ => "pos" })
+
+component App
+  state tier: string = "enterprise"
+  state code: number = -0.0
+  state log: string = ""
+
+  derive inline_str = match tier { case "free", "trial" => "starter", case "pro", "enterprise" => "paid", case _ => "unknown" }
+  derive block_num =
+    match code
+      case -1, -2 => "negative"
+      case 0 => "zero"
+      case 200 => "ok"
+      case _ => "other"
+
+  action classify(next_code: number, next_tier: string)
+    code = next_code
+    tier = next_tier
+    match next_code
+      case 0
+      case 404, 500
+        log = "err"
+      case _
+        log = "ok"
+
+  view
+    for e in stack(nav) key=e.id
+      Screen(tier=tier, code=code)
+
+component Screen
+  props
+    tier: string
+    code: number
+  view
+    column
+      match tier
+        case "free", "trial" => text "Starter"
+        case "pro", "enterprise" => text "Paid"
+        case _ => text "Unknown"
+      match code
+        case 0 => text "Zero"
+        case -1 => text "NegOne"
+        case _ => text "Other"
+"#;
+    let (plan, server_plan, _) = compile_with_server(&[("main.pr", src)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("open-value match all sites failed:\n{r:#?}"));
+    assert!(server_plan.is_some(), "expected server plan for server step open-value match");
+    let mut state = State::new(&plan).expect("state init");
+    assert_eq!(state.derive(plan_derive(&plan, "inline_str")), Some(&Value::text("paid")));
+    assert_eq!(state.derive(plan_derive(&plan, "block_num")), Some(&Value::text("zero")));
+
+    // Run `classify(404, "custom")`: updates `log` to "err", `inline_str` to "unknown", `block_num` to "other".
+    let classify_id = plan
+        .tables()
+        .actions
+        .iter()
+        .enumerate()
+        .find_map(|(i, a)| (plan.tables().string(a.name) == Some("classify")).then_some(ActionId(u32::try_from(i).unwrap())))
+        .expect("classify action");
+    let _ = run_action(&plan, &mut state, classify_id, vec![Value::number(404.0).unwrap(), Value::text("custom")]).expect("run classify 404");
+    assert_eq!(state.derive(plan_derive(&plan, "inline_str")), Some(&Value::text("unknown")));
+    assert_eq!(state.derive(plan_derive(&plan, "block_num")), Some(&Value::text("other")));
+    let log_slot = plan
+        .tables()
+        .slots
+        .iter()
+        .enumerate()
+        .find_map(|(i, s)| (plan.tables().string(s.name) == Some("log")).then_some(SlotId(u32::try_from(i).unwrap())))
+        .expect("log slot");
+    assert_eq!(state.slot(log_slot), Some(&Value::text("err")));
+
+    // Run `classify(0, "trial")`: empty no-op `case 0` leaves `log` unchanged at "err"!
+    let _ = run_action(&plan, &mut state, classify_id, vec![Value::number(0.0).unwrap(), Value::text("trial")]).expect("run classify 0");
+    assert_eq!(state.slot(log_slot), Some(&Value::text("err")));
+    assert_eq!(state.derive(plan_derive(&plan, "inline_str")), Some(&Value::text("starter")));
+    assert_eq!(state.derive(plan_derive(&plan, "block_num")), Some(&Value::text("zero")));
+
+    // Run `classify(-2, "free")`: hits `case -1, -2` OR arm and `case _` action arm!
+    let _ = run_action(&plan, &mut state, classify_id, vec![Value::number(-2.0).unwrap(), Value::text("free")]).expect("run classify -2");
+    assert_eq!(state.slot(log_slot), Some(&Value::text("ok")));
+    assert_eq!(state.derive(plan_derive(&plan, "block_num")), Some(&Value::text("negative")));
+
+    // 2. Refusals: missing trailing `case _`, duplicate strings/numbers including `-0.0` vs `0.0`
+    //    highlighting both arms via `also`, `_` before last arm, `_` inside OR list, `case else`,
+    //    wrong/mixed literal types, and closed `enum`/`option` still rejecting `case _`.
+    let dup_str = r#"component App
+  state s = "a"
+  derive d = match s { case "a", "b" => 1, case "b" => 2, case _ => 3 }
+"#;
+    let r = support::refused(&[("main.pr", dup_str)], "main");
+    let dup = r.iter().find(|e| e.id == "match.duplicate_case").expect("expected match.duplicate_case");
+    assert!(!dup.also.is_empty(), "expected duplicate case to point to first occurrence via `also`: {dup:#?}");
+
+    let dup_neg_zero = r#"component App
+  state n = 0
+  derive d = match n { case 0 => 1, case -0.0 => 2, case _ => 3 }
+"#;
+    let r = support::refused(&[("main.pr", dup_neg_zero)], "main");
+    let dup = r.iter().find(|e| e.id == "match.duplicate_case").expect("expected match.duplicate_case for -0.0 vs 0");
+    assert!(!dup.also.is_empty(), "expected -0.0 duplicate to highlight first 0 via `also`: {dup:#?}");
+
+    let missing_wild = r#"component App
+  state s = "a"
+  derive d = match s { case "a" => 1, case "b" => 2 }
+"#;
+    let r = support::refused(&[("main.pr", missing_wild)], "main");
+    assert!(r.iter().any(|e| e.id == "match.not_exhaustive"), "expected match.not_exhaustive: {r:#?}");
+
+    let wild_before_last = r#"component App
+  state s = "a"
+  derive d = match s { case _ => 1, case "a" => 2 }
+"#;
+    let r = support::refused(&[("main.pr", wild_before_last)], "main");
+    assert!(r.iter().any(|e| e.id == "match.case_form"), "expected match.case_form for non-trailing _: {r:#?}");
+
+    let wild_in_or = r#"component App
+  state s = "a"
+  derive d = match s { case "a", _ => 1 }
+"#;
+    let r = support::refused(&[("main.pr", wild_in_or)], "main");
+    assert!(r.iter().any(|e| e.id == "match.case_form"), "expected match.case_form for _ in OR list: {r:#?}");
+
+    let else_on_open = r#"component App
+  state s = "a"
+  derive d = match s { case "a" => 1, case else => 2 }
+"#;
+    let r = support::refused(&[("main.pr", else_on_open)], "main");
+    assert!(r.iter().any(|e| e.id == "match.case_form"), "expected match.case_form for else on open subject: {r:#?}");
+
+    let wrong_lit = r#"component App
+  state n = 1
+  derive d = match n { case "one" => 1, case _ => 2 }
+"#;
+    let r = support::refused(&[("main.pr", wrong_lit)], "main");
+    assert!(r.iter().any(|e| e.id == "match.case_form"), "expected match.case_form for string arm on number: {r:#?}");
+
+    let opt_on_str = r#"component App
+  state s = "a"
+  derive d = match s { case some(v) => v, case none => "b" }
+"#;
+    let r = support::refused(&[("main.pr", opt_on_str)], "main");
+    assert!(r.iter().any(|e| e.id == "match.subject"), "expected match.subject for option patterns on string: {r:#?}");
+
+    let enum_wild = r#"type Mood = enum<"calm", "busy">
+component App
+  state m: Mood = "calm"
+  derive d = match m { case "calm" => 1, case _ => 2 }
+"#;
+    let r = support::refused(&[("main.pr", enum_wild)], "main");
+    assert!(r.iter().any(|e| e.id == "match.enum_wildcard"), "closed enum must still refuse case _: {r:#?}");
+}
+
+#[test]
+fn wave_a1_shape_spread_same_cross_runtime_and_refusals() {
+    // 1. Same-shape update, cross-shape projection (with source-only dropped, override winning over
+    //    mismatched source field type, destination defaults & option->none), constant folding in
+    //    state init, and single-eval of spread base via `SetLocal`.
+    let src = r#"shape Profile
+  id: string
+  name: string
+  age: number
+
+shape Overview
+  mrr: number
+  churn: number
+  extra_only: string
+  status: number
+
+shape RevenueHealthSummary
+  mrr: number
+  churn: number
+  status: string
+  tier: string = "standard"
+  note: option<string>
+
+fn make_profile(n: string): Profile = Profile(id="p1", name=n, age=30)
+
+component App
+  state folded = Profile(..Profile(id="0", name="Old", age=10), name="Folded")
+  state profile = Profile(id="1", name="Alice", age=25)
+  state overview = Overview(mrr=1200, churn=2.5, extra_only="ignored", status=99)
+
+  derive updated = Profile(..profile, name="Levi")
+  derive updated_name = updated.name
+  derive updated_age = updated.age
+  derive updated_id = updated.id
+  derive folded_name = folded.name
+  derive folded_age = folded.age
+
+  derive from_fn = Profile(..make_profile("Base"), age=42)
+  derive from_fn_name = from_fn.name
+  derive from_fn_age = from_fn.age
+
+  derive summary = RevenueHealthSummary(..overview, status="healthy")
+  derive sum_mrr = summary.mrr
+  derive sum_churn = summary.churn
+  derive sum_status = summary.status
+  derive sum_tier = summary.tier
+  derive sum_note = summary.note ?? "none"
+"#;
+    let plan = compile(&[("main.pr", src)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("shape spread runtime failed:\n{r:#?}"));
+
+    // Verify `from_fn` emits `SetLocal` for single-eval of `make_profile("Base")`.
+    let from_fn_id = plan_derive(&plan, "from_fn");
+    let from_fn_body = plan.tables().derives[from_fn_id.0 as usize].body;
+    let slice = &plan.tables().code[from_fn_body.start as usize..(from_fn_body.start + from_fn_body.len) as usize];
+    assert!(
+        slice.iter().any(|i| matches!(i, Instr::SetLocal(_))),
+        "expected SetLocal for single-eval spread base: {slice:?}"
+    );
+
+    let state = State::new(&plan).expect("state init");
+    assert_eq!(state.derive(plan_derive(&plan, "updated_id")), Some(&Value::text("1")));
+    assert_eq!(state.derive(plan_derive(&plan, "updated_name")), Some(&Value::text("Levi")));
+    assert_eq!(state.derive(plan_derive(&plan, "updated_age")), Some(&Value::number(25.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "folded_name")), Some(&Value::text("Folded")));
+    assert_eq!(state.derive(plan_derive(&plan, "folded_age")), Some(&Value::number(10.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "from_fn_name")), Some(&Value::text("Base")));
+    assert_eq!(state.derive(plan_derive(&plan, "from_fn_age")), Some(&Value::number(42.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "sum_mrr")), Some(&Value::number(1200.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "sum_churn")), Some(&Value::number(2.5).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "sum_status")), Some(&Value::text("healthy")));
+    assert_eq!(state.derive(plan_derive(&plan, "sum_tier")), Some(&Value::text("standard")));
+    assert_eq!(state.derive(plan_derive(&plan, "sum_note")), Some(&Value::text("none")));
+
+    // 2. Refusals: multiple spreads, non-leading spread, named spread, non-shape base,
+    //    `option<Shape>` base, cross-shape type mismatch (naming both shapes/field/types +
+    //    override fix), zero-copied cross-shape spread, spread on non-shape calls, and infix `..`.
+    let multi_spread = r#"shape P
+  a: number
+component App
+  state p = P(a=1)
+  derive d = P(..p, ..p)
+"#;
+    let r = support::refused(&[("main.pr", multi_spread)], "main");
+    assert!(r.iter().any(|e| e.id == "call.arguments"), "multiple spreads: {r:#?}");
+
+    let non_leading = r#"shape P
+  a: number
+  b: number
+component App
+  state p = P(a=1, b=2)
+  derive d = P(a=3, ..p)
+"#;
+    let r = support::refused(&[("main.pr", non_leading)], "main");
+    assert!(r.iter().any(|e| e.id == "call.arguments"), "non-leading spread: {r:#?}");
+
+    let named_spread = r#"shape P
+  a: number
+component App
+  state p = P(a=1)
+  derive d = P(a=..p)
+"#;
+    let r = support::refused(&[("main.pr", named_spread)], "main");
+    assert!(r.iter().any(|e| e.id == "call.arguments"), "named spread: {r:#?}");
+
+    let non_shape_base = r#"shape P
+  a: number
+component App
+  derive d = P(..42, a=1)
+"#;
+    let r = support::refused(&[("main.pr", non_shape_base)], "main");
+    assert!(r.iter().any(|e| e.id == "type.mismatch"), "non-shape base: {r:#?}");
+
+    let opt_shape_base = r#"shape P
+  a: number
+component App
+  state p: option<P> = none
+  derive d = P(..p, a=1)
+"#;
+    let r = support::refused(&[("main.pr", opt_shape_base)], "main");
+    assert!(r.iter().any(|e| e.id == "optional.unguarded"), "option<Shape> base: {r:#?}");
+
+    let cross_type_mismatch = r#"shape Src
+  mrr: string
+  churn: number
+shape Dst
+  mrr: number
+  churn: number
+component App
+  state s = Src(mrr="100", churn=1)
+  derive d = Dst(..s)
+"#;
+    let r = support::refused(&[("main.pr", cross_type_mismatch)], "main");
+    let mm = r.iter().find(|e| e.id == "type.mismatch").expect("cross-shape mismatch");
+    assert!(
+        mm.message.contains("Src")
+            && mm.message.contains("Dst")
+            && mm.message.contains("mrr")
+            && mm.message.contains("string")
+            && mm.message.contains("number")
+            && mm.fix.contains("mrr="),
+        "expected targeted cross-shape mismatch diagnostic: {mm:#?}"
+    );
+
+    let zero_overlap = r#"shape A
+  x: number
+shape B
+  y: string
+component App
+  state a = A(x=1)
+  derive b = B(..a, y="ok")
+"#;
+    let r = support::refused(&[("main.pr", zero_overlap)], "main");
+    assert!(r.iter().any(|e| e.id == "call.arguments"), "zero-overlap cross-shape spread: {r:#?}");
+
+    let spread_on_fn = r#"shape A
+  x: number
+fn f(x: number): number = x
+component App
+  state a = A(x=1)
+  derive d = f(..a)
+"#;
+    let r = support::refused(&[("main.pr", spread_on_fn)], "main");
+    assert!(r.iter().any(|e| e.id == "call.arguments"), "spread on fn call: {r:#?}");
+
+    let spread_on_builtin = r#"component App
+  state xs = [1, 2]
+  derive d = contains(..xs, 1)
+"#;
+    let r = support::refused(&[("main.pr", spread_on_builtin)], "main");
+    assert!(r.iter().any(|e| e.id == "call.arguments"), "spread on builtin: {r:#?}");
+
+    let infix_double_dot = r#"component App
+  derive d = 1 .. 5
+"#;
+    let r = support::refused(&[("main.pr", infix_double_dot)], "main");
+    assert!(r.iter().any(|e| e.id == "foreign.double_dot"), "infix .. must remain foreign.double_dot: {r:#?}");
+}
+
+#[test]
+fn wave_a1_export_operation_lowering_short_circuit_and_hoisting() {
+    use primer_plan::operations::{OperationExpr, OperationStep};
+
+    // 1. `count` preserves `CountWhere`, `any`/`all`/`contains`/`remove` lower cleanly,
+    //    computed `val` in unconditional `contains` hoists into a preceding synthetic `Let`,
+    //    computed `val` inside an `if` branch stays branch-local, open-value `match` works in
+    //    both step and expr positions with unconditional hoisting, and `..ov` + `map(..x)` work.
+    let ok_src = r#"shape Row
+  id: string
+  status: string
+  amount: number
+
+shape Overview
+  mrr: number
+  churn: number
+  extra: string
+
+shape Summary
+  mrr: number
+  churn: number
+  label: string
+
+shape RowOut
+  id: string
+  status: string
+  tag: string
+
+shape Out
+  active_count: number
+  high_count: number
+  has_high: boolean
+  all_pos: boolean
+  has_target: boolean
+  trimmed: number[]
+  summary: Summary
+  rows: RowOut[]
+  tier: string
+  branch_ok: boolean
+
+export operation analyze(rows: Row[], nums: number[], ov: Overview, divisor: number, code: number): Out
+  let active_count = count(rows, r => r.status == "active")
+  let high_count = count(rows, r => r.amount > 10)
+  let has_high = any(rows, r => r.amount > 10)
+  let all_pos = all(rows, r => r.amount > 0)
+  let has_target = contains(nums, 10 / divisor)
+  let trimmed = remove(nums, 10 / divisor)
+  let summary = Summary(..ov, label="ok")
+  let projected = map(rows, r => RowOut(..r, tag="v1"))
+  let tier = match code + 1 { case 1, 2 => "low", case _ => "high" }
+  if divisor != 0
+    let branch_ok = contains(nums, 100 / divisor)
+    match tier
+      case "low"
+        Out(active_count=active_count, high_count=high_count, has_high=has_high, all_pos=all_pos, has_target=has_target, trimmed=trimmed, summary=summary, rows=projected, tier="L", branch_ok=branch_ok)
+      case _
+        Out(active_count=active_count, high_count=high_count, has_high=has_high, all_pos=all_pos, has_target=has_target, trimmed=trimmed, summary=summary, rows=projected, tier="H", branch_ok=branch_ok)
+  else
+    Out(active_count=active_count, high_count=high_count, has_high=has_high, all_pos=all_pos, has_target=has_target, trimmed=trimmed, summary=summary, rows=projected, tier="Z", branch_ok=false)
+
+component App
+"#;
+    let checked = check(&[("main.pr", ok_src)], "main")
+        .unwrap_or_else(|r| panic!("export operation Wave A1 failed:\n{r:#?}"));
+    let op = checked
+        .compiled_operations
+        .programs
+        .first()
+        .expect("analyze operation");
+
+    // Verify `active_count` uses `OperationExpr::CountWhere` optimization.
+    let active_let = op
+        .steps
+        .iter()
+        .find_map(|s| match s {
+            OperationStep::Let { bind, value } if bind == "active_count" => Some(value),
+            _ => None,
+        })
+        .expect("active_count let");
+    assert!(
+        matches!(active_let, OperationExpr::CountWhere { field, .. } if field == "status"),
+        "expected CountWhere optimization for `count(rows, r => r.status == \"active\")`, got: {active_let:?}"
+    );
+
+    // Verify `contains(nums, 10 / divisor)` hoisted `10 / divisor` to a synthetic `Let` BEFORE `has_target`.
+    let has_target_idx = op
+        .steps
+        .iter()
+        .position(|s| matches!(s, OperationStep::Let { bind, .. } if bind == "has_target"))
+        .expect("has_target step");
+    assert!(
+        has_target_idx > 0
+            && matches!(&op.steps[has_target_idx - 1], OperationStep::Let { bind, value: OperationExpr::Binary { .. } } if bind.starts_with("op_val_")),
+        "expected hoisted synthetic Let before `has_target`: {:?}",
+        &op.steps[..=has_target_idx]
+    );
+
+    // Verify the `if divisor != 0` branch's `contains(nums, 100 / divisor)` hoisted INSIDE `then_steps`,
+    // NOT before the `if` step!
+    let if_step = op
+        .steps
+        .iter()
+        .find_map(|s| match s {
+            OperationStep::If { then_steps, .. } => Some(then_steps),
+            _ => None,
+        })
+        .expect("if step");
+    assert!(
+        matches!(if_step.first(), Some(OperationStep::Let { bind, value: OperationExpr::Binary { .. } }) if bind.starts_with("op_val_")),
+        "expected branch-local hoisted Let inside `if` then_steps, got: {if_step:?}"
+    );
+
+    // Verify trivial `val` inside lazy `and`/`? :`/`??` is allowed.
+    let trivial_lazy = r#"shape Out
+  ok: boolean
+export operation check_trivial(flag: boolean, xs: number[], target: number): Out
+  let ok = flag and contains(xs, target)
+  Out(ok=ok)
+component App
+"#;
+    check(&[("main.pr", trivial_lazy)], "main")
+        .unwrap_or_else(|r| panic!("trivial val inside lazy `and` must compile: {r:#?}"));
+
+    // 2. Refusals: computed `val` in `contains`/`remove` or computed `match` subject inside
+    //    lazy `and`/`or`/`? :`/`??` or nested `filter` lambda, `find` in `export operation`,
+    //    and computed spread base `..make()` in `export operation`.
+    for (what, body) in [
+        ("computed contains in lazy `and`", "let ok = flag and contains(xs, 10 / d)\n  Out(ok=ok)"),
+        ("computed contains in lazy `or`", "let ok = flag or contains(xs, 10 / d)\n  Out(ok=ok)"),
+        ("computed contains in lazy ternary", "let ok = flag ? contains(xs, 10 / d) : false\n  Out(ok=ok)"),
+        ("computed remove in lazy ternary", "let ys = flag ? remove(xs, 10 / d) : xs\n  Out(ok=length(ys) > 0)"),
+        ("computed match subject in lazy `and`", "let ok = flag and (match (d + 1) { case 1 => true, case _ => false })\n  Out(ok=ok)"),
+        ("computed contains inside filter lambda", "let ys = filter(xs, x => contains(xs, x + 1))\n  Out(ok=length(ys) > 0)"),
+        ("`find` in export operation", "let found = find(xs, x => x > 0)\n  Out(ok=found != none)"),
+    ] {
+        let src = format!(
+            "shape Out\n  ok: boolean\nexport operation bad(flag: boolean, xs: number[], d: number): Out\n  {body}\ncomponent App\n"
+        );
+        let r = support::refused(&[("main.pr", src.as_str())], "main");
+        assert!(
+            r.iter().any(|e| e.id == "operation.body"),
+            "{what}: expected operation.body refusal, got: {r:#?}"
+        );
+    }
+
+    let computed_spread = r#"shape A
+  x: number
+  y: number
+shape Out
+  x: number
+  y: number
+export operation bad_spread(flag: boolean, a: A, b: A): Out
+  Out(..(flag ? a : b), y=2)
+component App
+"#;
+    let r = support::refused(&[("main.pr", computed_spread)], "main");
+    assert!(
+        r.iter().any(|e| e.id == "operation.body" && e.message.contains("let")),
+        "computed spread base in export operation must refuse cleanly: {r:#?}"
     );
 }

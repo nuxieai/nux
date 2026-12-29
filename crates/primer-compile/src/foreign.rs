@@ -678,7 +678,7 @@ component App
     Foreign {
         form: "..",
         found: &[Found::Mark],
-        side: Side::Any,
+        side: Side::AfterValue,
         nux: "`${}`",
         write: Write::Never,
         message: "Nux has no `..`; text is joined in a template: `` `Hi ${name}` ``",

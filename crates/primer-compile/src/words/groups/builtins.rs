@@ -195,4 +195,40 @@ pub(crate) const WORDS: &[Word] = &[
         "`parse_number(text)` parses a strict ASCII decimal (`-?[0-9]+(\\.[0-9]+)?`) into `option<number>`, or `none`.",
         PARSE_NUMBERS,
     ),
+    word(
+        app::BUILTIN_FIND,
+        Place::Value,
+        "Returns the first item of a list matching a predicate as an `option<T>`: `find(xs, x => x > 0)`.",
+        COLLECTIONS_AND_SPREAD,
+    ),
+    word(
+        app::BUILTIN_ANY,
+        Place::Value,
+        "True when at least one item of a list matches a predicate: `any(xs, x => x > 0)`.",
+        COLLECTIONS_AND_SPREAD,
+    ),
+    word(
+        app::BUILTIN_ALL,
+        Place::Value,
+        "True when every item of a list matches a predicate (true for `[]`): `all(xs, x => x > 0)`.",
+        COLLECTIONS_AND_SPREAD,
+    ),
+    word(
+        app::BUILTIN_COUNT,
+        Place::Value,
+        "Counts the items of a list matching a predicate: `count(xs, x => x > 0)`.",
+        COLLECTIONS_AND_SPREAD,
+    ),
+    word(
+        app::BUILTIN_CONTAINS,
+        Place::Value,
+        "True when a list holds a value equal under `==`: `contains(xs, val)`.",
+        COLLECTIONS_AND_SPREAD,
+    ),
+    word(
+        app::BUILTIN_REMOVE,
+        Place::Value,
+        "Returns a new list with all items equal to a value removed: `remove(xs, val)`.",
+        COLLECTIONS_AND_SPREAD,
+    ),
 ];

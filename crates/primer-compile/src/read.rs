@@ -1148,7 +1148,12 @@ fn case_head(case: &Line, chooses: Chooses, option: bool) -> Read<CaseHead> {
     let empty_allowed = option
         || (chooses == Chooses::Lines
             && start.word
-            && matches!(start.pattern, crate::syntax::Pattern::Text(_) | crate::syntax::Pattern::Or(_)));
+            && (matches!(
+                start.pattern,
+                crate::syntax::Pattern::Text(_)
+                    | crate::syntax::Pattern::Number(_)
+                    | crate::syntax::Pattern::Or(_)
+            ) || matches!(&start.pattern, crate::syntax::Pattern::Name(name) if name == "_")));
     if case.children.is_empty() && !empty_allowed {
         return Err(Refused::case_empty(start.at, chooses));
     }

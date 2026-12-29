@@ -192,6 +192,10 @@ component App
   state seen = false
   state flag = false
   state n = 0
+  state note_text = \"a\"
+  state delay = 1s
+  derive one = 1s
+  derive two = 2s
   state maybe: option<number> = none
   on started
     start
@@ -345,12 +349,20 @@ fn every_edit_given_checks_clean_in_every_shape() {
         "    column\n      match mood\n        \"calm\"\n          column\n            text \"Calm\"\n        case \"busy\" => text \"Busy\"",
         Given::Edit,
     );
-    // A `match` on a value that is never `none`: in an action, in a value
-    // and in a view, its edit given only where it is written simply (its
-    // value matched a name or fields of one, not a boolean, every case one
-    // line holding no `if`, `match` or `for`, no comment among them) and
-    // the choice it writes covers every value and holds what each case
-    // held. Any other keeps its refusal and its fix, with no edit.
+    case_form(
+        "a number's lines with `->`",
+        "    match n\n      1 -> exit\n      case _ => leave",
+        VIEW,
+        Given::Edit,
+    );
+    case_form(
+        "a string's value with `->`",
+        "    let x =\n      match note_text\n        \"a\" -> 1\n        case _ => 2\n    n = x",
+        VIEW,
+        Given::Edit,
+    );
+    // A `match` on a value that is not an `option<T>`, closed `enum<…>`,
+    // `string`, or `number`: in an action, in a value and in a view.
     let mut by_value = |what: &str, action: &str, view: &str, given: Given| {
         // A case that shows two elements is refused for that too.
         let others = if what.contains("two elements") { vec!["view.if_one_element"] } else { vec![] };
@@ -361,15 +373,15 @@ fn every_edit_given_checks_clean_in_every_shape() {
     by_value("a boolean's lines with `else`", "    match seen\n      true -> n = 1\n      else -> n = 2", VIEW, Given::None);
     by_value("a boolean's lines beneath its cases", "    match seen\n      true\n        n = 1\n        mark\n      false\n        exit", VIEW, Given::None);
     by_value("a boolean's one case", "    match seen\n      true -> n = 1", VIEW, Given::None);
-    by_value("a number's lines with `else`", "    match n\n      1 -> exit\n      2 -> mark\n      else -> leave", VIEW, Given::Edit);
-    by_value("a number's lines, one line beneath each case", "    match n\n      1\n        exit\n      else\n        leave", VIEW, Given::Edit);
-    by_value("a number's lines with no `else`", "    match n\n      1 -> exit\n      2 -> mark", VIEW, Given::None);
-    by_value("a number's lines, two lines beneath a case", "    match n\n      1\n        n = 2\n        mark\n      else -> leave", VIEW, Given::None);
-    by_value("a number's lines, an `if` beneath a case", "    match n\n      1\n        if seen\n          exit\n      else -> leave", VIEW, Given::None);
-    by_value("a sum's lines with `else`", "    match n + 1\n      1 -> exit\n      else -> leave", VIEW, Given::None);
-    by_value("a comment among its cases", "    match n\n      // the first\n      1 -> exit\n      else -> leave", VIEW, Given::None);
-    by_value("a case that starts with `case`", "    match n\n      case 1: exit\n      else -> mark", VIEW, Given::Either);
-    by_value("a case joined by `=>`", "    match n\n      1 => exit\n      else -> mark", VIEW, Given::Either);
+    by_value("a duration's lines with `else`", "    match delay\n      one -> exit\n      two -> mark\n      else -> leave", VIEW, Given::None);
+    by_value("a duration's lines, one line beneath each case", "    match delay\n      one\n        exit\n      else\n        leave", VIEW, Given::None);
+    by_value("a duration's lines with no `else`", "    match delay\n      one -> exit\n      two -> mark", VIEW, Given::None);
+    by_value("a duration's lines, two lines beneath a case", "    match delay\n      one\n        n = 2\n        mark\n      else -> leave", VIEW, Given::None);
+    by_value("a duration's lines, an `if` beneath a case", "    match delay\n      one\n        if seen\n          exit\n      else -> leave", VIEW, Given::None);
+    by_value("a sum's lines with `else`", "    match delay + one\n      one -> exit\n      else -> leave", VIEW, Given::None);
+    by_value("a comment among its cases", "    match delay\n      // the first\n      one -> exit\n      else -> leave", VIEW, Given::None);
+    by_value("a case that starts with `case`", "    match delay\n      case one: exit\n      else -> mark", VIEW, Given::None);
+    by_value("a case joined by `=>`", "    match delay\n      one => exit\n      else -> mark", VIEW, Given::None);
     by_value("a boolean's value", "    let x =\n      match seen\n        true -> 1\n        false -> 2\n    n = x", VIEW, Given::None);
     // A comparison with `none` matched, whose `true` case holds a `match`
     // of the value compared: a boolean is given no edit, in lines or as a
@@ -392,8 +404,8 @@ fn every_edit_given_checks_clean_in_every_shape() {
         VIEW,
         Given::None,
     );
-    by_value("a number's value with `else`", "    let x =\n      match n\n        1 -> 10\n        2 -> 20\n        else -> 0\n    n = x", VIEW, Given::Edit);
-    by_value("a number's value with no `else`", "    let x =\n      match n\n        1 -> 10\n        2 -> 20\n    n = x", VIEW, Given::None);
+    by_value("a duration's value with `else`", "    let x =\n      match delay\n        one -> 10\n        two -> 20\n        else -> 0\n    n = x", VIEW, Given::None);
+    by_value("a duration's value with no `else`", "    let x =\n      match delay\n        one -> 10\n        two -> 20\n    n = x", VIEW, Given::None);
     let mut failures = Vec::new();
     for (id, what, source, others, given) in &shapes {
         let refusals = match support::checked(&[("main.pr", source.as_str())], "main") {
@@ -471,127 +483,89 @@ fn a_case_word_a_state_names_is_compared_quoted() {
     }
 }
 
-/// A `match` of four cases on a non-enum value (`string`), as a value and
-/// as lines: the fix writes every case, the value's whole choice and the
-/// lines' `else if` for each case between the next and the last, and the
-/// edit, put in place, checks clean.
+/// A `match` of four cases on `string` with `case … =>` and trailing `case _`
+/// checks clean as both a value and lines, while a `match` on `boolean` is
+/// refused with `match.subject` and its `?`/`:` or `if`/`else` fix.
 #[test]
 fn a_match_of_four_cases_is_written_whole() {
     let size = "  state size: string = \"tiny\"\n";
-    let value = format!("{BASE}{size}  derive d =\n    match size\n      \"tiny\" -> 1\n      \"small\" -> 2\n      \"medium\" -> 3\n      else -> 4\n");
-    let lines = format!("{BASE}{size}  state n = 0\n  action pick\n    match size\n      \"tiny\" -> n = 1\n      \"small\" -> n = 2\n      \"medium\" -> n = 3\n      else -> n = 4\n");
+    let value = format!("{BASE}{size}  derive d =\n    match size\n      case \"tiny\" => 1\n      case \"small\" => 2\n      case \"medium\" => 3\n      case _ => 4\n");
+    let lines = format!("{BASE}{size}  state n = 0\n  action pick\n    match size\n      case \"tiny\" => n = 1\n      case \"small\" => n = 2\n      case \"medium\" => n = 3\n      case _ => n = 4\n");
+    clean(&[("main.pr", &value)]);
+    clean(&[("main.pr", &lines)]);
+
+    let bool_val = format!("{BASE}  state active = true\n  derive d =\n    match active\n      true -> 1\n      false -> 2\n");
+    let bool_lines = format!("{BASE}  state active = true\n  state n = 0\n  action pick\n    match active\n      true -> n = 1\n      false -> n = 2\n");
     let fixes = [
-        (value, "Choose with `?` and `:`: `size == \"tiny\" ? 1 : size == \"small\" ? 2 : size == \"medium\" ? 3 : 4`."),
-        (
-            lines,
-            "Write `if size == \"tiny\"` in place of `match size`, `else if size == \"small\"` in place of the next case, an `else if` for each case after it but the last, and `else` in place of the last, each with its lines beneath it.",
-        ),
+        (bool_val, "Choose with `?` and `:`: `active ? 1 : 2`."),
+        (bool_lines, "Write `if active` in place of `match active` with the `true` case's lines beneath it, and `else` with the `false` case's."),
     ];
     for (source, fix) in fixes {
         let refusals = refusals_of(&[("main.pr", &source)]);
         let [refusal] = refusals.as_slice() else { panic!("one refusal, not {refusals:#?}") };
         assert_eq!((refusal.id, refusal.fix.as_str()), ("match.subject", fix));
-        let edit = refusal.write.as_ref().expect("an edit");
-        clean(&[("main.pr", &applied(&source, &edit.at, &edit.text))]);
     }
 }
 
-/// A `match` whose value matched, or a case's value or line, is written in
-/// brackets over two lines: the message names the value matched as
-/// written and the fix compares it. Such a `match` is not written simply,
-/// so it is given no edit; nor is one with a comment inside the brackets.
+/// A `match` whose subject or case is written in brackets over two lines:
+/// on a `boolean` it is refused with `match.subject` and no edit; on a
+/// `string` with `case … =>` and trailing `case _` it checks clean.
 #[test]
 fn a_match_in_brackets_over_two_lines_is_read_where_it_stands() {
-    let value_fix = "Choose with `?` and `:`: `size == \"tiny\" ? 1 : 2`.";
-    let lines_fix = "Write `if size == \"tiny\"` in place of `match size`, and `else` in place of the next case, each with its lines beneath it.";
-    // What is written, the fix, and whether an edit is offered (`None`:
-    // either, so long as one offered checks clean).
+    let value_fix = "Choose with `?` and `:`: `active ? 1 : 2`.";
+    let lines_fix = "Write `if active` in place of `match active` with the `true` case's lines beneath it, and `else` with the `false` case's.";
     let forms = [
-        ("a value, its value matched", "  derive d =\n    match (\n      size)\n      \"tiny\" -> 1\n      else -> 2\n", value_fix, Some(false)),
-        ("a value, a case's value", "  derive d =\n    match size\n      \"tiny\" -> (\n        1)\n      else -> 2\n", value_fix, Some(false)),
-        ("lines, their value matched", "  state n = 0\n  action pick\n    match (\n      size)\n      \"tiny\" -> n = 1\n      else -> n = 2\n", lines_fix, Some(false)),
-        ("lines, a case's line", "  state n = 0\n  action pick\n    match size\n      \"tiny\" -> n = (\n        1)\n      else -> n = 2\n", lines_fix, Some(false)),
-        // A comment inside the brackets, which an edit would lose: none.
-        ("a value, a comment by its value matched", "  derive d =\n    match (\n      // the size chosen\n      size)\n      \"tiny\" -> 1\n      else -> 2\n", value_fix, Some(false)),
-        ("lines, a comment by their value matched", "  state n = 0\n  action pick\n    match (\n      // the size chosen\n      size)\n      \"tiny\" -> n = 1\n      else -> n = 2\n", lines_fix, Some(false)),
+        ("a value, its value matched", "  derive d =\n    match (\n      active)\n      true -> 1\n      false -> 2\n", value_fix),
+        ("a value, a case's value", "  derive d =\n    match active\n      true -> (\n        1)\n      false -> 2\n", value_fix),
+        ("lines, their value matched", "  state n = 0\n  action pick\n    match (\n      active)\n      true -> n = 1\n      false -> n = 2\n", lines_fix),
+        ("lines, a case's line", "  state n = 0\n  action pick\n    match active\n      true -> n = (\n        1)\n      false -> n = 2\n", lines_fix),
+        ("a value, a comment by its value matched", "  derive d =\n    match (\n      // the flag chosen\n      active)\n      true -> 1\n      false -> 2\n", value_fix),
+        ("lines, a comment by their value matched", "  state n = 0\n  action pick\n    match (\n      // the flag chosen\n      active)\n      true -> n = 1\n      false -> n = 2\n", lines_fix),
     ];
-    for (what, members, fix, edited) in forms {
-        let source = format!("{BASE}  state size: string = \"tiny\"\n{members}");
+    for (what, members, fix) in forms {
+        let source = format!("{BASE}  state active = true\n{members}");
         let refusals = refusals_of(&[("main.pr", &source)]);
         let [refusal] = refusals.as_slice() else { panic!("{what}: one refusal, not {refusals:#?}") };
         assert_eq!(
             (refusal.id, refusal.message.as_str(), refusal.fix.as_str()),
-            ("match.subject", "a `match` takes an `option<T>` or closed `enum<…>`, and `size` is a `string`", fix),
+            ("match.subject", "a `match` takes an `option<T>`, closed `enum<…>`, `string` or `number`, and `active` is a `boolean`", fix),
             "{what}"
         );
-        if let Some(edited) = edited {
-            assert_eq!(refusal.write.is_some(), edited, "{what}: an edit offered");
-        }
-        if let Some(edit) = &refusal.write {
-            clean(&[("main.pr", &applied(&source, &edit.at, &edit.text))]);
-        }
+        assert!(refusal.write.is_none(), "{what}: no edit offered");
     }
+    let clean_string = format!("{BASE}  state size: string = \"tiny\"\n  derive d =\n    match (\n      size)\n      case \"tiny\" => 1\n      case _ => 2\n");
+    clean(&[("main.pr", &clean_string)]);
 }
 
-/// A program whose `Home` matches a number over `numbers` cases and an
-/// `else` (`form`: a value, lines or elements), and the same choice
-/// written by hand: a comparison for each number.
-fn numbers_matched(form: &str, numbers: usize) -> (String, String) {
-    let each = 0..numbers;
-    let (matched, by_hand) = match form {
-        "a value" => (
-            format!("  derive d =\n    match n\n{}      else -> {numbers}\n", each.clone().map(|i| format!("      {i} -> {i}\n")).collect::<String>()),
-            format!("  derive d =\n    {}{numbers}\n", each.map(|i| format!("n == {i} ? {i} : ")).collect::<String>()),
-        ),
-        "lines" => (
-            format!("  state m = 0\n  action pick\n    match n\n{}      else -> m = {numbers}\n", each.clone().map(|i| format!("      {i} -> m = {i}\n")).collect::<String>()),
-            format!(
-                "  state m = 0\n  action pick\n{}    else\n      m = {numbers}\n",
-                each.map(|i| format!("    {}if n == {i}\n      m = {i}\n", if i == 0 { "" } else { "else " })).collect::<String>()
-            ),
-        ),
-        _ => (
-            format!("  view\n    column\n      match n\n{}        else -> text \"{numbers}\"\n", each.clone().map(|i| format!("        {i} -> text \"{i}\"\n")).collect::<String>()),
-            format!(
-                "  view\n    column\n{}      else\n        text \"{numbers}\"\n",
-                each.map(|i| format!("      {}if n == {i}\n        text \"{i}\"\n", if i == 0 { "" } else { "else " })).collect::<String>()
-            ),
-        ),
-    };
-    (format!("{BASE}  state n = 0\n{matched}"), format!("{BASE}  state n = 0\n{by_hand}"))
-}
-
-/// The choice an edit writes from a `match` on a number stays within the
-/// limit of the place it is written in: a choice by `?` and `:` nests a
-/// level deeper for each number (`limit.depth`, 128 levels), a chain of
-/// `if` lines holds at most 64 `else if`s (`limit.else_ifs`), and an `if`
-/// in a view shows one of at most 64 sides (`limit.plan`). At the most
-/// numbers the limit allows, the edit writes the choice as written by
-/// hand, which checks clean; with one more, that choice is refused, and
-/// the `match` is given no edit and a fix that writes no whole choice.
+/// An open-value `match` on a number in a value or lines does not hit ternary
+/// depth or `else if` limits, while in a view it stays within the region's
+/// `MAX_ARMS` (`limit.plan`) limit.
 #[test]
 fn a_match_written_whole_stays_within_the_limits_of_its_place() {
-    let fixes = (
-        "Choose with `?` and `:`: `n == 0` gives the value after `?` when it holds, and what follows `:` otherwise.",
-        "Write `if n == 0` in place of `match n`, `else if n == 1` in place of the next case, an `else if` for each case after it but the last, and `else` in place of the last, each with its lines beneath it.",
+    let val_130 = format!(
+        "{BASE}  state n = 0\n  derive d =\n    match n\n{}      case _ => 130\n",
+        (0..130).map(|i| format!("      case {i} => {i}\n")).collect::<String>()
     );
-    let limits = [("a value", 126, "limit.depth", fixes.0), ("lines", 65, "limit.else_ifs", fixes.1), ("elements", 63, "limit.plan", fixes.1)];
-    for (form, most, limit, fix) in limits {
-        let (matched, by_hand) = numbers_matched(form, most);
-        let refusals = refusals_of(&[("main.pr", &matched)]);
-        let [refusal] = refusals.as_slice() else { panic!("{form}, {most} numbers: one refusal, not {refusals:#?}") };
-        assert_eq!(refusal.id, "match.subject", "{form}, {most} numbers");
-        let edit = refusal.write.as_ref().unwrap_or_else(|| panic!("{form}, {most} numbers: an edit"));
-        assert_eq!(applied(&matched, &edit.at, &edit.text), by_hand, "{form}, {most} numbers: the edit writes the choice by hand");
-        clean(&[("main.pr", &by_hand)]);
+    clean(&[("main.pr", &val_130)]);
 
-        let (matched, by_hand) = numbers_matched(form, most + 1);
-        let refusals = refusals_of(&[("main.pr", &matched)]);
-        let [refusal] = refusals.as_slice() else { panic!("{form}, {} numbers: one refusal, not {refusals:#?}", most + 1) };
-        assert_eq!((refusal.id, refusal.fix.as_str(), refusal.write.is_none()), ("match.subject", fix, true), "{form}, {} numbers", most + 1);
-        let refused = refusals_of(&[("main.pr", &by_hand)]);
-        assert!(refused.iter().any(|refusal| refusal.id == limit), "{form}, {} numbers by hand: {limit}, not {refused:#?}", most + 1);
-    }
+    let lines_80 = format!(
+        "{BASE}  state n = 0\n  state m = 0\n  action pick\n    match n\n{}      case _ => m = 80\n",
+        (0..80).map(|i| format!("      case {i} => m = {i}\n")).collect::<String>()
+    );
+    clean(&[("main.pr", &lines_80)]);
+
+    let view_63 = format!(
+        "{BASE}  state n = 0\n  view\n    column\n      match n\n{}        case _ => text \"other\"\n",
+        (0..63).map(|i| format!("        case {i} => text \"{i}\"\n")).collect::<String>()
+    );
+    clean(&[("main.pr", &view_63)]);
+
+    let view_64 = format!(
+        "{BASE}  state n = 0\n  view\n    column\n      match n\n{}        case _ => text \"other\"\n",
+        (0..64).map(|i| format!("        case {i} => text \"{i}\"\n")).collect::<String>()
+    );
+    let refused = refusals_of(&[("main.pr", &view_64)]);
+    assert!(refused.iter().any(|r| r.id == "limit.plan"), "65 view arms: expected limit.plan, not {refused:#?}");
 }
 
 #[test]

@@ -761,10 +761,10 @@ fn should_space_between(
             || (prev.kind == TokKind::Mark && prev.text == ",");
     }
 
-    // Never space right after opening delimiters, `.`, `?.`, `!`, or unary/vendor `-`.
+    // Never space right after opening delimiters, `.`, `?.`, `..`, `!`, or unary/vendor `-`.
     if prev.kind == TokKind::Mark {
         match prev.text.as_str() {
-            "(" | "[" | "." | "?." | "!" => return false,
+            "(" | "[" | "." | "?." | ".." | "!" => return false,
             "<" if angle_depth > 0 => return false,
             ":" | "::" if ctx == BlockContext::Style && curr_idx == 1 => return false,
             "=" => return last_was_spaced_eq,
@@ -1191,7 +1191,7 @@ fn parse_braced_match_rhs(rhs: &[RawToken]) -> Option<(String, Vec<(String, Stri
     if subj_toks.is_empty() || inner_toks.is_empty() {
         return None;
     }
-    let raw_arms = split_top_level_commas(inner_toks);
+    let raw_arms = split_braced_match_arms(inner_toks);
     let mut parsed_arms: Vec<(String, String)> = Vec::with_capacity(raw_arms.len());
     for arm in raw_arms {
         if arm.is_empty() {
@@ -1218,6 +1218,36 @@ fn parse_braced_match_rhs(rhs: &[RawToken]) -> Option<(String, Vec<(String, Stri
     }
     let subj_str = render_tokens(subj_toks, EqualsMode::Attribute, BlockContext::CodeBlock);
     Some((subj_str, parsed_arms))
+}
+
+/// Splits the interior of an inline braced `match { case ... => ..., ... }`
+/// into arms without splitting on commas inside OR patterns before `=>`.
+fn split_braced_match_arms(tokens: &[RawToken]) -> Vec<&[RawToken]> {
+    let mut arms = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut seen_arrow = false;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.kind == TokKind::Mark {
+            match tok.text.as_str() {
+                "(" | "[" | "{" => depth = depth.saturating_add(1),
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "=>" if depth == 0 && !seen_arrow => seen_arrow = true,
+                "," if depth == 0 && seen_arrow => {
+                    if let Some(slice) = tokens.get(start..idx) {
+                        arms.push(slice);
+                    }
+                    start = idx.saturating_add(1);
+                    seen_arrow = false;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(tail) = tokens.get(start..) {
+        arms.push(tail);
+    }
+    arms
 }
 
 fn render_expanded_block_match(

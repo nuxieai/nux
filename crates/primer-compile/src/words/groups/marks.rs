@@ -24,6 +24,9 @@ pub(crate) const COMMA: &str = ",";
 
 pub(crate) const DOT: &str = ".";
 
+/// `..base`: copies matching fields from a shape value into a shape literal.
+pub(crate) const SPREAD: &str = "..";
+
 pub(crate) const OPTIONAL_DOT: &str = "?.";
 
 pub(crate) const COLON: &str = ":";
@@ -69,6 +72,7 @@ pub(crate) const REST: &str = "…";
 /// Every mark, longest first, so `??` is read before `?`.
 pub(crate) const MARKS: &[&str] = &[
     OPTIONAL_DOT,
+    SPREAD,
     "??",
     "==",
     "!=",
@@ -143,6 +147,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(CLOSE_LIST, Place::Mark, "Closes what `[` opened.", HOST),
     word(COMMA, Place::Mark, "Separates the values a call is handed, the items of a list, the names a `use` brings in, or the resources a mutation refreshes.", PURCHASE),
     word(DOT, Place::Mark, "Reads a field of a value: `product.price`.", PURCHASE),
+    word(SPREAD, Place::Mark, "Copies matching fields from a shape value into a shape literal: `Profile(..profile, name=\"Ada\")`.", COLLECTIONS_AND_SPREAD),
     word(OPTIONAL_DOT, Place::Mark, "Reads a field of an `option<Shape>`, giving `none` when the option is `none`: `detail?.note`.", TYPE_ALIASES_AND_COALESCE),
     word(COLON, Place::Mark, "Gives a name its type, `close: action`, starts a part of a style, `:disabled`, or in `c ? a : b` comes before the value when the condition is false.", HELLO),
     word(EQUALS, Place::Mark, "Gives a name its value: a state's first, a derive's, a token's, a write in an action, an attribute's, or one handed over by name.", HELLO),
