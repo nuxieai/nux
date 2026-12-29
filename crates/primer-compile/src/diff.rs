@@ -995,6 +995,8 @@ struct DiffSlotEnv<'s, 'a> {
     caller_comp: ComponentId,
     caller_prop_env: &'s PropEnv,
     caller_slot_env: Option<&'s DiffSlotEnv<'s, 'a>>,
+    caller_visited: BTreeSet<ComponentId>,
+    slot_depth: usize,
     fills: BTreeMap<Option<String>, &'a [ViewNode]>,
 }
 
@@ -2827,20 +2829,31 @@ impl<'a> Extractor<'a> {
                 ViewNode::Children { slot, fallback, .. } => {
                     let slot_key = slot.as_ref().map(|n| n.text.clone());
                     if let Some(env) = slot_env
+                        && env.slot_depth < 32
                         && let Some(&fill_nodes) = env.fills.get(&slot_key)
                     {
+                        let slot_seg = match &slot_key {
+                            Some(name) => format!("slot:{name}"),
+                            None => "slot".to_owned(),
+                        };
+                        let mut slot_path = use_site_path.to_vec();
+                        slot_path.push(slot_seg);
+                        let mut fill_tags = BTreeMap::new();
+                        let mut fill_uses = BTreeMap::new();
+                        let mut fill_for = 0usize;
+                        let mut fill_visited = env.caller_visited.clone();
                         self.walk_nodes(
                             route_name,
-                            use_site_path,
+                            &slot_path,
                             env.caller_comp,
                             env.caller_prop_env,
                             env.caller_slot_env,
                             fill_nodes,
                             view_guards,
-                            tag_counts,
-                            use_counts,
-                            for_count,
-                            visited,
+                            &mut fill_tags,
+                            &mut fill_uses,
+                            &mut fill_for,
+                            &mut fill_visited,
                         );
                     } else if !fallback.is_empty() {
                         self.walk_nodes(
@@ -2902,6 +2915,8 @@ impl<'a> Extractor<'a> {
             caller_comp: comp_id,
             caller_prop_env: prop_env,
             caller_slot_env: slot_env,
+            caller_visited: visited.clone(),
+            slot_depth: slot_env.map_or(0, |e| e.slot_depth.saturating_add(1)),
             fills,
         };
         self.walk_component(

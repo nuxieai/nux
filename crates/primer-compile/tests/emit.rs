@@ -9316,4 +9316,110 @@ component Home
         "promoted else inside forwarded fill must use arm 0: {:?}",
         promoted.on[0]
     );
+
+    // 5. Codex R2 regressions:
+    //    (a) Dynamic container text inside packed `$fb_*` fallback retains both `Words::Read`
+    //        (with `within` + `view = Some(fb)`) and literal lines;
+    //    (b) Root-use chain `Wrapper id="wrap_box"` -> `Card { slot lead { ... } }` excludes
+    //        overridden fallback text;
+    //    (c) Keyed fallback `id="row_lbl"` overridden by standalone `id="row_lbl"` resolves
+    //        both `expect text` and `expect missing ... key="one"`.
+    let r2_main = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component PackedDynBox
+  props
+    flag: boolean = true
+    title: string = "Hello"
+  slot lead
+  view
+    column id="dyn_box"
+      if flag
+        children lead
+          text title
+          text "end"
+
+component RootCard
+  slot lead
+  view
+    column
+      text "Static"
+      children lead
+        text "CardFallback"
+
+component RootWrap
+  view
+    RootCard
+      slot lead
+        text "OverriddenLead"
+
+component KeyedFbCard
+  props
+    items: string[] = ["one"]
+  slot body
+  view
+    column
+      children body
+        for item in items key=item
+          text item id="row_lbl"
+
+component Home
+  view
+    column
+      PackedDynBox id="pdb"
+      RootWrap id="wrap_box"
+      KeyedFbCard id="kfc"
+        slot body
+          text "Standalone" id="row_lbl"
+"##;
+    let r2_test = r##"test "codex r2 named slots regressions"
+  event started
+  expect text "dyn_box" in "pdb" == "Hello end"
+  expect text "wrap_box" == "Static"
+  expect text "row_lbl" in "kfc" == "Standalone"
+  expect missing "row_lbl" in "kfc" key="one"
+"##;
+    let r2_files = [("main.pr", r2_main), ("main.test.pr", r2_test)];
+    let r2_checked = primer_compile::check(&r2_files, "main")
+        .unwrap_or_else(|e| panic!("codex r2 check failed:\n{}", e.text(&r2_files)));
+    let r2_host = primer_compile::emit_for_host(&r2_checked, &r2_files, &HEADER)
+        .unwrap_or_else(|e| panic!("codex r2 emit_for_host failed:\n{}", e.text(&r2_files)));
+    assert_eq!(r2_host.tests.len(), 1);
+    let dyn_step = r2_host.tests[0]
+        .steps
+        .iter()
+        .find_map(|s| match &s.act {
+            primer_compile::Act::ExpectText { element, .. } if element.id == "dyn_box" => Some(element),
+            _ => None,
+        })
+        .expect("ExpectText dyn_box");
+    assert_eq!(dyn_step.on.len(), 1);
+    assert_eq!(dyn_step.on[0].lines.len(), 2, "expected both dynamic and static lines: {:?}", dyn_step.on[0].lines);
+    assert!(
+        matches!(dyn_step.on[0].lines[0].words, primer_compile::Words::Read { .. })
+            && !dyn_step.on[0].lines[0].within.is_empty()
+            && dyn_step.on[0].lines[0].view.is_some(),
+        "dynamic fallback line must target packed $fb_* component: {:?}",
+        dyn_step.on[0].lines[0]
+    );
+    let wrap_step = r2_host.tests[0]
+        .steps
+        .iter()
+        .find_map(|s| match &s.act {
+            primer_compile::Act::ExpectText { element, .. } if element.id == "wrap_box" => Some(element),
+            _ => None,
+        })
+        .expect("ExpectText wrap_box");
+    assert_eq!(wrap_step.on[0].lines.len(), 1, "overridden CardFallback must be excluded: {:?}", wrap_step.on[0].lines);
 }

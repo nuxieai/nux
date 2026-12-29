@@ -2297,7 +2297,6 @@ impl<'a> Checker<'a> {
             }
             matched
         };
-        let scoped = self.filter_active_candidates_per_screen(scoped);
 
         // 3. Key compatibility filter (`key=<lit>[, <lit>...]`).
         let mut compatible: Vec<(Candidate, Vec<RowKeyLiteral>)> = Vec::new();
@@ -2397,7 +2396,10 @@ impl<'a> Checker<'a> {
             return None;
         }
 
-        // 4. Per-screen ambiguity check among compatible candidates.
+        // 4. Prefer active candidates per screen among key-compatible matches,
+        //    retaining pruned-only matches (e.g. for `expect missing`), then
+        //    check per-screen ambiguity.
+        let compatible = self.filter_active_compatible_per_screen(compatible);
         let compat_refs: Vec<&Candidate> = self.meter.each(&compatible).map(|(c, _)| c).collect();
         if !self.check_screen_ambiguity_refs(file, id, &compat_refs, false) {
             return None;
@@ -2953,17 +2955,40 @@ impl<'a> Checker<'a> {
             .collect()
     }
 
-    fn filter_active_candidates_per_screen(&self, candidates: Vec<Candidate>) -> Vec<Candidate> {
+    fn filter_active_compatible_per_screen(
+        &self,
+        compatible: Vec<(Candidate, Vec<RowKeyLiteral>)>,
+    ) -> Vec<(Candidate, Vec<RowKeyLiteral>)> {
         let mut has_active: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-        for cand in self.meter.each(&candidates) {
+        for (cand, _) in self.meter.each(&compatible) {
             if !cand.pruned {
                 has_active.insert(cand.screen);
             }
         }
         self.meter
-            .each(candidates)
-            .filter(|cand| !cand.pruned || !has_active.contains(&cand.screen))
+            .each(compatible)
+            .filter(|(cand, _)| !cand.pruned || !has_active.contains(&cand.screen))
             .collect()
+    }
+
+    /// Resolves the filled-slot set for the target element at the end of a
+    /// `leads` root-use chain (`used` followed by `inner_hops` leading `Use`s).
+    fn lead_filled_slots(
+        &self,
+        used: &crate::checked::UseDecl,
+        caller_filled: &std::collections::BTreeSet<Option<String>>,
+        inner_hops: usize,
+    ) -> std::collections::BTreeSet<Option<String>> {
+        let mut cur_comp = used.component.0;
+        let mut cur_filled = self.filled_slots_for_use(used, caller_filled);
+        for _ in self.meter.each(0..inner_hops) {
+            let Some(ViewNode::Use(inner)) = self.components.get(cur_comp).and_then(|c| c.view.first()) else {
+                break;
+            };
+            cur_filled = self.filled_slots_for_use(inner, &cur_filled);
+            cur_comp = inner.component.0;
+        }
+        cur_filled
     }
 
     fn test_nodes_survive_filled(
@@ -3688,17 +3713,18 @@ impl<'a> Checker<'a> {
                     } else {
                         match lead {
                             Leads::Element(element, view, lead_uses) => {
+                                let inner_hops = lead_uses.len().saturating_sub(1);
                                 let mut cand_steps = steps.clone();
                                 for span in self.meter.each(lead_uses) {
                                     cand_steps.push(RawStep::UseComponent { span });
                                 }
                                 self.meter.charge(cand_steps.len().saturating_add(under.len()).saturating_add(scopes.len()).saturating_add(1));
-                                let lead_filled = if view == used.component.0 { &child_filled } else { filled_slots };
+                                let lead_filled = self.lead_filled_slots(used, filled_slots, inner_hops);
                                 let cand = self.make_candidate(
                                     screen,
                                     view,
                                     element,
-                                    lead_filled,
+                                    &lead_filled,
                                     pruned,
                                     cand_steps,
                                     scopes.clone(),
@@ -3893,6 +3919,7 @@ impl<'a> Checker<'a> {
                         } else {
                             match lead {
                                 Leads::Element(element, view, lead_uses) => {
+                                    let inner_hops = lead_uses.len().saturating_sub(1);
                                     let mut cand_steps = steps.clone();
                                     // First step enters the `for` region by row key, followed
                                     // by any inner component wrapper uses from `leads`.
@@ -3907,12 +3934,12 @@ impl<'a> Checker<'a> {
                                         cand_steps.push(RawStep::UseComponent { span });
                                     }
                                     self.meter.charge(cand_steps.len().saturating_add(under.len()).saturating_add(scopes.len()).saturating_add(1));
-                                    let lead_filled = if view == row.row.component.0 { &row_filled } else { filled_slots };
+                                    let lead_filled = self.lead_filled_slots(&row.row, filled_slots, inner_hops);
                                     let cand = self.make_candidate(
                                         screen,
                                         view,
                                         element,
-                                        lead_filled,
+                                        &lead_filled,
                                         pruned,
                                         cand_steps,
                                         scopes.clone(),

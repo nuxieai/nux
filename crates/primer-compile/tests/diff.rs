@@ -2088,5 +2088,98 @@ component Home
         !diff_programs(&c_cf_a, &c_cf_b).is_empty(),
         "omitting conditionally forwarded slot must keep inner fallback button visible in semantic diff"
     );
+
+    // 5. Codex R2 P1 #1: Self-nested `Card { slot lead { Card { slot lead { button } } } }`
+    //    must not treat the inner `Card` as a cycle in semantic diff.
+    let nested_card_a = r#"
+routes nav
+  home "/"
+send ping(tag: string)  needs client
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action act_a
+    ping(tag="a")
+  action act_b
+    ping(tag="b")
+  view
+    for e in stack(nav) key=e.id
+      Home(act_a=act_a, act_b=act_b)
+component Card
+  slot lead
+  view
+    column
+      children lead
+component Home
+  props
+    act_a: action
+    act_b: action
+  view
+    Card
+      slot lead
+        Card
+          slot lead
+            button id="inner_btn" press=act_a
+              text "Inner"
+"#;
+    let nested_card_b = nested_card_a.replace("button id=\"inner_btn\" press=act_a", "button id=\"inner_btn\" press=act_b");
+    let c_nc_a = check_ok(&[("main.pr", nested_card_a)]);
+    let c_nc_b = check_ok(&[("main.pr", &nested_card_b)]);
+    assert!(
+        !diff_programs(&c_nc_a, &c_nc_b).is_empty(),
+        "editing button inside self-nested Card slot fill must surface in semantic diff"
+    );
+
+    // 6. Codex R2 P1 #2: Caller button in `slot lead` sharing `id="tap"` with receiver's
+    //    own `button id="tap"` must not be overwritten in diff entry map.
+    let same_id_a = r#"
+routes nav
+  home "/"
+send ping(tag: string)  needs client
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action act_a
+    ping(tag="a")
+  action act_b
+    ping(tag="b")
+  view
+    for e in stack(nav) key=e.id
+      Home(act_a=act_a, act_b=act_b)
+component Card
+  props
+    own_act: action
+  slot lead
+  view
+    column
+      children lead
+      button id="tap" press=own_act
+        text "Own"
+component Home
+  props
+    act_a: action
+    act_b: action
+  view
+    Card(own_act=act_a)
+      slot lead
+        button id="tap" press=act_a
+          text "Supplied"
+"#;
+    let same_id_b = same_id_a.replace(
+        "      slot lead\n        button id=\"tap\" press=act_a",
+        "      slot lead\n        button id=\"tap\" press=act_b",
+    );
+    let c_si_a = check_ok(&[("main.pr", same_id_a)]);
+    let c_si_b = check_ok(&[("main.pr", &same_id_b)]);
+    assert!(
+        !diff_programs(&c_si_a, &c_si_b).is_empty(),
+        "editing slot-supplied button sharing id with receiver button must surface in semantic diff"
+    );
 }
 
