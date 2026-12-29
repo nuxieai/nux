@@ -49,8 +49,8 @@ use primer_plan::{
 
 use crate::Engine;
 use crate::runner::{
-    LiveControlCandidate, NextTimes, ReadScreenState, StandaloneSession, StepDriver, WaitingTy,
-    run_one, waiting_type,
+    LiveControlCandidate, NextTimes, ReadScreenState, RetriggerAction, StandaloneSession,
+    StepDriver, WaitingTy, run_one, waiting_type,
 };
 
 /// Default exploration budgets matching Spec §1.4.
@@ -397,7 +397,7 @@ fn build_finding_groups(findings: &[ExploreFinding]) -> Vec<ExploreFindingGroup>
     let mut groups: Vec<ExploreFindingGroup> = Vec::new();
     for (idx, finding) in findings.iter().enumerate() {
         let target = finding.kind.target_key();
-        let failure_kind = finding.kind.tag().to_owned();
+        let failure_kind = finding.category.as_str().to_owned();
         let key = (
             finding.entry_point.clone(),
             target.clone(),
@@ -2005,7 +2005,6 @@ struct StoryPrescan {
     story_answer_samples: BTreeMap<ExternId, StoryAnswerSample>,
     call_replies: BTreeMap<u64, ObservedStoryReply>,
     extern_replies: BTreeMap<ExternId, Vec<ObservedStoryReply>>,
-    step_dispatched_args: Vec<(usize, ExternId, Vec<Value>)>,
     observed_armed_tasks: BTreeMap<usize, ArmedTaskObserved>,
     fired_tasks: BTreeSet<usize>,
 }
@@ -2097,7 +2096,6 @@ fn prescan_story(
     let mut story_answer_samples: BTreeMap<ExternId, StoryAnswerSample> = BTreeMap::new();
     let mut call_replies: BTreeMap<u64, ObservedStoryReply> = BTreeMap::new();
     let mut extern_replies: BTreeMap<ExternId, Vec<ObservedStoryReply>> = BTreeMap::new();
-    let mut step_dispatched_args: Vec<(usize, ExternId, Vec<Value>)> = Vec::new();
     let mut observed_armed_tasks: BTreeMap<usize, ArmedTaskObserved> = BTreeMap::new();
     let mut fired_tasks: BTreeSet<usize> = BTreeSet::new();
 
@@ -2113,7 +2111,6 @@ fn prescan_story(
 
     for (step_idx, written) in test.steps.iter().enumerate() {
         let prev_fired = snapshot_task_fired(&driver.session);
-        let before_calls_len = driver.session.calls_made.len();
 
         let pending_reply_info = if let Act::Reply { ext, reply } = &written.act {
             story_answered_externs.insert(*ext);
@@ -2173,12 +2170,6 @@ fn prescan_story(
             }
         }
 
-        if let Some(added) = driver.session.calls_made.get(before_calls_len..) {
-            for (_, ext, args) in added {
-                step_dispatched_args.push((step_idx, *ext, args.clone()));
-            }
-        }
-
         observe_session_tasks(
             plan,
             &driver.session,
@@ -2194,7 +2185,6 @@ fn prescan_story(
         story_answer_samples,
         call_replies,
         extern_replies,
-        step_dispatched_args,
         observed_armed_tasks,
         fired_tasks,
     })
@@ -2286,94 +2276,6 @@ fn value_contains_text(values: &[Value], needle: &str) -> bool {
     !needle.is_empty() && values.iter().any(|v| visit(v, needle, 0))
 }
 
-fn value_appears_in_args(args: &[Value], candidate: &Value) -> bool {
-    fn is_meaningful_scalar(v: &Value) -> bool {
-        match v {
-            Value::Text(s) => !s.is_empty(),
-            Value::Number(_) | Value::Bool(_) | Value::Duration(_) => true,
-            Value::Some(inner) => is_meaningful_scalar(inner),
-            _ => false,
-        }
-    }
-    fn visit(val: &Value, target: &Value, depth: usize) -> bool {
-        if depth > 16 {
-            return false;
-        }
-        if val == target {
-            return true;
-        }
-        match val {
-            Value::Some(inner) => visit(inner, target, depth.saturating_add(1)),
-            Value::List(items) | Value::Record(items) => items
-                .iter()
-                .any(|item| visit(item, target, depth.saturating_add(1))),
-            _ => false,
-        }
-    }
-    is_meaningful_scalar(candidate) && args.iter().any(|arg| visit(arg, candidate, 0))
-}
-
-fn collect_own_slots(view: &View) -> BTreeMap<(u64, String), Vec<Value>> {
-    let mut map = BTreeMap::new();
-    for inst in &view.instances {
-        if let Some(state) = &inst.state
-            && !state.slots.is_empty()
-        {
-            map.insert((inst.instance.0, String::new()), state.slots.clone());
-        }
-        let mut paths: Vec<Vec<Step>> = Vec::with_capacity(inst.nested.len());
-        for nested in &inst.nested {
-            let mut path = nested
-                .parent
-                .and_then(|p| paths.get(p as usize))
-                .cloned()
-                .unwrap_or_default();
-            path.push(nested.step.clone());
-            if !nested.state.slots.is_empty() {
-                map.insert(
-                    (inst.instance.0, format_path(&path)),
-                    nested.state.slots.clone(),
-                );
-            }
-            paths.push(path);
-        }
-    }
-    map
-}
-
-fn slot_matching_args_changed(
-    before: &StandaloneSession<'_>,
-    after: &StandaloneSession<'_>,
-    orig_args: &[Value],
-) -> bool {
-    if orig_args.is_empty() {
-        return false;
-    }
-    let router_slot = before.plan.tables().router.map(|r| r.slot.index());
-    if let (Some(b), Some(a)) = (before.record(), after.record()) {
-        for (idx, (vb, va)) in b.state().slots().iter().zip(a.state().slots()).enumerate() {
-            if Some(idx) == router_slot {
-                continue;
-            }
-            if vb != va && value_appears_in_args(orig_args, vb) {
-                return true;
-            }
-        }
-    }
-    let own_before = collect_own_slots(before.view());
-    let own_after = collect_own_slots(after.view());
-    for (key, slots_b) in &own_before {
-        if let Some(slots_a) = own_after.get(key) {
-            for (vb, va) in slots_b.iter().zip(slots_a.iter()) {
-                if vb != va && value_appears_in_args(orig_args, vb) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 fn synthesize_alt_text(prior: &str, maxlength: Option<u32>) -> String {
     let max_chars = maxlength.map(|m| m as usize);
     let candidate = format!("{prior}2");
@@ -2424,7 +2326,7 @@ fn format_clock_delta(delta_ms: i64) -> Option<(i64, String)> {
 struct StaleWriteAnalysis {
     mutated: bool,
     elevated_error: bool,
-    first_expect_state: Option<String>,
+    expect_candidates: Vec<String>,
 }
 
 fn analyze_stale_write(
@@ -2438,14 +2340,26 @@ fn analyze_stale_write(
     let t = plan.tables();
     let router_slot = t.router.map(|r| r.slot.index());
 
-    let route_or_ended_changed = after_reply.stack_routes() != after_interleave.stack_routes()
-        || after_reply.ended() != after_interleave.ended();
+    let routes1 = after_interleave.stack_routes();
+    let routes2 = after_reply.stack_routes();
+    let ended1 = after_interleave.ended();
+    let ended2 = after_reply.ended();
+    let route_or_ended_changed = routes2 != routes1 || ended2 != ended1;
     let sends_added = after_reply.sends_made.len() > after_interleave.sends_made.len();
 
     let mut non_busy_root_mutated = false;
     let mut busy_lock_released = false;
     let mut persisted_slot_mutated = false;
-    let mut first_expect_state: Option<String> = None;
+    let mut expect_candidates: Vec<String> = Vec::new();
+
+    if route_or_ended_changed
+        && (routes1.last() != routes2.last() || (ended2.is_some() && ended1.is_none()))
+    {
+        expect_candidates.push(match routes1.last() {
+            Some(r) => format!("expect route {r}"),
+            None => "expect route none".to_owned(),
+        });
+    }
 
     if let (Some(r1), Some(r2)) = (after_interleave.record(), after_reply.record()) {
         let slots_pre = pre_dispatch.record().map(|r| r.state().slots());
@@ -2474,11 +2388,13 @@ fn analyze_stale_write(
                 if slot_row.persist {
                     persisted_slot_mutated = true;
                 }
-                if first_expect_state.is_none()
-                    && let Some(slot_name) = t.string(slot_row.name)
+                if let Some(slot_name) = t.string(slot_row.name)
                     && let Some(lit) = primer_literal(plan, slot_row.ty, v1)
                 {
-                    first_expect_state = Some(format!("expect state {slot_name} == {lit}"));
+                    let stmt = format!("expect state {slot_name} == {lit}");
+                    if !expect_candidates.contains(&stmt) {
+                        expect_candidates.push(stmt);
+                    }
                 }
             }
         }
@@ -2499,10 +2415,27 @@ fn analyze_stale_write(
     let elevated_error =
         route_or_ended_changed || persisted_slot_mutated || armed_new_task;
 
+    if mutated {
+        for stmt in after_interleave.ui_regression_assertions(after_reply, target.pending_mask()) {
+            if !expect_candidates.contains(&stmt) {
+                expect_candidates.push(stmt);
+            }
+        }
+        if let Some(added_sends) = after_reply.sends_made.get(after_interleave.sends_made.len()..) {
+            for sent in added_sends {
+                let name = extern_name(plan, sent.send);
+                let stmt = format!("expect not sent {name}");
+                if !expect_candidates.contains(&stmt) {
+                    expect_candidates.push(stmt);
+                }
+            }
+        }
+    }
+
     StaleWriteAnalysis {
         mutated,
         elevated_error,
-        first_expect_state,
+        expect_candidates,
     }
 }
 
@@ -2548,7 +2481,7 @@ fn classify_interleaving_outcome(
     target: PendingTarget,
     interleaving: InterleavingKind,
     is_offline_failure: bool,
-) -> Option<(ExploreCategory, ExploreSeverity, Option<String>)> {
+) -> Option<(ExploreCategory, ExploreSeverity, Vec<String>)> {
     if matches!(after_reply.ended(), Some(Ending::Fault(_))) {
         return None;
     }
@@ -2561,6 +2494,17 @@ fn classify_interleaving_outcome(
     let overlays1 = after_interleave.live_overlay_count();
     let overlays2 = after_reply.live_overlay_count();
 
+    let route_expect = || -> Vec<String> {
+        if routes1.last() != routes2.last() || (ended2.is_some() && ended1.is_none()) {
+            vec![match routes1.last() {
+                Some(r) => format!("expect route {r}"),
+                None => "expect route none".to_owned(),
+            }]
+        } else {
+            Vec::new()
+        }
+    };
+
     match interleaving {
         InterleavingKind::Dismiss(dismiss_kind) => {
             let route_changed_on_dismiss = routes1 != routes0;
@@ -2568,37 +2512,17 @@ fn classify_interleaving_outcome(
                 && (routes2.len() < routes1.len()
                     || (ended2.is_some() && ended1.is_none() && !routes1.is_empty()))
             {
-                let expect = if routes1.last() != routes2.last()
-                    || (ended2.is_some() && ended1.is_none())
-                {
-                    Some(match routes1.last() {
-                        Some(r) => format!("expect route {r}"),
-                        None => "expect route none".to_owned(),
-                    })
-                } else {
-                    None
-                };
                 return Some((
                     ExploreCategory::LateReplyDuplicateNavigation,
                     ExploreSeverity::Error,
-                    expect,
+                    route_expect(),
                 ));
             }
             if routes2 != routes1 || (ended2.is_some() && ended1.is_none()) {
-                let expect = if routes1.last() != routes2.last()
-                    || (ended2.is_some() && ended1.is_none())
-                {
-                    Some(match routes1.last() {
-                        Some(r) => format!("expect route {r}"),
-                        None => "expect route none".to_owned(),
-                    })
-                } else {
-                    None
-                };
                 return Some((
                     ExploreCategory::LateReplyRouteHijack,
                     ExploreSeverity::Error,
-                    expect,
+                    route_expect(),
                 ));
             }
             if overlays2 > overlays1 {
@@ -2612,7 +2536,7 @@ fn classify_interleaving_outcome(
                 return Some((
                     ExploreCategory::LateReplyStaleWrite,
                     ExploreSeverity::Warning,
-                    analysis.first_expect_state,
+                    analysis.expect_candidates,
                 ));
             }
             if dismiss_kind == DismissKind::OverlayDismissed {
@@ -2632,7 +2556,7 @@ fn classify_interleaving_outcome(
                     return Some((
                         ExploreCategory::LateReplyStaleWrite,
                         sev,
-                        analysis.first_expect_state,
+                        analysis.expect_candidates,
                     ));
                 }
             }
@@ -2651,7 +2575,7 @@ fn classify_interleaving_outcome(
                 return Some((
                     ExploreCategory::LateReplyStaleWrite,
                     ExploreSeverity::Warning,
-                    analysis.first_expect_state,
+                    analysis.expect_candidates,
                 ));
             }
             None
@@ -2672,19 +2596,11 @@ fn classify_interleaving_outcome(
             } else {
                 ExploreSeverity::Warning
             };
-            let expect = if routes2 != routes1 || (ended2.is_some() && ended1.is_none()) {
-                if routes1.last() != routes2.last() || (ended2.is_some() && ended1.is_none()) {
-                    Some(match routes1.last() {
-                        Some(r) => format!("expect route {r}"),
-                        None => "expect route none".to_owned(),
-                    })
-                } else {
-                    analysis.first_expect_state
-                }
-            } else {
-                analysis.first_expect_state
-            };
-            Some((ExploreCategory::LateReplyStaleWrite, sev, expect))
+            Some((
+                ExploreCategory::LateReplyStaleWrite,
+                sev,
+                analysis.expect_candidates,
+            ))
         }
         InterleavingKind::ClockAdvance => {
             let route_changed = routes1 != routes0;
@@ -2693,39 +2609,19 @@ fn classify_interleaving_outcome(
                 && (routes2.len() < routes1.len()
                     || (ended2.is_some() && ended1.is_none() && !routes1.is_empty()))
             {
-                let expect = if routes1.last() != routes2.last()
-                    || (ended2.is_some() && ended1.is_none())
-                {
-                    Some(match routes1.last() {
-                        Some(r) => format!("expect route {r}"),
-                        None => "expect route none".to_owned(),
-                    })
-                } else {
-                    None
-                };
                 return Some((
                     ExploreCategory::LateReplyDuplicateNavigation,
                     ExploreSeverity::Error,
-                    expect,
+                    route_expect(),
                 ));
             }
             if (route_changed || overlay_dismissed)
                 && (routes2 != routes1 || (ended2.is_some() && ended1.is_none()))
             {
-                let expect = if routes1.last() != routes2.last()
-                    || (ended2.is_some() && ended1.is_none())
-                {
-                    Some(match routes1.last() {
-                        Some(r) => format!("expect route {r}"),
-                        None => "expect route none".to_owned(),
-                    })
-                } else {
-                    None
-                };
                 return Some((
                     ExploreCategory::LateReplyRouteHijack,
                     ExploreSeverity::Error,
-                    expect,
+                    route_expect(),
                 ));
             }
             if overlay_dismissed && overlays2 > overlays1 {
@@ -2739,7 +2635,7 @@ fn classify_interleaving_outcome(
                 return Some((
                     ExploreCategory::LateReplyStaleWrite,
                     ExploreSeverity::Warning,
-                    analysis.first_expect_state,
+                    analysis.expect_candidates,
                 ));
             }
             if overlay_dismissed {
@@ -2759,7 +2655,7 @@ fn classify_interleaving_outcome(
                     return Some((
                         ExploreCategory::LateReplyStaleWrite,
                         sev,
-                        analysis.first_expect_state,
+                        analysis.expect_candidates,
                     ));
                 }
             }
@@ -2778,7 +2674,7 @@ fn classify_interleaving_outcome(
                 return Some((
                     ExploreCategory::LateReplyStaleWrite,
                     ExploreSeverity::Warning,
-                    analysis.first_expect_state,
+                    analysis.expect_candidates,
                 ));
             }
             None
@@ -2929,7 +2825,6 @@ struct StoryExplorer<'a> {
     story_answer_samples: BTreeMap<ExternId, StoryAnswerSample>,
     call_replies: BTreeMap<u64, ObservedStoryReply>,
     extern_replies: BTreeMap<ExternId, Vec<ObservedStoryReply>>,
-    step_dispatched_args: Vec<(usize, ExternId, Vec<Value>)>,
     observed_armed_tasks: BTreeMap<usize, ArmedTaskObserved>,
     fired_tasks: BTreeSet<usize>,
     explored_branches: usize,
@@ -3164,7 +3059,7 @@ impl<'a> StoryExplorer<'a> {
         allow_clock_arg_stale: bool,
         category: ExploreCategory,
         severity: ExploreSeverity,
-        expect_step: Option<String>,
+        expect_candidates: &[String],
         destination_route: Option<String>,
     ) {
         let dedup = (
@@ -3190,12 +3085,12 @@ impl<'a> StoryExplorer<'a> {
         }
 
         let mut verified_repro: Option<(String, String)> = None;
-        for chosen_step in step_choices {
+        'search: for chosen_step in step_choices {
             let title = format!(
                 "explore: {} — late {ext_name} after {chosen_step}",
                 self.test.name
             );
-            if let Some(ref expect_line) = expect_step {
+            for expect_line in expect_candidates {
                 let candidate = format_repro_test(
                     &title,
                     &self.test.settings,
@@ -3219,29 +3114,8 @@ impl<'a> StoryExplorer<'a> {
                     self.compile_repro,
                 ) {
                     verified_repro = Some((chosen_step.to_owned(), candidate));
-                    break;
+                    break 'search;
                 }
-            }
-            let fallback = format_repro_test(
-                &title,
-                &self.test.settings,
-                &self.person_suffix,
-                prefix_lines,
-                &[chosen_step.to_owned(), settlement_step.to_owned()],
-            );
-            if verify_interleaving_repro(
-                self.built,
-                &fallback,
-                false,
-                category,
-                call.target,
-                interleaving_kind,
-                is_offline_failure,
-                allow_clock_arg_stale,
-                self.compile_repro,
-            ) {
-                verified_repro = Some((chosen_step.to_owned(), fallback));
-                break;
             }
         }
         let Some((used_interleaving_step, repro_test)) = verified_repro else {
@@ -3349,6 +3223,45 @@ impl<'a> StoryExplorer<'a> {
             return;
         }
 
+        let classify_settlement =
+            |after_settled: &StandaloneSession<'_>, is_offline: bool| {
+                classify_interleaving_outcome(
+                    pre_dispatch,
+                    dispatched,
+                    after_interleave,
+                    after_settled,
+                    call.target,
+                    interleaving_kind,
+                    is_offline,
+                )
+                .or_else(|| {
+                    (allow_clock_arg_stale
+                        && matches!(interleaving_kind, InterleavingKind::ClockAdvance))
+                    .then(|| {
+                        let analysis = analyze_stale_write(
+                            pre_dispatch,
+                            dispatched,
+                            after_interleave,
+                            after_settled,
+                            call.target,
+                        );
+                        analysis.mutated.then(|| {
+                            let sev = if analysis.elevated_error {
+                                ExploreSeverity::Error
+                            } else {
+                                ExploreSeverity::Warning
+                            };
+                            (
+                                ExploreCategory::LateReplyStaleWrite,
+                                sev,
+                                analysis.expect_candidates,
+                            )
+                        })
+                    })
+                    .flatten()
+                })
+            };
+
         // (a) Late success using the story's observed reply payload.
         if let Some(obs) = self.preferred_reply_for(dispatched, call, ext_name)
             && self.try_consume_branch()
@@ -3373,75 +3286,31 @@ impl<'a> StoryExplorer<'a> {
                         &[interleaving_step.to_owned(), obs.step_text.clone()],
                         fault_code,
                     );
-                } else {
-                    let hit = if allow_clock_arg_stale
-                        && matches!(interleaving_kind, InterleavingKind::ClockAdvance)
-                    {
-                        classify_interleaving_outcome(
-                            pre_dispatch,
-                            dispatched,
-                            after_interleave,
-                            &after_reply,
-                            call.target,
-                            interleaving_kind,
-                            false,
-                        )
-                        .or_else(|| {
-                            let analysis = analyze_stale_write(
-                                pre_dispatch,
-                                dispatched,
-                                after_interleave,
-                                &after_reply,
-                                call.target,
-                            );
-                            analysis.mutated.then(|| {
-                                let sev = if analysis.elevated_error {
-                                    ExploreSeverity::Error
-                                } else {
-                                    ExploreSeverity::Warning
-                                };
-                                (
-                                    ExploreCategory::LateReplyStaleWrite,
-                                    sev,
-                                    analysis.first_expect_state,
-                                )
-                            })
-                        })
-                    } else {
-                        classify_interleaving_outcome(
-                            pre_dispatch,
-                            dispatched,
-                            after_interleave,
-                            &after_reply,
-                            call.target,
-                            interleaving_kind,
-                            false,
-                        )
-                    };
-                    if let Some((category, severity, expect_step)) = hit {
-                        let destination_route = after_reply.stack_routes().last().cloned();
-                        self.record_interleaving_finding(
-                            call,
-                            depth,
-                            step_line,
-                            entry_point,
-                            ext_name,
-                            call_trigger,
-                            prefix_lines,
-                            branch_path,
-                            causal_steps,
-                            interleaving_step,
-                            alt_interleaving_step,
-                            &obs.step_text,
-                            interleaving_kind,
-                            false,
-                            allow_clock_arg_stale,
-                            category,
-                            severity,
-                            expect_step,
-                            destination_route,
-                        );
-                    }
+                } else if let Some((category, severity, expect_candidates)) =
+                    classify_settlement(&after_reply, false)
+                {
+                    let destination_route = after_reply.stack_routes().last().cloned();
+                    self.record_interleaving_finding(
+                        call,
+                        depth,
+                        step_line,
+                        entry_point,
+                        ext_name,
+                        call_trigger,
+                        prefix_lines,
+                        branch_path,
+                        causal_steps,
+                        interleaving_step,
+                        alt_interleaving_step,
+                        &obs.step_text,
+                        interleaving_kind,
+                        false,
+                        allow_clock_arg_stale,
+                        category,
+                        severity,
+                        &expect_candidates,
+                        destination_route,
+                    );
                 }
             }
         }
@@ -3469,16 +3338,8 @@ impl<'a> StoryExplorer<'a> {
                         &[interleaving_step.to_owned(), fail_step],
                         fault_code,
                     );
-                } else if let Some((category, severity, expect_step)) =
-                    classify_interleaving_outcome(
-                        pre_dispatch,
-                        dispatched,
-                        after_interleave,
-                        &after_fail,
-                        call.target,
-                        interleaving_kind,
-                        true,
-                    )
+                } else if let Some((category, severity, expect_candidates)) =
+                    classify_settlement(&after_fail, true)
                 {
                     let destination_route = after_fail.stack_routes().last().cloned();
                     self.record_interleaving_finding(
@@ -3496,10 +3357,10 @@ impl<'a> StoryExplorer<'a> {
                         &fail_step,
                         interleaving_kind,
                         true,
-                        false,
+                        allow_clock_arg_stale,
                         category,
                         severity,
-                        expect_step,
+                        &expect_candidates,
                         destination_route,
                     );
                 }
@@ -3622,7 +3483,9 @@ impl<'a> StoryExplorer<'a> {
                 DismissKind::RouteChanged
             } else if overlays1 < overlays0 {
                 DismissKind::OverlayDismissed
-            } else if let Some((ref id, ref label)) = tap_meta
+            } else if overlays0 == 0
+                && let Some((ref id, ref label)) = tap_meta
+                && is_dismiss_control(id, label.as_deref())
                 && !is_tooltip_control(id, label.as_deref())
                 && (has_imperative_settlement_effect(dispatched, &after_move)
                     || live_ui_snapshot(&after_move) != live_ui_snapshot(dispatched))
@@ -3675,6 +3538,7 @@ impl<'a> StoryExplorer<'a> {
         branch_path: &[String],
         causal_steps: &[CausalStep],
         trigger_element: Option<&Element>,
+        trigger_action: Option<&RetriggerAction>,
         prior_typed_inputs: &BTreeMap<String, (Element, String)>,
         orig_args: &[Value],
     ) {
@@ -3683,18 +3547,15 @@ impl<'a> StoryExplorer<'a> {
                 element: Element,
                 typed: Typed,
                 new_text: String,
-                later_step_idx: Option<usize>,
                 step_text: String,
             },
             Select {
                 element: Element,
                 value: String,
-                later_step_idx: usize,
                 step_text: String,
             },
             Tap {
                 element: Element,
-                later_step_idx: usize,
                 step_text: String,
             },
         }
@@ -3705,8 +3566,7 @@ impl<'a> StoryExplorer<'a> {
 
         // 1. Subsequent story `type`, `select`, and `tap` steps.
         if let Some(rest) = self.test.steps.get(step_idx.saturating_add(1)..) {
-            for (rel_idx, later) in rest.iter().enumerate() {
-                let later_idx = step_idx.saturating_add(1).saturating_add(rel_idx);
+            for later in rest {
                 match &later.act {
                     Act::Type {
                         element,
@@ -3724,7 +3584,6 @@ impl<'a> StoryExplorer<'a> {
                                 element: element.clone(),
                                 typed: Typed::Text(text.clone()),
                                 new_text: text.clone(),
-                                later_step_idx: Some(later_idx),
                                 step_text,
                             });
                         }
@@ -3739,7 +3598,6 @@ impl<'a> StoryExplorer<'a> {
                             edits.push(ArgEdit::Select {
                                 element: element.clone(),
                                 value: value.clone(),
-                                later_step_idx: later_idx,
                                 step_text,
                             });
                         }
@@ -3755,7 +3613,6 @@ impl<'a> StoryExplorer<'a> {
                         if !step_text.is_empty() && seen_step_texts.insert(step_text.clone()) {
                             edits.push(ArgEdit::Tap {
                                 element: element.clone(),
-                                later_step_idx: later_idx,
                                 step_text,
                             });
                         }
@@ -3787,7 +3644,6 @@ impl<'a> StoryExplorer<'a> {
                     element: element.clone(),
                     typed: Typed::Text(alt_text.clone()),
                     new_text: alt_text,
-                    later_step_idx: None,
                     step_text,
                 });
             }
@@ -3812,12 +3668,11 @@ impl<'a> StoryExplorer<'a> {
             }
             let prev_fired = snapshot_task_fired(dispatched);
             let mut after_change = dispatched.clone();
-            let (step_text, later_step_idx, input_changed_arg) = match &edit {
+            let (step_text, edit_retrigger, input_changed_arg) = match &edit {
                 ArgEdit::Type {
                     element,
                     typed,
                     new_text,
-                    later_step_idx,
                     step_text,
                 } => {
                     let prev_val = dispatched.element_input_value(element);
@@ -3827,28 +3682,37 @@ impl<'a> StoryExplorer<'a> {
                     let changed_arg = prev_val.as_deref().is_some_and(|old| {
                         old != new_text.as_str() && value_contains_text(orig_args, old)
                     });
-                    (step_text.clone(), *later_step_idx, changed_arg)
+                    (
+                        step_text.clone(),
+                        Some(RetriggerAction::TypeText {
+                            element: element.clone(),
+                            text: new_text.clone(),
+                        }),
+                        changed_arg,
+                    )
                 }
                 ArgEdit::Select {
                     element,
                     value,
-                    later_step_idx,
                     step_text,
                 } => {
                     if after_change.select_element(element, value).is_err() {
                         continue;
                     }
-                    (step_text.clone(), Some(*later_step_idx), false)
+                    (
+                        step_text.clone(),
+                        Some(RetriggerAction::Select {
+                            element: element.clone(),
+                            value: value.clone(),
+                        }),
+                        false,
+                    )
                 }
-                ArgEdit::Tap {
-                    element,
-                    later_step_idx,
-                    step_text,
-                } => {
+                ArgEdit::Tap { element, step_text } => {
                     if after_change.tap_element(element).is_err() {
                         continue;
                     }
-                    (step_text.clone(), Some(*later_step_idx), false)
+                    (step_text.clone(), None, false)
                 }
             };
             self.observe_tasks(&after_change, step_line, &prev_fired);
@@ -3887,20 +3751,42 @@ impl<'a> StoryExplorer<'a> {
                     }),
                 PendingTarget::Read(_) => false,
             };
-            let story_later_diff_args = later_step_idx.is_some_and(|idx| {
-                self.step_dispatched_args
-                    .iter()
-                    .any(|(s_idx, ext, args)| {
-                        *s_idx >= idx && *ext == call.ext && args.as_slice() != orig_args
-                    })
-            });
-            let slot_arg_changed = slot_matching_args_changed(dispatched, &after_change, orig_args);
 
-            let altered_args = input_changed_arg
-                || dispatched_diff_args
-                || queued_diff_args
-                || story_later_diff_args
-                || slot_arg_changed;
+            let altered_args = if dispatched_diff_args || queued_diff_args {
+                true
+            } else if let PendingTarget::Mutation(mid) = call.target {
+                match trigger_action {
+                    Some(act @ (RetriggerAction::Tap(_) | RetriggerAction::TypeEnter(_))) => {
+                        match after_change.probe_retrigger_args(
+                            pre_dispatch,
+                            dispatched,
+                            mid,
+                            call.ext,
+                            act,
+                        ) {
+                            Some(probed) => probed.as_slice() != orig_args,
+                            None => input_changed_arg,
+                        }
+                    }
+                    Some(RetriggerAction::TypeText { .. } | RetriggerAction::Select { .. }) => {
+                        match edit_retrigger.as_ref().and_then(|act| {
+                            dispatched.probe_retrigger_args(
+                                pre_dispatch,
+                                dispatched,
+                                mid,
+                                call.ext,
+                                act,
+                            )
+                        }) {
+                            Some(probed) => probed.as_slice() != orig_args,
+                            None => input_changed_arg,
+                        }
+                    }
+                    None => input_changed_arg,
+                }
+            } else {
+                false
+            };
             if !altered_args {
                 continue;
             }
@@ -3947,6 +3833,7 @@ impl<'a> StoryExplorer<'a> {
         prefix_lines: &[String],
         branch_path: &[String],
         causal_steps: &[CausalStep],
+        trigger_action: Option<&RetriggerAction>,
         orig_args: &[Value],
     ) {
         let Some(wake) = dispatched.record().and_then(Record::wake) else {
@@ -3966,6 +3853,14 @@ impl<'a> StoryExplorer<'a> {
             return;
         }
 
+        let before_calls_len = dispatched.calls_made.len();
+        let before_waiting_len = match call.target {
+            PendingTarget::Mutation(mid) => dispatched
+                .record()
+                .and_then(|r| r.mutations().get(mid.index()))
+                .map_or(0, |m| m.waiting.len()),
+            PendingTarget::Read(_) => 0,
+        };
         let prev_fired = snapshot_task_fired(dispatched);
         let mut after_clock = dispatched.clone();
         let mut branch_times = dispatched_times.clone();
@@ -4000,7 +3895,39 @@ impl<'a> StoryExplorer<'a> {
             return;
         }
 
-        let args_altered = slot_matching_args_changed(dispatched, &after_clock, orig_args);
+        let dispatched_diff_args = after_clock
+            .calls_made
+            .get(before_calls_len..)
+            .is_some_and(|slice| {
+                slice
+                    .iter()
+                    .any(|(_, ext, args)| *ext == call.ext && args.as_slice() != orig_args)
+            });
+        let queued_diff_args = match call.target {
+            PendingTarget::Mutation(mid) => after_clock
+                .record()
+                .and_then(|r| r.mutations().get(mid.index()))
+                .and_then(|m| m.waiting.get(before_waiting_len..))
+                .is_some_and(|slice| {
+                    slice
+                        .iter()
+                        .any(|w| w.ext == call.ext && w.arguments.as_slice() != orig_args)
+                }),
+            PendingTarget::Read(_) => false,
+        };
+        let args_altered = if dispatched_diff_args || queued_diff_args {
+            true
+        } else if let (
+            PendingTarget::Mutation(mid),
+            Some(act @ (RetriggerAction::Tap(_) | RetriggerAction::TypeEnter(_))),
+        ) = (call.target, trigger_action)
+        {
+            after_clock
+                .probe_retrigger_args(pre_dispatch, dispatched, mid, call.ext, act)
+                .is_some_and(|probed| probed.as_slice() != orig_args)
+        } else {
+            false
+        };
         self.settle_interleaving_branch(
             pre_dispatch,
             dispatched,
@@ -4204,6 +4131,7 @@ impl<'a> StoryExplorer<'a> {
                 &next_branch_path,
                 &next_causal,
                 recovery_element,
+                None,
                 recovery_expect_extern,
                 true,
                 false,
@@ -4227,6 +4155,7 @@ impl<'a> StoryExplorer<'a> {
         branch_path: &[String],
         causal_steps: &[CausalStep],
         trigger_element: Option<&Element>,
+        trigger_action: Option<&RetriggerAction>,
         retry_expect_extern: Option<&str>,
         triggered_by_user: bool,
         direct_user_refresh: bool,
@@ -4656,6 +4585,7 @@ impl<'a> StoryExplorer<'a> {
                 branch_path,
                 causal_steps,
                 trigger_element,
+                trigger_action,
                 prior_typed_inputs,
                 &orig_args,
             );
@@ -4673,6 +4603,7 @@ impl<'a> StoryExplorer<'a> {
                 prefix_lines,
                 branch_path,
                 causal_steps,
+                trigger_action,
                 &orig_args,
             );
         }
@@ -4817,7 +4748,6 @@ fn explore_story(
         story_answer_samples: prescan.story_answer_samples,
         call_replies: prescan.call_replies,
         extern_replies: prescan.extern_replies,
-        step_dispatched_args: prescan.step_dispatched_args,
         observed_armed_tasks: prescan.observed_armed_tasks,
         fired_tasks: prescan.fired_tasks,
         explored_branches: 0,
@@ -4890,6 +4820,25 @@ fn explore_story(
             Act::Tap(el) | Act::Press(el) => Some(el),
             _ => None,
         };
+        let trigger_action = match &written.act {
+            Act::Tap(el) | Act::Press(el) => Some(RetriggerAction::Tap(el.clone())),
+            Act::Type {
+                element,
+                typed: Typed::Enter,
+            } => Some(RetriggerAction::TypeEnter(element.clone())),
+            Act::Type {
+                element,
+                typed: Typed::Text(text),
+            } => Some(RetriggerAction::TypeText {
+                element: element.clone(),
+                text: text.clone(),
+            }),
+            Act::Select { element, value } => Some(RetriggerAction::Select {
+                element: element.clone(),
+                value: value.clone(),
+            }),
+            _ => None,
+        };
         let triggered_by_user = matches!(
             &written.act,
             Act::Tap(_)
@@ -4942,6 +4891,7 @@ fn explore_story(
                 &[],
                 &causal_steps,
                 trigger_element,
+                trigger_action.as_ref(),
                 None,
                 triggered_by_user,
                 triggered_by_user,

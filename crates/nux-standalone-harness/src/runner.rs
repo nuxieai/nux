@@ -1124,6 +1124,14 @@ impl<'a> TopScreenVisibility<'a> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum RetriggerAction {
+    Tap(Element),
+    TypeEnter(Element),
+    TypeText { element: Element, text: String },
+    Select { element: Element, value: String },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LiveControlCandidate {
     pub(crate) id: String,
@@ -1643,13 +1651,24 @@ impl<'a> StandaloneSession<'a> {
         instance: Instance,
         path: &[Step],
         component: ComponentId,
+        object: ObjectId,
+    ) -> bool {
+        self.object_live_in_view(self.view(), instance, path, component, object)
+    }
+
+    fn object_live_in_view(
+        &self,
+        view: &View,
+        instance: Instance,
+        path: &[Step],
+        component: ComponentId,
         mut object: ObjectId,
     ) -> bool {
         let t = self.plan.tables();
         let Some(comp) = t.components.get(component.index()) else {
             return false;
         };
-        let Some((_, state)) = node_at(self.view(), instance, path) else {
+        let Some((_, state)) = node_at(view, instance, path) else {
             return false;
         };
         let mut depth = 0usize;
@@ -4152,6 +4171,340 @@ impl<'a> StandaloneSession<'a> {
             Some(s)
         };
         Some((bare, scoped))
+    }
+
+    pub(crate) fn probe_retrigger_args(
+        &self,
+        pre_dispatch: &StandaloneSession<'_>,
+        dispatched: &StandaloneSession<'_>,
+        mut_id: primer_plan::MutationId,
+        ext: ExternId,
+        action: &RetriggerAction,
+    ) -> Option<Vec<Value>> {
+        let mut probe = self.clone();
+        let record = probe.record()?;
+        let mut saved = record.save();
+        let mrec = saved.mutations.get_mut(mut_id.index())?;
+        mrec.out.clear();
+        mrec.waiting.clear();
+
+        let router_slot = probe.plan.tables().router.map(|r| r.slot.index());
+        if let (Some(r_pre), Some(r0)) = (pre_dispatch.record(), dispatched.record()) {
+            let slots_pre = r_pre.state().slots();
+            let slots0 = r0.state().slots();
+            for (idx, slot) in saved.slots.iter_mut().enumerate() {
+                if Some(idx) == router_slot {
+                    continue;
+                }
+                if matches!(
+                    (slots_pre.get(idx), slots0.get(idx), &*slot),
+                    (
+                        Some(Value::Bool(false)),
+                        Some(Value::Bool(true)),
+                        Value::Bool(true)
+                    )
+                ) {
+                    *slot = Value::Bool(false);
+                }
+            }
+        }
+
+        let loaded = Record::load(probe.plan, saved).ok()?;
+        let mask = nux_machine::QueryMask {
+            clear_pending_mutation: Some(mut_id),
+            ..nux_machine::QueryMask::NONE
+        };
+        let (fresh_view, effects) = nux_machine::view_with_masked_queries(
+            probe.plan,
+            &loaded,
+            probe.view(),
+            probe.environment.clone(),
+            mask,
+        )
+        .ok()?;
+        probe.device.alive.copy = Some(loaded);
+        probe.device.alive.view = fresh_view;
+        probe.engine.apply(&effects).ok()?;
+        probe.engine.follow(&probe.device.alive.view);
+        let before = probe.calls_made.len();
+        match action {
+            RetriggerAction::Tap(el) => probe.tap_element(el).ok()?,
+            RetriggerAction::TypeEnter(el) => probe.type_element(el, &Typed::Enter).ok()?,
+            RetriggerAction::TypeText { element, text } => {
+                probe.type_element(element, &Typed::Text(text.clone())).ok()?
+            }
+            RetriggerAction::Select { element, value } => {
+                probe.select_element(element, value).ok()?
+            }
+        }
+        probe
+            .calls_made
+            .get(before..)?
+            .iter()
+            .find(|(_, called_ext, _)| one_declaration(probe.plan, ext, *called_ext))
+            .map(|(_, _, args)| args.clone())
+    }
+
+    pub(crate) fn ui_regression_assertions(
+        &self,
+        after_reply: &StandaloneSession<'_>,
+        pending_mask: nux_machine::QueryMask,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(before_rec) = self.record() else {
+            return out;
+        };
+        let Ok((masked_view, effects)) = nux_machine::view_with_masked_queries(
+            self.plan,
+            before_rec,
+            self.view(),
+            self.environment.clone(),
+            pending_mask,
+        ) else {
+            return out;
+        };
+        let mut masked_engine = self.engine.clone();
+        if masked_engine.apply(&effects).is_err() {
+            return out;
+        }
+        let before_named =
+            self.live_named_elements_in(&masked_view, &masked_engine);
+        let after_named =
+            after_reply.live_named_elements_in(after_reply.view(), &after_reply.engine);
+
+        // 1. Newly appeared named elements -> `expect missing <sel>`
+        for (key, (bare, scoped, _)) in &after_named {
+            if !before_named.contains_key(key) {
+                out.push(format!("expect missing {bare}"));
+                if let Some(sc) = scoped {
+                    out.push(format!("expect missing {sc}"));
+                }
+            }
+        }
+        // 2. Disappeared named elements (not solely pending-gated) -> `expect has <sel>`
+        for (key, (bare, scoped, _)) in &before_named {
+            if !after_named.contains_key(key) {
+                out.push(format!("expect has {bare}"));
+                if let Some(sc) = scoped {
+                    out.push(format!("expect has {sc}"));
+                }
+            }
+        }
+        // 3. Text changes on surviving named elements -> `expect text <sel> == "..."`
+        for (key, (bare, scoped, before_text)) in &before_named {
+            if let Some((_, _, after_text)) = after_named.get(key)
+                && before_text != after_text
+                && let Some(quoted) = primer_compile::words::quoted(before_text)
+            {
+                out.push(format!("expect text {bare} == {quoted}"));
+                if let Some(sc) = scoped {
+                    out.push(format!("expect text {sc} == {quoted}"));
+                }
+            }
+        }
+        out
+    }
+
+    fn live_named_elements_in(
+        &self,
+        view: &View,
+        engine: &Engine,
+    ) -> std::collections::BTreeMap<String, (String, Option<String>, String)> {
+        const PROP_TEXT_RUN_TEXT: u16 = 268;
+        const PROP_TEXT_INPUT_TEXT: u16 = 817;
+
+        let mut map = std::collections::BTreeMap::new();
+        let Some((top_instance, Some(top_comp))) = self.on_top() else {
+            return map;
+        };
+        let Some(scene) = engine.scene(top_instance) else {
+            return map;
+        };
+        let tables = self.plan.tables();
+
+        // Collect live components using `view` (not `self.view()`), mirroring `live_top_components`.
+        let mut components = vec![(Vec::new(), top_comp)];
+        if let Some(held) = view.of(top_instance) {
+            let mut slot_comps: Vec<Option<(ComponentId, Option<u32>)>> =
+                Vec::with_capacity(held.nested.len());
+            let mut node_live: Vec<bool> = Vec::with_capacity(held.nested.len());
+            for (idx, entry) in held.nested.iter().enumerate() {
+                let parent_slot = entry
+                    .parent
+                    .and_then(|p| slot_comps.get(p as usize).copied().flatten());
+                let parent_is_live = entry
+                    .parent
+                    .is_none_or(|p| node_live.get(p as usize).copied().unwrap_or(false));
+                let step_live = if !parent_is_live {
+                    false
+                } else {
+                    match &entry.step.key {
+                        Key::Row(_) => true,
+                        Key::Arm(arm) => {
+                            let parent_state = match entry.parent {
+                                None => held.state.as_ref(),
+                                Some(p) => held.nested.get(p as usize).map(|n| &n.state),
+                            };
+                            tables.regions.get(entry.step.region.index()).is_some_and(|region| {
+                                if matches!(
+                                    region.kind,
+                                    primer_plan::RegionKind::Use | primer_plan::RegionKind::Children
+                                ) {
+                                    true
+                                } else {
+                                    tables
+                                        .components
+                                        .get(region.component.index())
+                                        .and_then(|c| entry.step.region.0.checked_sub(c.regions.start))
+                                        .and_then(|off| usize::try_from(off).ok())
+                                        .and_then(|off| parent_state?.showing.get(off).copied().flatten())
+                                        == Some(*arm)
+                                }
+                            })
+                        }
+                    }
+                };
+                node_live.push(step_live);
+                let resolved = tables.regions.get(entry.step.region.index()).and_then(|region| {
+                    if region.kind == primer_plan::RegionKind::Children {
+                        let (slot_comp, caller) = parent_slot?;
+                        let next_slot = caller
+                            .and_then(|c| slot_comps.get(c as usize).copied().flatten());
+                        Some((slot_comp, next_slot))
+                    } else {
+                        let arm = match entry.step.key {
+                            Key::Arm(arm) => region.arms.nth(arm)?,
+                            Key::Row(_) => region.arms.nth(0)?,
+                        };
+                        let arm_row = tables.arms.get(arm.index())?;
+                        let primer_plan::Shows::Component { component, .. } = arm_row.shows else {
+                            return None;
+                        };
+                        let next_slot = arm_row.slot.map(|fill| (fill.component, entry.parent));
+                        Some((component, next_slot))
+                    }
+                });
+                slot_comps.push(resolved.and_then(|(_, slot)| slot));
+                if !step_live {
+                    continue;
+                }
+                let Some((comp, _)) = resolved else {
+                    continue;
+                };
+                let mut path = Vec::new();
+                let mut cur = Some(idx);
+                while let Some(pos) = cur {
+                    let Some(node) = held.nested.get(pos) else {
+                        break;
+                    };
+                    path.push(node.step.clone());
+                    cur = node.parent.map(|p| p as usize);
+                }
+                path.reverse();
+                components.push((path, comp));
+            }
+        }
+
+        let made_id_for = |path: &[Step], comp: ComponentId, object: ObjectId| -> Option<u64> {
+            let (el_id, pos) = self.plan.made_object(comp, object)?;
+            let (_, state) = node_at(view, top_instance, path)?;
+            let first = if let Some(before) = self.plan.instance_place(el_id) {
+                state.made_with.and_then(|base| base.checked_add(before))
+            } else if let Some((arm, before)) = self.plan.element_place(el_id) {
+                tables.arms.get(arm.index()).and_then(|arm_row| {
+                    let region_row = tables.regions.get(arm_row.region.index())?;
+                    let comp_row = tables.components.get(comp.index())?;
+                    let reg_offset =
+                        usize::try_from(arm_row.region.0.checked_sub(comp_row.regions.start)?)
+                            .ok()?;
+                    let arm_pos = arm.0.checked_sub(region_row.arms.start)?;
+                    if state.showing.get(reg_offset).copied().flatten() != Some(arm_pos) {
+                        return None;
+                    }
+                    state
+                        .made
+                        .get(reg_offset)
+                        .copied()
+                        .flatten()?
+                        .checked_add(before)
+                })
+            } else {
+                None
+            };
+            first.and_then(|base| base.checked_add(u64::from(pos)))
+        };
+
+        let mut parent_by_artboard: Vec<(&[Step], std::collections::BTreeMap<u64, Option<u64>>)> =
+            Vec::new();
+        for made in &scene.made {
+            if !engine.live(top_instance, &made.at) {
+                continue;
+            }
+            let at = made.at.as_slice();
+            let entry = match parent_by_artboard.iter().position(|(p, _)| *p == at) {
+                Some(idx) => parent_by_artboard.get_mut(idx),
+                None => {
+                    parent_by_artboard.push((at, std::collections::BTreeMap::new()));
+                    parent_by_artboard.last_mut()
+                }
+            };
+            if let Some((_, parents)) = entry {
+                parents.insert(made.id, made.parent);
+            }
+        }
+
+        let is_descendant_made = |at: &[Step], node_id: u64, ancestor_id: u64| -> bool {
+            let Some((_, parents)) = parent_by_artboard.iter().find(|(p, _)| *p == at) else {
+                return false;
+            };
+            let mut cur = Some(node_id);
+            for _ in 0..128 {
+                let Some(id) = cur else {
+                    return false;
+                };
+                if id == ancestor_id {
+                    return true;
+                }
+                cur = parents.get(&id).copied().flatten();
+            }
+            false
+        };
+
+        for (path, comp) in &components {
+            let engine_path = physical_path(tables, path);
+            for (object, id) in self.names.of_component(*comp) {
+                if !self.object_live_in_view(view, top_instance, path, *comp, object) {
+                    continue;
+                }
+                let Some((bare, scoped)) = self.format_live_selector(path, id) else {
+                    continue;
+                };
+                let mut text_parts: Vec<String> = Vec::new();
+                if let Some(root_made) = made_id_for(path, *comp, object) {
+                    for made in &scene.made {
+                        if !engine.live(top_instance, &made.at)
+                            || made.at.as_slice() != engine_path.as_slice()
+                        {
+                            continue;
+                        }
+                        if !is_descendant_made(&engine_path, made.id, root_made) {
+                            continue;
+                        }
+                        for (prop, val) in &made.properties {
+                            if (*prop == PROP_TEXT_RUN_TEXT || *prop == PROP_TEXT_INPUT_TEXT)
+                                && let CommandValue::Text(s) = val
+                                && !s.is_empty()
+                            {
+                                text_parts.push(s.clone());
+                            }
+                        }
+                    }
+                }
+                let key = scoped.as_deref().unwrap_or(bare.as_str()).to_owned();
+                map.insert(key, (bare, scoped, text_parts.join(" ")));
+            }
+        }
+        map
     }
 
     pub(crate) fn resolve_reply(&self, ext: ExternId, reply: &ReplyParts) -> Option<Reply> {

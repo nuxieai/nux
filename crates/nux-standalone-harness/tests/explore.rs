@@ -3751,4 +3751,490 @@ test "upgrade story C"
     assert!(text.contains("also reproduced in:"));
 }
 
+/// Round 1 Codex review regressions:
+/// 1. Non-dismissing button (`expand`) inside an open overlay must not trigger
+///    a false `late_reply_route_hijack`.
+/// 2. Unrelated tap (`toggle_details`) before a later `type` in a guarded
+///    search must not trigger a false `late_reply_stale_write`.
+/// 3. Unrelated heartbeat incrementing `elapsed` from `0 -> 1` while a guarded
+///    call sends `page=0` must not trigger a false `late_reply_stale_write`.
+/// 4. Clock-driven argument change + guarded success + unguarded offline
+///    failure handler MUST detect `late_reply_stale_write` on late offline failure.
+/// 5. UI-only reactive `failed(lookup)` stale banner MUST include a failing
+///    observable assertion (`expect missing "notice"`) that reproduces on replay.
+/// 6. Distinct read failure categories (`quiet_background_read` vs
+///    `blocking_read_failure`) must stay in separate causal groups.
+#[test]
+fn round1_review_regressions_soundness_clock_offline_ui_assertion_and_grouping() {
+    // 1. Non-dismissing button inside guarded overlay -> 0 false positives.
+    let overlay_expand_pr = r#"
+shape SaveResult
+  ok: boolean
+
+send save_note(): SaveResult  needs client
+
+routes nav
+  home "/"
+  done "/done"
+
+event client opened()
+
+component App
+  mutation saving: SaveResult then saved else save_failed
+  state show_modal = false
+  state expanded = false
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action open_modal
+    show_modal = true
+
+  action close_modal
+    show_modal = false
+
+  action toggle_details
+    expanded = not expanded
+
+  action submit
+    notice = ""
+    send saving = save_note()
+
+  action saved(r: SaveResult)
+    if show_modal
+      show_modal = false
+      if r.ok
+        nav = push(nav, path("done"))
+
+  action save_failed(err: Failure)
+    if show_modal
+      notice = "Save failed."
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(show_modal=show_modal, expanded=expanded, busy=pending(saving), notice=notice, open_modal=open_modal, close_modal=close_modal, toggle_details=toggle_details, submit=submit)
+      if e.name == "done"
+        Done()
+
+component Home
+  props
+    show_modal: boolean
+    expanded: boolean
+    busy: boolean
+    notice: string
+    open_modal: action
+    close_modal: action
+    toggle_details: action
+    submit: action
+  view
+    column
+      text "Home"
+      button id="open_modal" anchor="--modal" press=open_modal
+        text "Edit"
+      if show_modal
+        overlay anchor="--modal" placement="bottom" trap-focus=true dismiss=close_modal
+          column
+            text "Confirm save"
+            button id="expand" press=toggle_details
+              text (expanded ? "Less" : "More")
+            if notice != ""
+              text notice id="notice"
+            button id="save" disabled=busy press=submit
+              text "Save"
+
+component Done
+  view
+    column
+      text "Saved!" id="done"
+"#;
+    let overlay_expand_test = r#"
+test "save in modal with details toggle"
+  event opened
+  tap "open_modal"
+  tap "save"
+  save_note answers ok=true
+  expect route done
+"#;
+    let files1 = [("main.pr", overlay_expand_pr), ("main.test.pr", overlay_expand_test)];
+    let built1 = compile_and_assert_passing(&files1);
+    let report1 = explore_folder(&built1, &files1, ROOT, None, ExploreOptions::default());
+    assert!(
+        report1.findings.is_empty(),
+        "non-dismissing `expand` button inside open overlay must emit 0 false positives: {:#?}",
+        report1.findings
+    );
+
+    // 2 & 3. Guarded search sending `page=0` with unrelated `toggle_details` tap
+    //        before `type "query" "dogs"` AND unrelated heartbeat `elapsed: 0 -> 1` -> 0 findings!
+    let guarded_search_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string, page: number): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  mutation lookup: SearchResult then got_result else lookup_failed
+  state query = ""
+  state pending_query = ""
+  state page = 0
+  state details = false
+  state elapsed = 0 persist
+  state active = false
+  state result = ""
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    active = true
+    nav = push(nav, path("home"))
+
+  task heartbeat when active needs ui
+    every(1s, tick)
+
+  action tick
+    elapsed = elapsed + 1
+
+  action toggle_details
+    details = not details
+
+  action update_query(next: string)
+    query = next
+
+  action run_search
+    notice = ""
+    pending_query = query
+    send lookup = search_api(q=query, page=page)
+
+  action got_result(r: SearchResult)
+    if pending_query == query
+      result = r.title
+
+  action lookup_failed(err: Failure)
+    if pending_query == query
+      notice = "Search failed."
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, result=result, notice=notice, details=details, busy=pending(lookup), update=update_query, toggle=toggle_details, go=run_search)
+
+component Home
+  props
+    query: string
+    result: string
+    notice: string
+    details: boolean
+    busy: boolean
+    update: action(string)
+    toggle: action
+    go: action
+  view
+    column
+      input id="query" label="Search" value=query change=update
+      button id="toggle_details" press=toggle
+        text (details ? "Hide" : "Show")
+      button id="go" disabled=busy press=go
+        text "Search"
+      if notice != ""
+        text notice id="notice"
+      text result id="result"
+"#;
+    let guarded_search_test = r#"
+test "guarded search with details toggle and heartbeat"
+  event opened
+  type "query" "cats"
+  tap "go"
+  search_api answers title="Cat Facts"
+  expect state result == "Cat Facts"
+  tap "toggle_details"
+  type "query" "dogs"
+  tap "go"
+  search_api answers title="Dog Facts"
+  expect state result == "Dog Facts"
+"#;
+    let files2 = [("main.pr", guarded_search_pr), ("main.test.pr", guarded_search_test)];
+    let built2 = compile_and_assert_passing(&files2);
+    let report2 = explore_folder(&built2, &files2, ROOT, None, ExploreOptions::default());
+    assert!(
+        report2.findings.is_empty(),
+        "unrelated details tap and heartbeat incrementing 0->1 must emit 0 false positives: {:#?}",
+        report2.findings
+    );
+
+    // 4. Clock-driven argument change + guarded success + unguarded offline failure handler
+    //    MUST detect `late_reply_stale_write` on late offline failure!
+    let clock_offline_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  mutation lookup: SearchResult then got_result else lookup_failed
+  state query = "cats"
+  state pending_query = ""
+  state auto_switch = false
+  state result = ""
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action run_search
+    notice = ""
+    pending_query = query
+    auto_switch = true
+    send lookup = search_api(q=query)
+
+  task switch_query when auto_switch needs ui
+    after(300ms, switch_to_dogs)
+
+  action switch_to_dogs
+    auto_switch = false
+    query = "dogs"
+
+  action got_result(r: SearchResult)
+    if pending_query == query
+      result = r.title
+
+  action lookup_failed(err: Failure)
+    // Bug: unguarded failure handler writes notice even after timer switched query to "dogs"!
+    notice = "Search failed."
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, result=result, notice=notice, busy=pending(lookup), go=run_search)
+
+component Home
+  props
+    query: string
+    result: string
+    notice: string
+    busy: boolean
+    go: action
+  view
+    column
+      text query id="query_label"
+      button id="go" disabled=busy press=go
+        text "Search"
+      if notice != ""
+        text notice id="notice"
+      text result id="result"
+"#;
+    let clock_offline_test = r#"
+test "search completes before auto switch"
+  event opened
+  tap "go"
+  search_api answers title="Cat Facts"
+  expect state result == "Cat Facts"
+"#;
+    let files4 = [("main.pr", clock_offline_pr), ("main.test.pr", clock_offline_test)];
+    let built4 = compile_and_assert_passing(&files4);
+    let report4 = explore_folder(&built4, &files4, ROOT, None, ExploreOptions::default());
+    let clock_stale = report4
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("clock + 300ms")
+                && f.repro_test.contains("search_api fails \"offline\"")
+        })
+        .expect("expected clock-driven stale write on late offline failure");
+    assert!(clock_stale.repro_verified);
+    assert!(clock_stale.repro_test.contains("expect state notice == \"\""));
+    assert_repro_replays_and_fails_on_expect(clock_offline_pr, &clock_stale.repro_test);
+
+    // 5. UI-only reactive `failed(lookup)` stale banner (no root state write!)
+    //    MUST emit an observable failing assertion (`expect missing "notice"`).
+    let reactive_banner_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  mutation lookup: SearchResult then got_result
+  state query = ""
+  state pending_query = ""
+  state result = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action update_query(next: string)
+    query = next
+
+  action run_search
+    pending_query = query
+    send lookup = search_api(q=query)
+
+  action got_result(r: SearchResult)
+    if pending_query == query
+      result = r.title
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, result=result, failed=failed(lookup), busy=pending(lookup), update=update_query, go=run_search)
+
+component Home
+  props
+    query: string
+    result: string
+    failed: boolean
+    busy: boolean
+    update: action(string)
+    go: action
+  view
+    column
+      input id="query" label="Search" value=query change=update
+      button id="go" disabled=busy press=go
+        text "Search"
+      if failed
+        text "Search failed." id="notice"
+      text result id="result"
+"#;
+    let reactive_banner_test = r#"
+test "search cats then dogs with reactive banner"
+  event opened
+  type "query" "cats"
+  tap "go"
+  search_api answers title="Cat Facts"
+  type "query" "dogs"
+  tap "go"
+  search_api answers title="Dog Facts"
+"#;
+    let files5 = [("main.pr", reactive_banner_pr), ("main.test.pr", reactive_banner_test)];
+    let built5 = compile_and_assert_passing(&files5);
+    let report5 = explore_folder(&built5, &files5, ROOT, None, ExploreOptions::default());
+    let reactive_stale = report5
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("search_api fails \"offline\"")
+        })
+        .expect("expected stale write for reactive `failed(lookup)` banner");
+    assert!(reactive_stale.repro_verified);
+    assert!(
+        reactive_stale.repro_test.contains("expect missing \"notice\""),
+        "UI-only stale banner repro must include `expect missing \"notice\"`:\n{}",
+        reactive_stale.repro_test
+    );
+    assert_repro_replays_and_fails_on_expect(reactive_banner_pr, &reactive_stale.repro_test);
+
+    // 6. Distinct read failure categories (`quiet_background_read` vs `blocking_read_failure`)
+    //    must stay in separate causal groups and render the warning repro cleanly.
+    let read_groups_pr = r#"
+shape Feed
+  headline: string
+
+source load_feed(q: string): Feed  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "top"
+  resource feed = load_feed(q=query)
+  derive title = feed.headline == "" ? "Fallback headline" : feed.headline
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action search(next: string)
+    query = next
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(title=title, query=query, search=search)
+
+component Home
+  props
+    title: string
+    query: string
+    search: action(string)
+  view
+    column
+      text title id="title"
+      input id="query" label="Search" value=query change=search
+"#;
+    let read_groups_test = r#"
+test "typing refreshes feed"
+  event opened
+  load_feed answers headline="Initial"
+  type "query" "sports"
+  load_feed answers headline="Sports"
+"#;
+    let files6 = [("main.pr", read_groups_pr), ("main.test.pr", read_groups_test)];
+    let built6 = compile_and_assert_passing(&files6);
+    let report6 = explore_folder(&built6, &files6, ROOT, None, ExploreOptions::default());
+    assert_eq!(
+        report6.groups.len(),
+        2,
+        "quiet_background_read and blocking_read_failure must remain separate groups: {:#?}",
+        report6.groups
+    );
+    assert!(
+        report6.groups.iter().any(|g| {
+            g.category == ExploreCategory::BlockingReadFailure
+                && g.severity == ExploreSeverity::Warning
+                && g.failure_kind == "blocking_read_failure"
+        }),
+        "expected dedicated blocking_read_failure warning group: {:#?}",
+        report6.groups
+    );
+    assert!(
+        report6.groups.iter().any(|g| {
+            g.category == ExploreCategory::QuietBackgroundRead
+                && g.severity == ExploreSeverity::Info
+                && g.failure_kind == "quiet_background_read"
+        }),
+        "expected dedicated quiet_background_read info group: {:#?}",
+        report6.groups
+    );
+    let text6 = report6.text();
+    assert!(
+        text6.contains("[warning:blocking_read_failure]")
+            && !text6.contains("[warning:quiet_background_read]"),
+        "text report must render blocking warning cleanly without conflating quiet advisory:\n{text6}"
+    );
+}
+
+
 
