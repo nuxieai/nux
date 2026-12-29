@@ -1721,5 +1721,33 @@ component App
         !diff_programs(&ma, &mc).is_empty(),
         "changing matched string literal must surface in semantic diff"
     );
+
+    // 4. Nested collection lambda binder identity: swapping outer binder `x` for inner binder `y`
+    //    MUST surface in diff, while alpha-renaming `(x, y)` -> `(a, b)` gives an EMPTY diff.
+    let nested_xy = r#"
+send report(found: boolean)  needs client
+event client ping()
+component App
+  state xs = [1, 2]
+  state ys = [2, 3]
+  on ping
+    check_overlap
+  action check_overlap
+    report(found=any(xs, x => any(ys, y => x == y)))
+"#;
+    let nested_yy = nested_xy.replace("x == y", "y == y");
+    let nested_ab = nested_xy.replace("x => any(ys, y => x == y)", "a => any(ys, b => a == b)");
+    let d_xy = check_ok(&[("main.pr", nested_xy)]);
+    let d_yy = check_ok(&[("main.pr", &nested_yy)]);
+    let d_ab = check_ok(&[("main.pr", &nested_ab)]);
+    assert!(
+        !diff_programs(&d_xy, &d_yy).is_empty(),
+        "swapping outer vs inner collection lambda binder (`x == y` -> `y == y`) must surface in semantic diff"
+    );
+    assert!(
+        diff_programs(&d_xy, &d_ab).is_empty(),
+        "alpha-renaming nested collection lambda binders (`x, y` -> `a, b`) must produce an empty semantic diff:\n{}",
+        diff_programs(&d_xy, &d_ab).text()
+    );
 }
 

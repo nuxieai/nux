@@ -2154,6 +2154,9 @@ impl Reader<'_> {
         Ok(OperationCase {
             span: case.block(),
             at: start.at,
+            word: start.word,
+            mark: start.mark,
+            one_line: one.is_some(),
             pattern: start.pattern,
             steps,
             comments: noted(case),

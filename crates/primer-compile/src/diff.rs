@@ -1015,6 +1015,9 @@ struct NormVisited {
     facts: BTreeSet<checked::FactId>,
     functions: BTreeSet<checked::FunctionId>,
     matched: BTreeSet<usize>,
+    /// Active lexical stack of collection lambda item binder ids (innermost last),
+    /// used to assign alpha-equivalent de Bruijn indices to `Read::Matched(id)`.
+    matched_binders: Vec<usize>,
     derive_cache: BTreeMap<(ComponentId, usize), String>,
     fact_cache: BTreeMap<checked::FactId, String>,
     derive_hashes: BTreeMap<(ComponentId, usize), u64>,
@@ -3869,6 +3872,9 @@ impl<'a> Extractor<'a> {
                                 visited,
                             )
                         )
+                    } else if let Some(pos) = visited.matched_binders.iter().rposition(|&b| b == *id) {
+                        let db = visited.matched_binders.len().saturating_sub(1).saturating_sub(pos);
+                        format!("$matched@{db}")
                     } else {
                         "$matched".to_owned()
                     }
@@ -4343,36 +4349,48 @@ impl<'a> Extractor<'a> {
                 "parse_number({})",
                 self.norm_expr_inner(comp_id, prop_env, bound_params, locals, e, depth, visited)
             ),
-            Call::BuiltinMap { list, body, .. } => format!(
-                "map({},{})",
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited)
-            ),
-            Call::BuiltinFilter { list, body, .. } => format!(
-                "filter({},{})",
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited)
-            ),
-            Call::BuiltinFind { list, body, .. } => format!(
-                "find({},{})",
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited)
-            ),
-            Call::BuiltinAny { list, body, .. } => format!(
-                "any({},{})",
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited)
-            ),
-            Call::BuiltinAll { list, body, .. } => format!(
-                "all({},{})",
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited)
-            ),
-            Call::BuiltinCount { list, body, .. } => format!(
-                "count({},{})",
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
-                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited)
-            ),
+            Call::BuiltinMap { list, item_id, body } => {
+                let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
+                visited.matched_binders.push(*item_id);
+                let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
+                visited.matched_binders.pop();
+                format!("map({l},{b})")
+            }
+            Call::BuiltinFilter { list, item_id, body } => {
+                let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
+                visited.matched_binders.push(*item_id);
+                let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
+                visited.matched_binders.pop();
+                format!("filter({l},{b})")
+            }
+            Call::BuiltinFind { list, item_id, body } => {
+                let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
+                visited.matched_binders.push(*item_id);
+                let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
+                visited.matched_binders.pop();
+                format!("find({l},{b})")
+            }
+            Call::BuiltinAny { list, item_id, body } => {
+                let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
+                visited.matched_binders.push(*item_id);
+                let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
+                visited.matched_binders.pop();
+                format!("any({l},{b})")
+            }
+            Call::BuiltinAll { list, item_id, body } => {
+                let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
+                visited.matched_binders.push(*item_id);
+                let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
+                visited.matched_binders.pop();
+                format!("all({l},{b})")
+            }
+            Call::BuiltinCount { list, item_id, body } => {
+                let l = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited);
+                visited.matched_binders.push(*item_id);
+                let b = self.norm_expr_inner(comp_id, prop_env, bound_params, locals, body, depth, visited);
+                visited.matched_binders.pop();
+                format!("count({l},{b})")
+            }
             Call::BuiltinContains { list, value } => format!(
                 "contains({},{})",
                 self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
@@ -4577,9 +4595,15 @@ impl<'a> Extractor<'a> {
                     mix_str(hash, b"READ:", name);
                 }
                 Read::Matched(id) => {
-                    mix(hash, b"MATCHED:");
                     if let Some(subj) = self.checked.matched_subject(*id) {
+                        mix(hash, b"MATCHED:");
                         self.hash_expr(comp_id, prop_env, bound_params, locals, subj, visited, hash);
+                    } else if let Some(pos) = visited.matched_binders.iter().rposition(|&b| b == *id) {
+                        let db = visited.matched_binders.len().saturating_sub(1).saturating_sub(pos);
+                        mix(hash, b"MATCHED_DB:");
+                        mix(hash, &db.to_le_bytes());
+                    } else {
+                        mix(hash, b"MATCHED:");
                     }
                 }
             },
@@ -4837,41 +4861,53 @@ impl<'a> Extractor<'a> {
                     mix(hash, b"PNUM:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, e, visited, hash);
                 }
-                Call::BuiltinMap { list, body, .. } => {
+                Call::BuiltinMap { list, item_id, body } => {
                     mix(hash, b"MAP:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
+                    visited.matched_binders.push(*item_id);
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                    visited.matched_binders.pop();
                 }
-                Call::BuiltinFilter { list, body, .. } => {
+                Call::BuiltinFilter { list, item_id, body } => {
                     mix(hash, b"FILT:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
+                    visited.matched_binders.push(*item_id);
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                    visited.matched_binders.pop();
                 }
-                Call::BuiltinFind { list, body, .. } => {
+                Call::BuiltinFind { list, item_id, body } => {
                     mix(hash, b"FIND:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
+                    visited.matched_binders.push(*item_id);
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                    visited.matched_binders.pop();
                 }
-                Call::BuiltinAny { list, body, .. } => {
+                Call::BuiltinAny { list, item_id, body } => {
                     mix(hash, b"ANY:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
+                    visited.matched_binders.push(*item_id);
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                    visited.matched_binders.pop();
                 }
-                Call::BuiltinAll { list, body, .. } => {
+                Call::BuiltinAll { list, item_id, body } => {
                     mix(hash, b"ALL:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
+                    visited.matched_binders.push(*item_id);
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                    visited.matched_binders.pop();
                 }
-                Call::BuiltinCount { list, body, .. } => {
+                Call::BuiltinCount { list, item_id, body } => {
                     mix(hash, b"CNT:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
                     mix(hash, b",");
+                    visited.matched_binders.push(*item_id);
                     self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                    visited.matched_binders.pop();
                 }
                 Call::BuiltinContains { list, value } => {
                     mix(hash, b"CONTAINS:");

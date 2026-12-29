@@ -1582,6 +1582,9 @@ impl<'a> Checker<'a> {
         let own = self.cx(Site::Component(root));
         // The list: the router, alone.
         if let syn::ExprKind::Call { arguments, .. } = &list.kind {
+            if self.refuse_spread_arguments(file, arguments, &format!("`{}`", words::STACK)) {
+                return;
+            }
             match arguments.as_slice() {
                 [argument] if argument.name.is_none() && self.is_router(&own, &argument.value) => {}
                 [argument, ..] => {
