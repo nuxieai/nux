@@ -2027,8 +2027,10 @@ impl<'a> Checker<'a> {
             self.refuse(file, event.span, ids::TEST_UNKNOWN_EVENT, message, ids::TEST_UNKNOWN_EVENT.remedy());
             return None;
         };
-        self.record_ref(
+        let scope_file = self.components.get(root).map_or(file, |c| c.file);
+        self.record_ref_in_scope(
             file,
+            scope_file,
             event.span,
             crate::refs::SymbolId::Event(declared),
             crate::refs::RefKind::StoryRef,
@@ -4296,8 +4298,9 @@ impl<'a> Checker<'a> {
     fn answers(&mut self, site: Site, file: usize, send: &'a syn::Name, value: Option<&'a syn::Expr>, fields: &'a [syn::Attribute], reach: Reach<'_>) -> Option<TestDoes> {
         let mut cx = self.written_in(site, file);
         let declared = self.answered_send(&cx, send, Some(value), reach)?;
-        self.record_ref(
+        self.record_ref_in_scope(
             file,
+            cx.names(),
             send.span,
             crate::refs::SymbolId::Extern(ExternId(declared)),
             crate::refs::RefKind::StoryRef,
@@ -4615,8 +4618,9 @@ impl<'a> Checker<'a> {
     fn fails(&mut self, site: Site, file: usize, send: &'a syn::Name, code: Option<&'a syn::FailsCode>, fields: &'a [syn::Attribute], reach: Reach<'_>) -> Option<TestDoes> {
         let cx = self.written_in(site, file);
         let declared = self.answered_send(&cx, send, None, reach)?;
-        self.record_ref(
+        self.record_ref_in_scope(
             file,
+            cx.names(),
             send.span,
             crate::refs::SymbolId::Extern(ExternId(declared)),
             crate::refs::RefKind::StoryRef,
@@ -4777,8 +4781,9 @@ impl<'a> Checker<'a> {
         let mut cx = self.written_in(self.test_site(file, None), file);
         let of = match self.find(&cx, &send.text, Space::Value) {
             Found::Item(Item::Extern(declared)) if !self.is_source(declared) => {
-                self.record_ref(
+                self.record_ref_in_scope(
                     file,
+                    cx.names(),
                     send.span,
                     crate::refs::SymbolId::Extern(ExternId(declared)),
                     crate::refs::RefKind::StoryRef,
@@ -4787,8 +4792,9 @@ impl<'a> Checker<'a> {
                 crate::checked::StepsOf::Extern(ExternId(declared))
             }
             Found::Item(Item::Send(declared)) => {
-                self.record_ref(
+                self.record_ref_in_scope(
                     file,
+                    cx.names(),
                     send.span,
                     crate::refs::SymbolId::Send(SendId(declared)),
                     crate::refs::RefKind::StoryRef,
@@ -5015,8 +5021,9 @@ impl<'a> Checker<'a> {
         let cx = self.written_in(site, file);
         match self.find(&cx, &action.text, Space::Value) {
             Found::Member(Member::Action(act)) => {
-                self.record_ref(
+                self.record_ref_in_scope(
                     file,
+                    cx.names(),
                     action.span,
                     crate::refs::SymbolId::Action { component: ComponentId(self.root), index: act },
                     crate::refs::RefKind::StoryRef,
@@ -5073,8 +5080,9 @@ impl<'a> Checker<'a> {
         }
         let declared = match (self.sent_verdict(send.span, &send.text, found, site, reach), found) {
             (Verdict::Takes, Found::Item(Item::Send(declared))) => {
-                self.record_ref(
+                self.record_ref_in_scope(
                     file,
+                    cx.names(),
                     send.span,
                     crate::refs::SymbolId::Send(SendId(declared)),
                     crate::refs::RefKind::StoryRef,
@@ -5163,8 +5171,9 @@ impl<'a> Checker<'a> {
         let mut cx = self.written_in(site, file);
         let declared = match self.find(&cx, &ext.text, Space::Value) {
             Found::Item(Item::Extern(declared)) => {
-                self.record_ref(
+                self.record_ref_in_scope(
                     file,
+                    cx.names(),
                     ext.span,
                     crate::refs::SymbolId::Extern(ExternId(declared)),
                     crate::refs::RefKind::StoryRef,
@@ -5441,11 +5450,11 @@ impl<'a> Checker<'a> {
                 Ty::Shape(shape) => self.shapes.get(shape.0).and_then(|info| {
                     let syntax: &'a syn::Shape = info.syntax;
                     let index = info.by_name.get(within.text.as_str()).copied()?;
-                    Some((info.fields.get(index)?.ty.clone(), info.file, &syntax.fields.get(index)?.name))
+                    Some((info.fields.get(index)?.ty.clone(), info.file, &syntax.fields.get(index)?.name, *shape, index))
                 }),
                 _ => None,
             };
-            let Some((ty, file_of, name_of)) = held else {
+            let Some((ty, file_of, name_of, shape_id, field_index)) = held else {
                 let shown = self.show(&want);
                 let message = match bare(&want) {
                     Ty::Shape(_) => format!("`{reached}` is a `{shown}`, which has no field `{}`", within.text),
@@ -5455,6 +5464,13 @@ impl<'a> Checker<'a> {
                 self.refuse(file, within.span, ids::TEST_SENT, message, fix);
                 return None;
             };
+            self.record_ref(
+                file,
+                within.span,
+                crate::refs::SymbolId::ShapeField { shape: shape_id, index: field_index },
+                crate::refs::RefKind::StoryRef,
+                None,
+            );
             reached = format!("{reached}{}{}", words::DOT, within.text);
             (want, owner_file, written) = (ty, file_of, name_of);
         }
@@ -5476,10 +5492,15 @@ impl<'a> Checker<'a> {
         let mut types: Vec<Ty> = Vec::new();
         for within in self.meter.each(path) {
             let mut next: Vec<ShapeId> = Vec::new();
+            let mut matched_fields: Vec<(ShapeId, usize)> = Vec::new();
             types.clear();
             for shape in self.meter.each(reached.iter()) {
                 let Some(info) = self.shapes.get(shape.0) else { continue };
-                let Some(field) = info.by_name.get(within.text.as_str()).and_then(|&index| info.fields.get(index)) else { continue };
+                let Some(&index) = info.by_name.get(within.text.as_str()) else { continue };
+                let Some(field) = info.fields.get(index) else { continue };
+                if self.collect_refs {
+                    matched_fields.push((*shape, index));
+                }
                 types.push(field.ty.clone());
                 if let Ty::Shape(inner) = bare(&field.ty)
                     && !next.contains(inner)
@@ -5490,6 +5511,15 @@ impl<'a> Checker<'a> {
             if types.is_empty() {
                 self.handed_unknown(file, named, &spelled, &reached, Unhanded::Field(within));
                 return None;
+            }
+            for (shape, index) in matched_fields { // unmetered: at most one per handed shape charged above
+                self.record_ref(
+                    file,
+                    within.span,
+                    crate::refs::SymbolId::ShapeField { shape, index },
+                    crate::refs::RefKind::StoryRef,
+                    None,
+                );
             }
             spelled = format!("{spelled}{}{}", words::DOT, within.text);
             reached = next;
@@ -5875,8 +5905,9 @@ impl<'a> Checker<'a> {
             self.refuse(file, read.span, ids::TEST_SAVED, message, ids::TEST_SAVED.remedy());
             return None;
         };
-        self.record_ref(
+        self.record_ref_in_scope(
             file,
+            cx.names(),
             read.span,
             crate::refs::SymbolId::State { component: ComponentId(root), index },
             crate::refs::RefKind::StoryRef,
@@ -5951,6 +5982,14 @@ impl<'a> Checker<'a> {
             return None;
         }
         if let Found::Member(Member::Read(read)) = found {
+            self.record_ref_in_scope(
+                file,
+                cx.names(),
+                at,
+                crate::refs::SymbolId::Resource { component: ComponentId(self.root), index: read },
+                crate::refs::RefKind::StoryRef,
+                Some(held),
+            );
             let is = if current {
                 ReadIs::Current
             } else if failed {
@@ -5963,6 +6002,14 @@ impl<'a> Checker<'a> {
         }
         let named = syn::Name { text: held.clone(), span: at };
         let mutation = self.mutation_named(&cx, &named, waits)?;
+        self.record_ref_in_scope(
+            file,
+            cx.names(),
+            at,
+            crate::refs::SymbolId::Mutation { component: ComponentId(self.root), index: mutation },
+            crate::refs::RefKind::StoryRef,
+            Some(held),
+        );
         self.meter.charge(held.len());
         Some(TestDoes::ExpectAsked { mutation, name: held.clone(), failed, not })
     }
@@ -6003,8 +6050,9 @@ impl<'a> Checker<'a> {
                 return None;
             }
             Found::Member(Member::State(index)) => {
-                self.record_ref(
+                self.record_ref_in_scope(
                     file,
+                    cx.names(),
                     span,
                     crate::refs::SymbolId::State { component: ComponentId(root), index },
                     crate::refs::RefKind::StoryRef,
@@ -6013,8 +6061,9 @@ impl<'a> Checker<'a> {
                 Held::State(index)
             }
             Found::Member(Member::Derive(index)) => {
-                self.record_ref(
+                self.record_ref_in_scope(
                     file,
+                    cx.names(),
                     span,
                     crate::refs::SymbolId::Derive { component: ComponentId(root), index },
                     crate::refs::RefKind::StoryRef,
@@ -6023,8 +6072,9 @@ impl<'a> Checker<'a> {
                 Held::Derive(index)
             }
             Found::Member(Member::Mutation(index)) => {
-                self.record_ref(
+                self.record_ref_in_scope(
                     file,
+                    cx.names(),
                     span,
                     crate::refs::SymbolId::Mutation { component: ComponentId(root), index },
                     crate::refs::RefKind::StoryRef,
@@ -6035,8 +6085,9 @@ impl<'a> Checker<'a> {
             // A count is no answer the root holds: it is read where the
             // program reads it.
             Found::Member(Member::Read(index)) if !self.is_count_read(root, index) => {
-                self.record_ref(
+                self.record_ref_in_scope(
                     file,
+                    cx.names(),
                     span,
                     crate::refs::SymbolId::Resource { component: ComponentId(root), index },
                     crate::refs::RefKind::StoryRef,

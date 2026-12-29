@@ -13,8 +13,7 @@ use std::fmt;
 
 use primer_compile::checked::{Checked, ComponentId, FileId, ShapeId};
 use primer_compile::diff::{
-    CallEffect, EntrySummary, MutationEffect, ProgramSurface, SchemaSurface, SemanticDiff,
-    diff_programs, diff_surfaces, summarize,
+    SemanticDiff, diff_programs, diff_surfaces, summarize, summarize_with_symbol_rename,
 };
 use primer_compile::refs::{
     RefKind, SelectorResolution, SymbolDef, SymbolId, SymbolIndex, SymbolKind, SymbolRef,
@@ -310,15 +309,28 @@ pub fn rename_folder(
         }
         SelectorResolution::Ambiguous(candidates) => {
             let list = candidates
-                .into_iter()
-                .map(|c| AmbiguousCandidate {
-                    qualified_name: c.qualified_name.clone(),
-                    kind: c.kind.as_str(),
-                    file: file_paths
+                .iter()
+                .map(|c| {
+                    let file = file_paths
                         .get(c.file.0)
                         .cloned()
-                        .unwrap_or_else(|| format!("<file:{}>", c.file.0)),
-                    line: c.name_span.start.line,
+                        .unwrap_or_else(|| format!("<file:{}>", c.file.0));
+                    let dup_qname = candidates
+                        .iter()
+                        .filter(|other| other.qualified_name == c.qualified_name)
+                        .count()
+                        > 1;
+                    let selector_hint = if c.owner.is_none() || dup_qname {
+                        format!("{file}::{}", c.qualified_name)
+                    } else {
+                        c.qualified_name.clone()
+                    };
+                    AmbiguousCandidate {
+                        qualified_name: selector_hint,
+                        kind: c.kind.as_str(),
+                        file,
+                        line: c.name_span.start.line,
+                    }
                 })
                 .collect();
             return Err(RenameRefusal::Ambiguous {
@@ -573,6 +585,25 @@ fn validate_new_name(def: &SymbolDef, new_name: &str) -> Result<(), RenameRefusa
             new_name: new_name.to_owned(),
             reason: format!("`{new_name}` collides with a built-in component placement attribute"),
         });
+    }
+    if def.kind == SymbolKind::Route {
+        if words::is_special_route_name(&def.name) {
+            return Err(RenameRefusal::InvalidIdentifier {
+                new_name: new_name.to_owned(),
+                reason: format!(
+                    "route `{}` has special unmatched-link fallback semantics and cannot be renamed",
+                    def.name
+                ),
+            });
+        }
+        if words::is_special_route_name(new_name) {
+            return Err(RenameRefusal::InvalidIdentifier {
+                new_name: new_name.to_owned(),
+                reason: format!(
+                    "`{new_name}` is reserved for the unmatched-link fallback route and would change routing semantics"
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -872,8 +903,10 @@ fn normalize_child_qname(after_qname: &str, def: &SymbolDef, new_name: &str) -> 
     after_qname.to_owned()
 }
 
-/// Verifies zero unexpected behavioral drift in `SemanticDiff` after normalizing
-/// only the expected identifier text of the renamed symbol itself.
+/// Verifies zero unexpected behavioral drift in `SemanticDiff` by comparing
+/// `summarize(after)` against `summarize_with_symbol_rename(before, ...)` —
+/// mutating only the resolved symbol's identity in a cloned `Checked` AST
+/// prior to hashing and summarization.
 fn verify_no_behavioral_drift(
     before: &Checked,
     after: &Checked,
@@ -894,10 +927,9 @@ fn verify_no_behavioral_drift(
         return Ok(());
     }
 
-    let before_surface = summarize(before);
-    let after_surface = summarize(after);
-    let normalized_before = normalize_surface_for_rename(&before_surface, def, new_name);
-    let residual = diff_surfaces(&normalized_before, &after_surface);
+    let expected_after = summarize_with_symbol_rename(before, def.id, &def.name, new_name);
+    let actual_after = summarize(after);
+    let residual = diff_surfaces(&expected_after, &actual_after);
     if residual.is_empty() {
         Ok(())
     } else {
@@ -905,261 +937,6 @@ fn verify_no_behavioral_drift(
             summary: residual.text().trim().to_owned(),
             diff: residual,
         })
-    }
-}
-
-/// Replaces whole-identifier occurrences of `old` with `new` inside a normalized
-/// fingerprint or summary string, leaving substrings of larger identifiers intact.
-fn replace_ident_token(text: &str, old: &str, new: &str) -> String {
-    if old.is_empty() || !text.contains(old) {
-        return text.to_owned();
-    }
-    let bytes = text.as_bytes();
-    let old_bytes = old.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i.saturating_add(old_bytes.len()) <= bytes.len()
-            && bytes.get(i..i.saturating_add(old_bytes.len())) == Some(old_bytes)
-        {
-            let left_ok = i == 0
-                || bytes
-                    .get(i.saturating_sub(1))
-                    .is_none_or(|&b| !is_ident(b));
-            let right_idx = i.saturating_add(old_bytes.len());
-            let right_ok = right_idx == bytes.len()
-                || bytes.get(right_idx).is_none_or(|&b| !is_ident(b));
-            if left_ok && right_ok {
-                out.push_str(new);
-                i = right_idx;
-                continue;
-            }
-        }
-        if let Some(ch) = text.get(i..).and_then(|tail| tail.chars().next()) {
-            out.push(ch);
-            i = i.saturating_add(ch.len_utf8());
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn normalize_surface_for_rename(
-    surface: &ProgramSurface,
-    def: &SymbolDef,
-    new_name: &str,
-) -> ProgramSurface {
-    let old = def.name.as_str();
-    let tok = |s: &str| replace_ident_token(s, old, new_name);
-    let mut entries = BTreeMap::new();
-
-    for (key, entry) in &surface.entries {
-        let new_key = match def.kind {
-            SymbolKind::Component
-            | SymbolKind::Route
-            | SymbolKind::Resource
-            | SymbolKind::Event
-            | SymbolKind::Task
-            | SymbolKind::Operation => tok(key),
-            _ => key.clone(),
-        };
-        let new_entry = EntrySummary {
-            key: new_key.clone(),
-            kind: entry.kind,
-            label: match def.kind {
-                SymbolKind::Component
-                | SymbolKind::Route
-                | SymbolKind::Resource
-                | SymbolKind::Event
-                | SymbolKind::Task
-                | SymbolKind::Operation => tok(&entry.label),
-                _ => entry.label.clone(),
-            },
-            route: match def.kind {
-                SymbolKind::Route => entry.route.as_deref().map(tok),
-                _ => entry.route.clone(),
-            },
-            use_site_path: match def.kind {
-                SymbolKind::Component => entry.use_site_path.iter().map(|s| tok(s)).collect(),
-                _ => entry.use_site_path.clone(),
-            },
-            control_key: entry.control_key.clone(),
-            binding_name: entry.binding_name.clone(),
-            text_hint: entry.text_hint.clone(),
-            needs: entry.needs.clone(),
-            calls: entry
-                .calls
-                .iter()
-                .map(|c| normalize_call_effect(c, def, new_name))
-                .collect(),
-            mutations: entry
-                .mutations
-                .iter()
-                .map(|m| normalize_mutation_effect(m, def, new_name))
-                .collect(),
-            state_writes: match def.kind {
-                SymbolKind::State | SymbolKind::Component => {
-                    entry.state_writes.iter().map(|s| tok(s)).collect()
-                }
-                _ => entry.state_writes.clone(),
-            },
-            nav_ops: match def.kind {
-                SymbolKind::Route | SymbolKind::State => {
-                    entry.nav_ops.iter().map(|s| tok(s)).collect()
-                }
-                _ => entry.nav_ops.clone(),
-            },
-            refreshes: match def.kind {
-                SymbolKind::Resource => entry.refreshes.iter().map(|s| tok(s)).collect(),
-                _ => entry.refreshes.clone(),
-            },
-            guards: match def.kind {
-                SymbolKind::State
-                | SymbolKind::Derive
-                | SymbolKind::Resource
-                | SymbolKind::HostResource
-                | SymbolKind::Mutation
-                | SymbolKind::Prop
-                | SymbolKind::Shape
-                | SymbolKind::ShapeField
-                | SymbolKind::Route
-                | SymbolKind::Fact => entry.guards.iter().map(|g| tok(g)).collect(),
-                _ => entry.guards.clone(),
-            },
-            metadata: match def.kind {
-                SymbolKind::Operation | SymbolKind::Event | SymbolKind::Task => entry
-                    .metadata
-                    .iter()
-                    .map(|(k, v)| (k.clone(), tok(v)))
-                    .collect(),
-                _ => entry.metadata.clone(),
-            },
-        };
-        entries.insert(new_key, new_entry);
-    }
-
-    let mut persist_states = BTreeMap::new();
-    for (k, v) in &surface.schema.persist_states {
-        let nk = if def.kind == SymbolKind::State && k == old {
-            new_name.to_owned()
-        } else {
-            k.clone()
-        };
-        let nv = if matches!(def.kind, SymbolKind::Shape | SymbolKind::ShapeField) {
-            tok(v)
-        } else {
-            v.clone()
-        };
-        persist_states.insert(nk, nv);
-    }
-
-    let mut routes = BTreeMap::new();
-    for (k, v) in &surface.schema.routes {
-        let nk = if def.kind == SymbolKind::Route && k == old {
-            new_name.to_owned()
-        } else {
-            k.clone()
-        };
-        let nv = if matches!(def.kind, SymbolKind::Component | SymbolKind::Route) {
-            tok(v)
-        } else {
-            v.clone()
-        };
-        routes.insert(nk, nv);
-    }
-
-    ProgramSurface {
-        required_capabilities: surface.required_capabilities.clone(),
-        entries,
-        schema: SchemaSurface {
-            persist_states,
-            routes,
-            goal: surface.schema.goal.clone(),
-        },
-    }
-}
-
-fn normalize_call_effect(call: &CallEffect, def: &SymbolDef, new_name: &str) -> CallEffect {
-    let old = def.name.as_str();
-    let tok = |s: &str| replace_ident_token(s, old, new_name);
-    CallEffect {
-        target: match def.kind {
-            SymbolKind::Extern | SymbolKind::Send => tok(&call.target),
-            _ => call.target.clone(),
-        },
-        kind: call.kind,
-        mutation: match def.kind {
-            SymbolKind::Mutation => call.mutation.as_deref().map(tok),
-            _ => call.mutation.clone(),
-        },
-        args_fingerprint: match def.kind {
-            SymbolKind::State
-            | SymbolKind::Derive
-            | SymbolKind::Resource
-            | SymbolKind::HostResource
-            | SymbolKind::Mutation
-            | SymbolKind::Prop
-            | SymbolKind::Shape
-            | SymbolKind::ShapeField
-            | SymbolKind::Route
-            | SymbolKind::Fact => tok(&call.args_fingerprint),
-            _ => call.args_fingerprint.clone(),
-        },
-        guard_path: match def.kind {
-            SymbolKind::State
-            | SymbolKind::Derive
-            | SymbolKind::Resource
-            | SymbolKind::HostResource
-            | SymbolKind::Mutation
-            | SymbolKind::Prop
-            | SymbolKind::Shape
-            | SymbolKind::ShapeField
-            | SymbolKind::Route
-            | SymbolKind::Fact => call.guard_path.as_deref().map(tok),
-            _ => call.guard_path.clone(),
-        },
-        witness_path: match def.kind {
-            SymbolKind::Action | SymbolKind::Component | SymbolKind::Mutation => {
-                call.witness_path.iter().map(|s| tok(s)).collect()
-            }
-            _ => call.witness_path.clone(),
-        },
-    }
-}
-
-fn normalize_mutation_effect(
-    m: &MutationEffect,
-    def: &SymbolDef,
-    new_name: &str,
-) -> MutationEffect {
-    let old = def.name.as_str();
-    let tok = |s: &str| replace_ident_token(s, old, new_name);
-    MutationEffect {
-        name: if def.kind == SymbolKind::Mutation && m.name == old {
-            new_name.to_owned()
-        } else {
-            m.name.clone()
-        },
-        mode: m.mode,
-        then_action: if def.kind == SymbolKind::Action {
-            m.then_action.as_deref().map(tok)
-        } else {
-            m.then_action.clone()
-        },
-        else_action: if def.kind == SymbolKind::Action {
-            m.else_action.as_deref().map(tok)
-        } else {
-            m.else_action.clone()
-        },
-        refreshes: if def.kind == SymbolKind::Resource {
-            m.refreshes.iter().map(|r| tok(r)).collect()
-        } else {
-            m.refreshes.clone()
-        },
-        handles_transport_failure: m.handles_transport_failure,
-        has_failure_test: m.has_failure_test,
     }
 }
 
@@ -1489,5 +1266,197 @@ component App
         // 3. Renaming `Src.churn` -> `voluntary_churn` (neither copied nor matching Dst) -> allowed!
         check_spread_field_rename(&index, &checked, src_id, "churn", "voluntary_churn")
             .expect("safe field rename allowed");
+    }
+
+    #[test]
+    fn refuses_notfound_route_renames_and_updates_entry_name_comparisons_preserving_route_path() {
+        let files = vec![(
+            "main.pr".to_owned(),
+            "\
+routes nav
+  home \"/home\"
+  notfound \"/404\"
+
+event client opened()
+
+component App
+  derive is_home = match top(nav) { case some(entry) => entry.name == \"home\", case none => false }
+
+  derive is_home_opt = top(nav)?.name == some(\"home\")
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        Page(active=is_home and is_home_opt)
+      if e.name == \"notfound\"
+        Page(active=false)
+
+component Page
+  props
+    active: boolean
+  view
+    text `${active ? \"yes\" : \"no\"}`
+"
+            .to_owned(),
+        )];
+
+        // 1. Renaming `notfound` -> `fallback` is refused because `notfound` has special fallback semantics.
+        let err_from = rename_folder(&files, &opts(), "notfound", "fallback")
+            .expect_err("renaming `notfound` must be refused");
+        assert!(matches!(err_from, RenameRefusal::InvalidIdentifier { .. }), "{err_from:?}");
+
+        // 2. Renaming `home` -> `notfound` is refused because it changes fallback routing semantics.
+        let err_to = rename_folder(&files, &opts(), "home", "notfound")
+            .expect_err("renaming route to `notfound` must be refused");
+        assert!(matches!(err_to, RenameRefusal::InvalidIdentifier { .. }), "{err_to:?}");
+
+        // 3. Renaming `home` -> `landing` succeeds, keeps URL `"/home"` intact, AND updates
+        //    both `entry.name == "home"` and `top(nav)?.name == some("home")`!
+        let report = rename_folder(&files, &opts(), "home", "landing")
+            .expect("renaming route `home` -> `landing` succeeds");
+        let after = &report.files.first().expect("main.pr changed").after;
+        assert!(after.contains("  landing \"/home\""), "URL path must remain `/home`:\n{after}");
+        assert!(after.contains("entry.name == \"landing\""), "entry.name comparison must update:\n{after}");
+        assert!(
+            after.contains("top(nav)?.name == some(\"landing\")"),
+            "optional-chain comparison must update:\n{after}"
+        );
+        assert!(after.contains("path(\"landing\")"), "{after}");
+        assert!(after.contains("if e.name == \"landing\""), "{after}");
+    }
+
+    #[test]
+    fn renames_hearing_action_router_state_guarded_send_aliased_story_event_nested_field_and_long_expr() {
+        let files = vec![
+            (
+                "main.pr".to_owned(),
+                "\
+use Order from \"./events\"
+use started as launch from \"./events\"
+use ping as send_ping from \"./events\"
+use log_order from \"./events\"
+
+routes nav
+  home \"/\"
+
+component App
+  state score = 1
+  mutation res: Order
+
+  derive long_guard = (score > 0 and score < 1000) and (score + 1 > 1 and score + 2 > 2) and (score + 3 > 3 and score + 4 > 4) and (score + 5 > 5 and score + 6 > 6) and (score + 7 > 7 and score + 8 > 8) and (score + 9 > 9 and score + 10 > 10) and (score + 11 > 11 and score + 12 > 12) and (score + 13 > 13 and score + 14 > 14)
+
+  on launch
+    once(open)
+
+  action open
+    nav = push(nav, path(\"home\"))
+    if not pending(res) and long_guard
+      send res = send_ping(order=Order(amount=score))
+    log_order(order=Order(amount=score))
+
+  view
+    for e in stack(nav) key=e.id
+      Page(ok=long_guard)
+
+component Page
+  props
+    ok: boolean
+  view
+    text `${ok ? \"yes\" : \"no\"}`
+"
+                .to_owned(),
+            ),
+            (
+                "events.pr".to_owned(),
+                "\
+export shape Order
+  amount: number
+
+export event client started()
+export send ping(order: Order): Order  needs client
+export send log_order(order: Order)  needs server
+"
+                .to_owned(),
+            ),
+            (
+                "main.test.pr".to_owned(),
+                "\
+test \"runs cleanly\"
+  event launch
+  expect sent log_order order.amount=1
+  send_ping answers amount=1
+"
+                .to_owned(),
+            ),
+        ];
+
+        // 1. Rename hearing action `App.open` -> `App.boot` updates `once(open)`.
+        let r_act = rename_folder(&files, &opts(), "App.open", "boot")
+            .expect("rename hearing action succeeds");
+        let main_act = &r_act.files.iter().find(|f| f.path == "main.pr").expect("main").after;
+        assert!(main_act.contains("once(boot)"), "{main_act}");
+        assert!(main_act.contains("action boot"), "{main_act}");
+
+        // 2. Rename router state `App.nav` -> `App.router_stack` updates `routes`, `stack(...)`, `push(...)`.
+        let r_nav = rename_folder(&files, &opts(), "App.nav", "router_stack")
+            .expect("rename router state succeeds");
+        let main_nav = &r_nav.files.iter().find(|f| f.path == "main.pr").expect("main").after;
+        assert!(main_nav.contains("routes router_stack"), "{main_nav}");
+        assert!(main_nav.contains("for e in stack(router_stack) key=e.id"), "{main_nav}");
+        assert!(main_nav.contains("router_stack = push(router_stack, path(\"home\"))"), "{main_nav}");
+
+        // 3. Rename guarded local send `log_order` -> `audit_order` succeeds with zero false BehavioralDrift.
+        let r_send = rename_folder(&files, &opts(), "log_order", "audit_order")
+            .expect("rename local send succeeds");
+        let test_send = &r_send
+            .files
+            .iter()
+            .find(|f| f.path == "main.test.pr")
+            .expect("test")
+            .after;
+        assert!(test_send.contains("expect sent audit_order order.amount=1"), "{test_send}");
+
+        // 4. Rename aliased extern `ping` -> `submit_order` preserves `send_ping` in main.pr & main.test.pr!
+        let r_ext = rename_folder(&files, &opts(), "ping", "submit_order")
+            .expect("rename aliased extern succeeds");
+        assert!(r_ext.preserved_alias_refs >= 2, "expected preserved alias refs in main.pr + main.test.pr");
+        assert!(
+            r_ext.files.iter().all(|f| f.path != "main.test.pr"),
+            "aliased `send_ping answers` in main.test.pr must stay untouched"
+        );
+
+        // 5. Rename aliased event `started` -> `begun` preserves `on launch` AND `event launch` in main.test.pr!
+        let r_ev = rename_folder(&files, &opts(), "started", "begun")
+            .expect("rename aliased event succeeds");
+        assert!(r_ev.preserved_alias_refs >= 2, "expected preserved alias refs for event");
+        assert!(
+            r_ev.files.iter().all(|f| f.path != "main.test.pr"),
+            "aliased `event launch` in main.test.pr must stay untouched"
+        );
+
+        // 6. Rename nested shape field `Order.amount` -> `cents` updates `expect sent log_order order.cents=1`!
+        let r_field = rename_folder(&files, &opts(), "Order.amount", "cents")
+            .expect("rename nested shape field succeeds");
+        let test_field = &r_field
+            .files
+            .iter()
+            .find(|f| f.path == "main.test.pr")
+            .expect("test")
+            .after;
+        assert!(test_field.contains("expect sent log_order order.cents=1"), "{test_field}");
+        assert!(test_field.contains("send_ping answers cents=1"), "{test_field}");
+
+        // 7. Rename `App.score` -> `points` inside a >256-byte hashed expression (`#h:...`) succeeds with zero drift!
+        let r_long = rename_folder(&files, &opts(), "App.score", "points")
+            .expect("rename inside long hashed expression must succeed without false drift");
+        let main_long = &r_long.files.iter().find(|f| f.path == "main.pr").expect("main").after;
+        assert!(main_long.contains("state points = 1"), "{main_long}");
+        assert!(main_long.contains("points + 14 > 14"), "{main_long}");
     }
 }

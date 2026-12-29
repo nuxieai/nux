@@ -617,3 +617,28 @@ fn limit_work_in_emitter_reports_active_span_stage_phase_and_top_phases() {
     assert!(out.message.contains("work units allowed"), "expected spent vs budget: {}", out.message);
     assert!(out.message.contains("top phases:"), "expected top phases breakdown: {}", out.message);
 }
+
+/// Many states and handlers driving `PlanTableSummary::from_tables` during final
+/// plan loading: whenever the emitter's work meter is exhausted (even during
+/// `PlanTableSummary::from_tables`), emission MUST refuse with `limit.work`
+/// rather than succeeding or silently passing an exhausted meter to `load_plan`.
+#[test]
+fn meter_exhaustion_in_finish_and_plan_summary_never_succeeds() {
+    let states: String = (0..120).map(|i| format!("  state s{i} = {i}\n")).collect();
+    let actions: String = (0..120).map(|i| format!("  action a{i}\n    s{i} = s{i} + 1\n")).collect();
+    let buttons: String = (0..120)
+        .map(|i| format!("      button press=a{i}\n        text \"b{i}\"\n"))
+        .collect();
+    let source = format!(
+        "{STARTED}routes nav\n  home \"/\"\ncomponent App\n{states}  on started\n    open\n  action open\n    nav = push(nav, path(\"home\"))\n{actions}  view\n    for e in stack(nav) key=e.id\n      Home({})\ncomponent Home\n  props\n{}\n  view\n    column\n{buttons}",
+        (0..120).map(|i| format!("a{i}=a{i}")).collect::<Vec<_>>().join(", "),
+        (0..120).map(|i| format!("    a{i}: action")).collect::<Vec<_>>().join("\n"),
+    );
+    // `emitted` asserts the invariant: `work.exhausted() => Err([limit.work])`.
+    let (result, work) = emitted(main_only(source));
+    if work.exhausted() {
+        let refusals = result.expect_err("exhausted emit must refuse").refusals;
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].id, "limit.work");
+    }
+}

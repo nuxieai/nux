@@ -299,33 +299,41 @@ impl SymbolIndex {
             })
         };
 
-        // 1. Qualified selector (`Owner.member`) or exact `qualified_name` match.
-        let exact: Vec<&SymbolDef> = self
-            .defs
-            .iter()
-            .filter(|def| matches_file(def) && def.qualified_name == sym_selector)
-            .collect();
-        if exact.len() == 1
-            && let Some(only) = exact.first()
-        {
-            return SelectorResolution::Exact(only);
-        }
-        if exact.len() > 1 {
-            // Prefer non-library definitions when a local symbol shares a name with a library symbol.
-            let local: Vec<&SymbolDef> = exact.iter().copied().filter(|d| !d.is_library).collect();
-            if local.len() == 1
-                && let Some(only) = local.first()
+        // 1. Qualified selector (`Owner.member`) or file-scoped selector (`file.pr::Name`):
+        //    check exact `qualified_name` matches first so `main.pr::count` can select
+        //    top-level `count` cleanly while `App.count` selects `App`'s member.
+        //    Bare unqualified selectors (`count`) skip straight to step 2 so top-level
+        //    declarations and component/shape members with the same name are properly
+        //    reported as ambiguous instead of silently preferring the top-level symbol.
+        if sym_selector.contains('.') || file_filter.is_some() {
+            let exact: Vec<&SymbolDef> = self
+                .defs
+                .iter()
+                .filter(|def| matches_file(def) && def.qualified_name == sym_selector)
+                .collect();
+            if exact.len() == 1
+                && let Some(only) = exact.first()
             {
                 return SelectorResolution::Exact(only);
             }
-            return SelectorResolution::Ambiguous(exact);
+            if exact.len() > 1 {
+                // Prefer non-library definitions when a local symbol shares a name with a library symbol.
+                let local: Vec<&SymbolDef> =
+                    exact.iter().copied().filter(|d| !d.is_library).collect();
+                if local.len() == 1
+                    && let Some(only) = local.first()
+                {
+                    return SelectorResolution::Exact(only);
+                }
+                return SelectorResolution::Ambiguous(if local.len() > 1 { local } else { exact });
+            }
+
+            if sym_selector.contains('.') {
+                return SelectorResolution::NotFound;
+            }
         }
 
-        if sym_selector.contains('.') {
-            return SelectorResolution::NotFound;
-        }
-
-        // 2. Unqualified member/top-level match by bare `def.name`.
+        // 2. Unqualified match by bare `def.name` across both top-level and member declarations.
         let by_name: Vec<&SymbolDef> = self
             .defs
             .iter()

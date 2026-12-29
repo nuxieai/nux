@@ -723,3 +723,135 @@ export component Badge
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nux_callers_disambiguates_top_level_vs_member_with_file_selector() {
+    let dir = temp_dir("callers-disambig");
+    let main_src = "\
+routes nav
+  home \"/\"
+
+derive count = 1
+
+event client started()
+
+component App
+  state count = 0
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Page(n=count)
+
+component Page
+  props
+    n: number
+  view
+    text `${n}`
+";
+    fs::write(dir.join("main.pr"), main_src).unwrap();
+    let dir_str = dir.to_str().unwrap();
+
+    // 1. Bare `count` is ambiguous and prints copy-pasteable selectors (`main.pr::count`, `App.count`).
+    let (amb_code, amb_out) = invoke(&["callers", dir_str, "count", "--json"]);
+    assert_eq!(amb_code, REFUSED, "bare `count` must be ambiguous:\n{amb_out}");
+    let amb_json: serde_json::Value = serde_json::from_str(&amb_out).expect("json");
+    assert_eq!(amb_json["error"].as_str(), Some("ambiguous"));
+    let names: Vec<&str> = amb_json["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["qualified_name"].as_str())
+        .collect();
+    assert!(names.contains(&"main.pr::count"), "expected `main.pr::count` hint: {names:?}");
+    assert!(names.contains(&"App.count"), "expected `App.count` hint: {names:?}");
+
+    // 2. `main.pr::count` resolves uniquely to top-level `derive` (fact).
+    let (top_code, top_out) = invoke(&["callers", dir_str, "main.pr::count", "--json"]);
+    assert_eq!(top_code, CLEAN, "`main.pr::count` must resolve cleanly:\n{top_out}");
+    let top_json: serde_json::Value = serde_json::from_str(&top_out).expect("json");
+    assert_eq!(top_json["definition"]["kind"].as_str(), Some("derive"));
+
+    // 3. `App.count` resolves uniquely to component `state`.
+    let (st_code, st_out) = invoke(&["callers", dir_str, "App.count", "--json"]);
+    assert_eq!(st_code, CLEAN, "`App.count` must resolve cleanly:\n{st_out}");
+    let st_json: serde_json::Value = serde_json::from_str(&st_out).expect("json");
+    assert_eq!(st_json["definition"]["kind"].as_str(), Some("state"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn nux_rename_write_is_atomic_when_second_file_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("rename-atomic");
+    let main_src = "\
+use Item from \"./z\"
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  state cur = Item(title=\"a\")
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Page(title=cur.title)
+
+component Page
+  props
+    title: string
+  view
+    text title
+";
+    let z_src = "\
+export shape Item
+  title: string
+";
+    let main_path = dir.join("main.pr");
+    let z_path = dir.join("z.pr");
+    fs::write(&main_path, main_src).unwrap();
+    fs::write(&z_path, z_src).unwrap();
+
+    // Mark the second file (`z.pr`) read-only so writing must fail without modifying `main.pr`.
+    fs::set_permissions(&z_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let dir_str = dir.to_str().unwrap();
+    let (code, out) = invoke(&["rename", dir_str, "Item", "Record", "--write", "--json"]);
+    assert_ne!(code, CLEAN, "rename --write with read-only target must fail:\n{out}");
+    assert_eq!(
+        fs::read_to_string(&main_path).unwrap(),
+        main_src,
+        "first file `main.pr` must remain completely unmodified when `z.pr` is read-only"
+    );
+    assert_eq!(
+        fs::read_to_string(&z_path).unwrap(),
+        z_src,
+        "read-only `z.pr` must remain unmodified"
+    );
+    // No temporary staging files left behind.
+    let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".nux-rename-"))
+        .collect();
+    assert!(leftover_tmps.is_empty(), "leftover staging files: {leftover_tmps:?}");
+
+    fs::set_permissions(&z_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

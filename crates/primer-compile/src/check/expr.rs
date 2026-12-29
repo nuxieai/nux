@@ -1097,7 +1097,7 @@ impl<'a> Checker<'a> {
                     && !matches!(member, Member::Action(_) | Member::Task(_))
                 {
                     let sym = self.member_to_symbol(comp_idx, member);
-                    self.record_ref(cx.file(), span, sym, crate::refs::RefKind::Read, Some(name));
+                    self.record_ref_in_scope(cx.file(), cx.names(), span, sym, crate::refs::RefKind::Read, Some(name));
                 }
                 let component = cx.component().and_then(|component| self.components.get(component));
                 match member {
@@ -1145,8 +1145,9 @@ impl<'a> Checker<'a> {
             }
             Found::Item(item) => match item {
                 Item::Fact(fact) => {
-                    self.record_ref(
+                    self.record_ref_in_scope(
                         cx.file(),
+                        cx.names(),
                         span,
                         crate::refs::SymbolId::Fact(out::FactId(fact)),
                         crate::refs::RefKind::Read,
@@ -1164,8 +1165,9 @@ impl<'a> Checker<'a> {
                     read(ty.unwrap_or_else(poison), Read::Fact(out::FactId(fact)))
                 }
                 Item::Resource(resource) => {
-                    self.record_ref(
+                    self.record_ref_in_scope(
                         cx.file(),
+                        cx.names(),
                         span,
                         crate::refs::SymbolId::HostResource(out::ResourceId(resource)),
                         crate::refs::RefKind::Read,
@@ -2029,8 +2031,9 @@ impl<'a> Checker<'a> {
         }
         match found {
             Found::Item(Item::Function(function)) => {
-                self.record_ref(
+                self.record_ref_in_scope(
                     cx.file(),
+                    cx.names(),
                     name.span,
                     crate::refs::SymbolId::Function(out::FunctionId(function)),
                     crate::refs::RefKind::Call,
@@ -2039,8 +2042,9 @@ impl<'a> Checker<'a> {
                 self.function_call(cx, span, function, arguments)
             }
             Found::Item(Item::Shape(shape)) => {
-                self.record_ref(
+                self.record_ref_in_scope(
                     cx.file(),
+                    cx.names(),
                     name.span,
                     crate::refs::SymbolId::Shape(out::ShapeId(shape)),
                     crate::refs::RefKind::Construct,
@@ -2373,8 +2377,9 @@ impl<'a> Checker<'a> {
         match found {
             Found::Member(Member::Read(asked)) => {
                 if let Some(comp_idx) = cx.component() {
-                    self.record_ref(
+                    self.record_ref_in_scope(
                         cx.file(),
+                        cx.names(),
                         only.value.span,
                         crate::refs::SymbolId::Resource { component: out::ComponentId(comp_idx), index: asked },
                         crate::refs::RefKind::Read,
@@ -2401,8 +2406,9 @@ impl<'a> Checker<'a> {
             }
             Found::Member(Member::Mutation(mutation)) if !current => {
                 if let Some(comp_idx) = cx.component() {
-                    self.record_ref(
+                    self.record_ref_in_scope(
                         cx.file(),
+                        cx.names(),
                         only.value.span,
                         crate::refs::SymbolId::Mutation { component: out::ComponentId(comp_idx), index: mutation },
                         crate::refs::RefKind::Read,
@@ -4510,6 +4516,43 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether `expr` reads a stack entry's `.name` field (directly, through
+    /// `As`/`Unwrap`, or through an optional-chain `entry?.name` match).
+    fn is_entry_name_expr(&self, expr: &Expr) -> bool {
+        let mut cur = expr;
+        loop {
+            if !self.meter.charge(1) {
+                return false;
+            }
+            match &cur.kind {
+                ExprKind::As(inner) | ExprKind::Unwrap(inner) => cur = inner,
+                ExprKind::Match { cases, .. }
+                    if matches!(
+                        cases.as_slice(),
+                        [
+                            out::Case {
+                                pattern: out::Pattern::None | out::Pattern::NotGiven,
+                                value: Expr { kind: ExprKind::None, .. },
+                                ..
+                            },
+                            out::Case { pattern: out::Pattern::Else, .. },
+                        ]
+                    ) =>
+                {
+                    if let Some(some_case) = cases.get(1) {
+                        cur = &some_case.value;
+                    } else {
+                        return false;
+                    }
+                }
+                ExprKind::Field { field: out::Field::Entry(out::EntryField::Name), .. } => {
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     #[inline(never)]
     fn binary_equality(
         &mut self,
@@ -4634,6 +4677,21 @@ impl<'a> Checker<'a> {
             self.refuse(cx.file(), span, ids::TYPE_MISMATCH, message, fix);
         }
         self.problem_compared(cx.file(), span, &left_expr, &right_expr);
+        if self.collect_refs {
+            for (written, other) in [(left_held, &right_expr), (right_held, &left_expr)] { // unmetered: the two sides
+                if let syn::ExprKind::Text(route_name) = &written.kind
+                    && self.is_entry_name_expr(other)
+                    && let Some(route_idx) = self.table.as_ref().and_then(|t| t.by_name.get(route_name.as_str()).copied())
+                {
+                    self.record_quoted_ref(
+                        cx.file(),
+                        written.span,
+                        crate::refs::SymbolId::Route { component: out::ComponentId(self.root), index: route_idx },
+                        crate::refs::RefKind::RouteRef,
+                    );
+                }
+            }
+        }
         let (left_expr, right_expr) = match &both {
             Some(both) => (turned(both, left_expr), turned(both, right_expr)),
             None => (left_expr, right_expr),

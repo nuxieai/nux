@@ -31,18 +31,18 @@ use primer_compile::{
 };
 use primer_folder::{
     AdmissionBudget, CatalogSpec, CompileOptions, Compiled, Folder, HostFeatures, MEDIA_LOCK_PATH,
-    SOURCE, TestRunner, Tested, files_sha256, media_video_poster_hash,
+    ROOT, SOURCE, TestRunner, Tested, files_sha256, media_video_poster_hash,
 };
 use primer_plan::PLAN_FORMAT_VERSION;
 
 use crate::check::{
-    HEADER, Loaded, LoadedLibraries, OwnedResolvedMedia, inspect_and_validate_model3d_assets,
-    label, load_resolved_media, resolve_source_file,
+    HEADER, Loaded, LoadedLibraries, OwnedResolvedMedia, ensure_folder,
+    inspect_and_validate_model3d_assets, label, load_excluding, load_external_libraries,
+    load_resolved_media, resolve_source_file,
 };
-use crate::diff::{FolderCheckOutcome, check_folder_with_refs};
 use crate::glb_budget::{append_budget_warnings, workspace_budget_warnings};
-use crate::manifest_config::TargetPlatform;
-use crate::said::Said;
+use crate::manifest_config::{ProjectKind, TargetPlatform, load_project_config};
+use crate::said::{self, Said};
 use crate::tested::{MissingMedia, media_kind_name, test_result_json, write_media_step_json};
 use crate::{CLEAN, REFUSED, WRONG, lossy};
 
@@ -498,49 +498,16 @@ pub(crate) fn run_full(
                                 }
                             };
 
-                            // 6. Optional `--against <baseline>` semantic diff (checks ONLY baseline).
+                            // 6. Optional `--against <baseline>` semantic diff (full baseline compile
+                            //    including emission and GLB validation; target is already compiled).
                             let diff_stage = match (&full.against, target_checked.as_ref()) {
-                                (Some(baseline_path), Some(target)) => {
-                                    let baseline_str = lossy(baseline_path.as_os_str());
-                                    match check_folder_with_refs(
-                                        baseline_path,
-                                        root_override,
-                                        cli_libs,
-                                        platform,
-                                        false,
-                                        "nux check --against",
-                                    ) {
-                                        FolderCheckOutcome::Checked(base) => {
-                                            let diff = diff_programs(&base.checked, target);
-                                            let status = if diff.is_empty() {
-                                                StageStatus::Clean
-                                            } else {
-                                                StageStatus::Changed
-                                            };
-                                            DiffStage::Evaluated {
-                                                status,
-                                                baseline: baseline_str,
-                                                diff,
-                                            }
-                                        }
-                                        FolderCheckOutcome::CommandError(saids) => {
-                                            DiffStage::CommandFailed {
-                                                baseline: baseline_str,
-                                                saids,
-                                            }
-                                        }
-                                        FolderCheckOutcome::Refused {
-                                            refused,
-                                            files,
-                                            library_files,
-                                        } => DiffStage::CompileFailed {
-                                            baseline: baseline_str,
-                                            refused,
-                                            files,
-                                            library_files,
-                                        },
-                                    }
-                                }
+                                (Some(baseline_path), Some(target)) => compile_and_diff_baseline(
+                                    baseline_path,
+                                    root_override,
+                                    cli_libs,
+                                    platform,
+                                    target,
+                                ),
                                 (Some(baseline_path), None) => DiffStage::Blocked {
                                     baseline: Some(lossy(baseline_path.as_os_str())),
                                 },
@@ -716,6 +683,176 @@ fn collect_missing_media(
         });
     }
     missing
+}
+
+/// Runs full compilation (checking, plan emission, shader/script/drawing
+/// compilation, and `.glb` validation) on `--against <baseline>` so emission-
+/// only refusals (`limit.per_run`, `limit.plan`, `limit.work`, invalid `.glb`)
+/// are rejected just like target compilation before computing `SemanticDiff`.
+fn compile_and_diff_baseline(
+    baseline_path: &Path,
+    root_override: Option<&str>,
+    cli_libs: &[(String, PathBuf)],
+    platform: Option<TargetPlatform>,
+    target: &primer_compile::checked::Checked,
+) -> DiffStage {
+    let baseline = lossy(baseline_path.as_os_str());
+    if let Err(said) = ensure_folder(baseline_path) {
+        return DiffStage::CommandFailed {
+            baseline,
+            saids: vec![said],
+        };
+    }
+    let config = match load_project_config(baseline_path) {
+        Ok(cfg) => cfg,
+        Err(said) => {
+            return DiffStage::CommandFailed {
+                baseline,
+                saids: vec![said],
+            };
+        }
+    };
+    if config.as_ref().is_some_and(|c| c.kind == ProjectKind::Lib) {
+        return DiffStage::CommandFailed {
+            baseline,
+            saids: vec![Said::about_line(
+                &said::BAD_VALUE,
+                "`nux check --against` runs on `[app]` folders, not `[lib]` packages".to_owned(),
+            )],
+        };
+    }
+    let catalog = match &config {
+        Some(cfg) => match cfg.resolve_catalog(platform) {
+            Ok(catalog) => catalog,
+            Err(msg) => {
+                return DiffStage::CommandFailed {
+                    baseline,
+                    saids: vec![Said::about_line(&said::BAD_VALUE, msg)],
+                };
+            }
+        },
+        None => match platform {
+            Some(TargetPlatform::Standalone) => CatalogSpec::STANDALONE,
+            Some(TargetPlatform::Nuxie) | None => CatalogSpec::HOSTED,
+        },
+    };
+    let budget = config.as_ref().map_or(AdmissionBudget::Mobile, |c| c.budget);
+    let allow_hatches = config.as_ref().is_some_and(|c| c.host_hatches);
+    let libraries = match load_external_libraries(baseline_path, config.as_ref(), cli_libs) {
+        Ok(libraries) => libraries,
+        Err(saids) => return DiffStage::CommandFailed { baseline, saids },
+    };
+    let Loaded { files, assets } = match load_excluding(baseline_path, &libraries.excluded_dirs) {
+        Ok(loaded) => loaded,
+        Err(saids) => return DiffStage::CommandFailed { baseline, saids },
+    };
+    let host_modules: Vec<String> = config
+        .as_ref()
+        .map(|c| c.modules.keys().cloned().collect())
+        .unwrap_or_default();
+    let targets: Vec<String> = config
+        .as_ref()
+        .and_then(|c| c.targets.clone())
+        .unwrap_or_default();
+    let declared_capabilities: Option<Vec<String>> = config
+        .as_ref()
+        .and_then(|c| c.required_capabilities.clone());
+    let root_name = root_override
+        .map(str::to_owned)
+        .or_else(|| config.and_then(|c| c.root))
+        .unwrap_or_else(|| ROOT.to_owned());
+
+    let handed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let rows: Vec<Asset<'_>> = assets
+        .iter()
+        .map(|(path, kind, bytes)| Asset {
+            path: path.as_str(),
+            kind: *kind,
+            bytes: *bytes,
+        })
+        .collect();
+    let owned_media = load_resolved_media(baseline_path, &assets);
+    let resolved_media: Vec<ResolvedMedia<'_>> = owned_media
+        .iter()
+        .map(OwnedResolvedMedia::as_resolved)
+        .collect();
+    let drawings = crate::symbols::symbol_drawings();
+    let pkg_buffers = libraries.graph.buffers();
+    let borrowed_pkgs = pkg_buffers.build(&libraries.graph);
+    let external = borrowed_pkgs.as_external_packages();
+    let module_tags: Vec<&str> = host_modules.iter().map(String::as_str).collect();
+    let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+    let cap_refs_storage: Option<Vec<&str>> = declared_capabilities
+        .as_ref()
+        .map(|caps| caps.iter().map(String::as_str).collect());
+    let host_features = HostFeatures {
+        allow_hatches,
+        allow_host_modules: !module_tags.is_empty(),
+        host_modules: &module_tags,
+    };
+    let folder_input = Folder {
+        root: &root_name,
+        header: HEADER,
+        files: &handed,
+        assets: &rows,
+        drawings: &drawings,
+    };
+
+    let library_files = libraries.module_texts();
+    let (compiled, checked) = primer_folder::compile_with_options_and_checked(
+        &folder_input,
+        CompileOptions {
+            media: &resolved_media,
+            packages: external,
+            catalog,
+            budget,
+            host_features,
+            targets: &target_refs,
+            declared_capabilities: cap_refs_storage.as_deref(),
+        },
+    );
+
+    match compiled {
+        Compiled::Refused(refused) => DiffStage::CompileFailed {
+            baseline,
+            refused,
+            files,
+            library_files,
+        },
+        Compiled::Built(built) => match inspect_and_validate_model3d_assets(baseline_path, &built, &assets) {
+            Err(refused) => DiffStage::CompileFailed {
+                baseline,
+                refused,
+                files,
+                library_files,
+            },
+            Ok(_) => match checked {
+                Some(base_checked) => {
+                    let diff = diff_programs(&base_checked, target);
+                    let status = if diff.is_empty() {
+                        StageStatus::Clean
+                    } else {
+                        StageStatus::Changed
+                    };
+                    DiffStage::Evaluated {
+                        status,
+                        baseline,
+                        diff,
+                    }
+                }
+                None => DiffStage::CommandFailed {
+                    baseline,
+                    saids: vec![Said::about_line(
+                        &said::BAD_VALUE,
+                        "baseline compiled without a checked program".to_owned(),
+                    )],
+                },
+            },
+        },
+    }
 }
 
 fn finding_group_key(finding: &ExploreFinding) -> String {

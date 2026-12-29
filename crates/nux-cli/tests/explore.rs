@@ -632,6 +632,64 @@ component Home
         "expected changed semantic_diff entries:\n{chg_out}"
     );
 
+    // 4e. Baseline that type-checks cleanly but fails plan emission (`limit.per_run`: >64 sends in one action)
+    //     must fail the `diff` stage with `compile_refused` and exit 1!
+    let emit_fail_base_dir = temp_dir("full-base-emit-fail");
+    let many_sends = "    ping()\n".repeat(65);
+    let emit_fail_src = format!(
+        "\
+send ping()  needs client
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+{many_sends}
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+"
+    );
+    fs::write(emit_fail_base_dir.join("main.pr"), &emit_fail_src).unwrap();
+    let (code, emit_base_out) = run_args(&[
+        "check",
+        app_str,
+        "--full",
+        "--against",
+        emit_fail_base_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        code, REFUSED,
+        "emission-failing --against baseline must exit 1:\n{emit_base_out}"
+    );
+    let emit_base_json: serde_json::Value =
+        serde_json::from_str(&emit_base_out).expect("valid JSON");
+    assert_eq!(
+        emit_base_json["stages"]["diff"]["status"].as_str(),
+        Some("failed")
+    );
+    assert_eq!(
+        emit_base_json["stages"]["diff"]["error"]["kind"].as_str(),
+        Some("compile_refused")
+    );
+    assert_eq!(
+        emit_base_json["stages"]["diff"]["error"]["refused"]["refusals"][0]["id"].as_str(),
+        Some("limit.per_run"),
+        "expected limit.per_run refusal on emission-failing baseline:\n{emit_base_out}"
+    );
+
     // 5. Orphan flags without `--full` exit 2, and default `nux check --json` stays unchanged.
     let (code, _) = run_args(&["check", app_str, "--against", app_str]);
     assert_eq!(code, WRONG, "--against without --full must exit 2");
@@ -648,4 +706,5 @@ component Home
     let _ = fs::remove_dir_all(&app_dir);
     let _ = fs::remove_dir_all(&unfmt_dir);
     let _ = fs::remove_dir_all(&base_v1_dir);
+    let _ = fs::remove_dir_all(&emit_fail_base_dir);
 }

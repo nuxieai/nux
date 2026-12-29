@@ -1594,7 +1594,21 @@ impl<'a> Checker<'a> {
                 return;
             }
             match arguments.as_slice() {
-                [argument] if argument.name.is_none() && self.is_router(&own, &argument.value) => {}
+                [argument] if argument.name.is_none() && self.is_router(&own, &argument.value) => {
+                    if let Some(state_idx) = self.table.as_ref().and_then(|t| t.state) {
+                        let written = self.router_name();
+                        self.record_ref(
+                            file,
+                            argument.value.span,
+                            crate::refs::SymbolId::State {
+                                component: ComponentId(root),
+                                index: state_idx,
+                            },
+                            crate::refs::RefKind::Read,
+                            written,
+                        );
+                    }
+                }
                 [argument, ..] => {
                     self.ruled(file, argument.value.span, ids::ROUTER_VALUE, ids::ROUTER_VALUE.remedy());
                     return;

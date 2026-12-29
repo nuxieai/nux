@@ -3762,10 +3762,26 @@ impl<'a> Checker<'a> {
         kind: crate::refs::RefKind,
         written: Option<&str>,
     ) {
+        self.record_ref_in_scope(file, file, span, symbol, kind, written);
+    }
+
+    #[inline(never)]
+    pub(super) fn record_ref_in_scope(
+        &mut self,
+        file: usize,
+        scope_file: usize,
+        span: Span,
+        symbol: crate::refs::SymbolId,
+        kind: crate::refs::RefKind,
+        written: Option<&str>,
+    ) {
         let Some(refs) = self.symbol_refs.as_mut() else {
             return;
         };
-        let via_alias = written.is_some_and(|w| refs.is_alias_in_file(file, w, symbol));
+        let via_alias = written.is_some_and(|w| {
+            refs.is_alias_in_file(scope_file, w, symbol)
+                || (scope_file != file && refs.is_alias_in_file(file, w, symbol))
+        });
         let effective_kind = match self.in_test_ref_kind {
             Some(test_kind)
                 if !matches!(
