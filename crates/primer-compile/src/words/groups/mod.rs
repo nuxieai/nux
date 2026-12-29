@@ -165,6 +165,7 @@ pub(crate) mod internal {
     pub(crate) use super::builtins::SWIPE_EDGE_LEFT;
     pub(crate) use super::builtins::TOP;
     pub(crate) use super::component::ACTION;
+    pub(crate) use super::component::BACKOFF;
     pub(crate) use super::component::DEFAULT_WORD;
     pub(crate) use super::component::ENUM;
     pub(crate) use super::component::EVENT;
@@ -172,7 +173,6 @@ pub(crate) mod internal {
     pub(crate) use super::component::HOST_EVENT_MARK;
     pub(crate) use super::component::LATEST;
     pub(crate) use super::component::MAX;
-    pub(crate) use super::component::BACKOFF;
     pub(crate) use super::component::MIN;
     pub(crate) use super::component::MINLENGTH;
     pub(crate) use super::component::MUTATION;

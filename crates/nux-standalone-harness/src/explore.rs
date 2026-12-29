@@ -5005,7 +5005,7 @@ impl<'a> StoryExplorer<'a> {
         expect_ext: &str,
         call_checked_prefix: &[String],
         el: &Element,
-        outcome_step: &str,
+        outcome_steps: &[String],
         outcome_code: &str,
     ) -> Option<(String, String)> {
         if settled.ended().is_some()
@@ -5041,6 +5041,9 @@ impl<'a> StoryExplorer<'a> {
         let target_text = format_element_target(el);
         let tap_step = format!("tap {target_text}");
         let expect_step = format!("expect called {expect_ext}");
+        let mut extra = outcome_steps.to_vec();
+        extra.push(tap_step);
+        extra.push(expect_step);
         let repro = format_repro_test(
             &format!(
                 "explore: {} — retry tap '{}' after {failing_ext} {outcome_code}",
@@ -5049,7 +5052,7 @@ impl<'a> StoryExplorer<'a> {
             &self.test.settings,
             &self.person_suffix,
             call_checked_prefix,
-            &[outcome_step.to_owned(), tap_step, expect_step],
+            &extra,
         );
         verify_failing_repro(self.built, &repro, self.compile_repro)
             .then(|| (outcome_code.to_owned(), repro))
@@ -5132,7 +5135,7 @@ impl<'a> StoryExplorer<'a> {
         call_checked_prefix: &[String],
         branch_path: &[String],
         causal_steps: &[CausalStep],
-        extra_step: &str,
+        extra_steps: &[String],
         extra_causal: CausalStep,
         recovery_element: Option<&Element>,
         recovery_expect_extern: Option<&str>,
@@ -5157,11 +5160,11 @@ impl<'a> StoryExplorer<'a> {
             return;
         }
         let mut next_prefix = prefix_lines.to_vec();
-        next_prefix.push(extra_step.to_owned());
+        next_prefix.extend(extra_steps.iter().cloned());
         let mut next_checked = call_checked_prefix.to_vec();
-        next_checked.push(extra_step.to_owned());
+        next_checked.extend(extra_steps.iter().cloned());
         let mut next_branch_path = branch_path.to_vec();
-        next_branch_path.push(extra_step.to_owned());
+        next_branch_path.extend(extra_steps.iter().cloned());
         let mut next_causal = causal_steps.to_vec();
         next_causal.push(extra_causal);
         for next_call in new_calls {
@@ -5257,14 +5260,31 @@ impl<'a> StoryExplorer<'a> {
         //    `fails "timeout"` (code 1) first so identical findings within
         //    this single dispatched call collapse into one finding carrying
         //    `codes: ["offline", "timeout"]`.
-        let mut settled_failures: Vec<(usize, &'static str, String, StandaloneSession<'_>)> =
-            Vec::new();
+        let mut settled_failures: Vec<(
+            usize,
+            &'static str,
+            Vec<String>,
+            StandaloneSession<'_>,
+            StandaloneSession<'_>,
+            NextTimes,
+        )> = Vec::new();
         let mut silent_candidates: Vec<(
             &'static str,
             Vec<String>,
             ExploreCategory,
             ReadScreenState,
         )> = Vec::new();
+        let retry_policy = match call.target {
+            PendingTarget::Read(rid) => plan.tables().reads.get(rid.index()).and_then(|row| row.retry),
+            PendingTarget::Mutation(_) => None,
+        };
+        let initial_read_state = match call.target {
+            PendingTarget::Read(rid) => dispatched
+                .record()
+                .and_then(|r| r.reads().get(rid.index()))
+                .map(|rec| (rec.retry_attempts, rec.out_for.clone())),
+            PendingTarget::Mutation(_) => None,
+        };
         let mut budget_exhausted = false;
         for (code_idx, code_name) in [(0usize, "offline"), (1usize, "timeout")] {
             if !self.try_consume_branch() {
@@ -5283,43 +5303,93 @@ impl<'a> StoryExplorer<'a> {
             let mut branch_times = dispatched_times.clone();
 
             // For retry-configured resources, walk virtual-clock backoff
-            // deadlines and fail each retry attempt through exhaustion so
-            // silent-failure detection judges true post-exhaustion UI rather
-            // than the intermediate backoff-pending state.
-            if let PendingTarget::Read(rid) = call.target {
-                while branch.ended().is_none() {
-                    let Some(due) = branch
-                        .record()
-                        .and_then(|r| r.reads().get(rid.index()))
-                        .and_then(|rec| rec.retry_at)
+            // deadlines and fail each retry attempt of THIS logical generation
+            // (bounded by the original policy's remaining attempts) through
+            // exhaustion so silent-failure detection and follow-up exploration
+            // judge true post-exhaustion UI rather than the intermediate
+            // backoff-pending state.
+            let mut retry_superseded = false;
+            let mut retry_unrepresentable = false;
+            if let (
+                PendingTarget::Read(rid),
+                Some(policy),
+                Some((initial_attempts, orig_args)),
+            ) = (call.target, retry_policy, initial_read_state.as_ref())
+            {
+                let max_retries = usize::from(policy.max_attempts.saturating_sub(*initial_attempts));
+                let mut expected_attempt = initial_attempts.saturating_add(1);
+                for _ in 0..max_retries {
+                    if branch.ended().is_some() {
+                        break;
+                    }
+                    let Some(rec_before_clock) =
+                        branch.record().and_then(|r| r.reads().get(rid.index()))
                     else {
+                        retry_superseded = true;
                         break;
                     };
+                    let Some(due) = rec_before_clock.retry_at else {
+                        break;
+                    };
+                    if rec_before_clock.retry_attempts != expected_attempt
+                        || &rec_before_clock.retry_for != orig_args
+                    {
+                        retry_superseded = true;
+                        break;
+                    }
                     let now = branch.clock();
                     let delta_ms = due.0.saturating_sub(now.0);
                     let Some((step_ms, duration_lit)) = format_clock_delta(delta_ms) else {
+                        retry_unrepresentable = true;
                         break;
                     };
                     let prev_retry_fired = snapshot_task_fired(&branch);
                     if branch.clock_by(&mut branch_times, step_ms).is_err() {
+                        retry_unrepresentable = true;
                         break;
                     }
                     self.observe_tasks(&branch, step_line, &prev_retry_fired);
                     fail_steps.push(format!("clock + {duration_lit}"));
-                    let retry_in_flight = branch
-                        .record()
-                        .and_then(|r| r.reads().get(rid.index()))
-                        .is_some_and(|rec| rec.out.is_some());
-                    if !retry_in_flight {
+                    if branch.ended().is_some() {
+                        break;
+                    }
+                    let Some(rec_after_clock) =
+                        branch.record().and_then(|r| r.reads().get(rid.index()))
+                    else {
+                        retry_superseded = true;
+                        break;
+                    };
+                    let Some(retry_call_id) = rec_after_clock.out else {
+                        // A clock-driven task or condition canceled the read before retry dispatch.
+                        retry_superseded = true;
+                        break;
+                    };
+                    if rec_after_clock.retry_at.is_some()
+                        || rec_after_clock.retry_attempts != expected_attempt
+                        || &rec_after_clock.retry_for != orig_args
+                        || &rec_after_clock.out_for != orig_args
+                    {
+                        // A periodic task (e.g. `refresh`) or argument change superseded this
+                        // retry generation with a fresh request; stop walking.
+                        retry_superseded = true;
+                        break;
+                    }
+                    if branch.oldest_out(call.ext) != Some(retry_call_id) {
+                        // Another resource sharing the same source has an older pending call,
+                        // so `fail_call(call.ext, ...)` cannot represent settling this retry.
+                        self.skipped_non_oldest = self.skipped_non_oldest.saturating_add(1);
+                        retry_unrepresentable = true;
                         break;
                     }
                     last_dispatched = branch.clone();
                     let prev_fail_fired = snapshot_task_fired(&branch);
                     if branch.fail_call(call.ext, code_idx, "", "").is_err() {
+                        retry_unrepresentable = true;
                         break;
                     }
                     self.observe_tasks(&branch, step_line, &prev_fail_fired);
                     fail_steps.push(fail_step.clone());
+                    expected_attempt = expected_attempt.saturating_add(1);
                 }
             }
 
@@ -5339,6 +5409,9 @@ impl<'a> StoryExplorer<'a> {
                     &fail_steps,
                     fault_code,
                 );
+                continue;
+            }
+            if retry_unrepresentable || retry_superseded {
                 continue;
             }
             match call.target {
@@ -5377,7 +5450,14 @@ impl<'a> StoryExplorer<'a> {
                     }
                 }
             }
-            settled_failures.push((code_idx, code_name, fail_step, branch));
+            settled_failures.push((
+                code_idx,
+                code_name,
+                fail_steps,
+                last_dispatched,
+                branch,
+                branch_times,
+            ));
         }
 
         // Collapse verified silent transport failures by category within this
@@ -5482,14 +5562,14 @@ impl<'a> StoryExplorer<'a> {
             return;
         }
 
-        // Explore follow-up calls dispatched by `else` handlers up to `max_depth`,
-        // preserving the initiating control so deferred stuck-control probes run
-        // once the fallback/recovery call settles.
-        for (code_idx, _, fail_step, branch) in &settled_failures {
+        // Explore follow-up calls dispatched by `else` handlers or post-exhaustion
+        // `when failed(...)` reads up to `max_depth`, preserving the complete
+        // retry clock/failure history and advanced timing state.
+        for (code_idx, _, fail_steps, last_dispatched, branch, branch_times) in &settled_failures {
             self.explore_followup_calls(
-                dispatched,
+                last_dispatched,
                 branch,
-                dispatched_times,
+                branch_times,
                 &before_ids,
                 depth,
                 step_idx,
@@ -5498,7 +5578,7 @@ impl<'a> StoryExplorer<'a> {
                 call_checked_prefix,
                 branch_path,
                 causal_steps,
-                fail_step,
+                fail_steps,
                 CausalStep::Fail(ext_name.clone(), *code_idx, String::new(), String::new()),
                 trigger_element,
                 Some(retry_expect_extern.unwrap_or(ext_name.as_str())),
@@ -5609,7 +5689,7 @@ impl<'a> StoryExplorer<'a> {
         let expect_ext = retry_expect_extern.unwrap_or(ext_name.as_str());
         if let (PendingTarget::Mutation(_), Some(el)) = (call.target, trigger_element) {
             let mut stuck_verified: Vec<(String, String)> = Vec::new();
-            for (_, code_name, fail_step, settled) in &settled_failures {
+            for (_, code_name, fail_steps, _, settled, _) in &settled_failures {
                 if let Some(hit) = self.probe_retry_stuck_candidate(
                     dispatched,
                     settled,
@@ -5618,7 +5698,7 @@ impl<'a> StoryExplorer<'a> {
                     expect_ext,
                     call_checked_prefix,
                     el,
-                    fail_step,
+                    fail_steps,
                     code_name,
                 ) {
                     stuck_verified.push(hit);
@@ -5788,7 +5868,7 @@ impl<'a> StoryExplorer<'a> {
                         expect_ext,
                         call_checked_prefix,
                         el,
-                        &answer_step,
+                        std::slice::from_ref(&answer_step),
                         "canceled",
                     )
                 {
@@ -5819,7 +5899,7 @@ impl<'a> StoryExplorer<'a> {
                     call_checked_prefix,
                     branch_path,
                     causal_steps,
-                    &answer_step,
+                    std::slice::from_ref(&answer_step),
                     CausalStep::ReplyFields(ext_name.clone(), outcome.fields),
                     trigger_element,
                     Some(expect_ext),
@@ -5883,24 +5963,7 @@ fn explore_story(
         findings: Vec::new(),
     };
 
-    let initial_calls = collect_pending_calls(&driver.session);
-    let mut logical_calls: usize = 0;
-    let mut attempt_count: usize = 0;
-    for call in &initial_calls {
-        attempt_count = attempt_count.saturating_add(1);
-        let is_retry = match call.target {
-            PendingTarget::Read(rid) => driver
-                .session
-                .record()
-                .and_then(|r| r.reads().get(rid.index()))
-                .is_some_and(|rec| rec.retry_attempts > 0),
-            PendingTarget::Mutation(_) => false,
-        };
-        if !is_retry {
-            logical_calls = logical_calls.saturating_add(1);
-        }
-    }
-    let mut known_call_ids: BTreeSet<u64> = initial_calls
+    let mut known_call_ids: BTreeSet<u64> = collect_pending_calls(&driver.session)
         .into_iter()
         .map(|c| c.id.counter)
         .collect();
@@ -5974,20 +6037,6 @@ fn explore_story(
             .into_iter()
             .filter(|c| known_call_ids.insert(c.id.counter))
             .collect();
-        for call in &new_calls {
-            attempt_count = attempt_count.saturating_add(1);
-            let is_retry = match call.target {
-                PendingTarget::Read(rid) => driver
-                    .session
-                    .record()
-                    .and_then(|r| r.reads().get(rid.index()))
-                    .is_some_and(|rec| rec.retry_attempts > 0),
-                PendingTarget::Mutation(_) => false,
-            };
-            if !is_retry {
-                logical_calls = logical_calls.saturating_add(1);
-            }
-        }
 
         // Track FIFO originating actions across `queue` mutation enqueue and
         // promotion steps so promoted calls retain the action that enqueued them.
@@ -6195,6 +6244,14 @@ fn explore_story(
             reason,
         });
     }
+
+    let attempt_count = driver.session.dispatched_calls.len();
+    let logical_calls = driver
+        .session
+        .dispatched_calls
+        .iter()
+        .filter(|(_, is_retry)| !*is_retry)
+        .count();
 
     Some(StoryExploreReport {
         test: test.name.clone(),

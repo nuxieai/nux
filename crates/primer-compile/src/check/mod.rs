@@ -8883,6 +8883,7 @@ impl<'a> Checker<'a> {
         let mut attempts: Option<u8> = None;
         let mut base: Option<(Span, i64)> = None;
         let mut max: Option<(Span, i64)> = None;
+        let mut seen_named = false;
         let mut had_error = false;
 
         for arg in self.meter.each(arguments.iter()) {
@@ -8894,6 +8895,15 @@ impl<'a> Checker<'a> {
             }
             match &arg.name {
                 None => {
+                    if seen_named {
+                        let message = format!(
+                            "write the attempt count first in `{}(...)`, before `base=` and `max=`",
+                            words::BACKOFF
+                        );
+                        self.refuse(file, arg.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
+                        had_error = true;
+                        continue;
+                    }
                     if attempts.is_some() {
                         let message = format!(
                             "`{}(...)` takes one positional attempt count followed by `base=` and `max=`",
@@ -8933,6 +8943,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 Some(named) if named.text == "base" => {
+                    seen_named = true;
                     if base.is_some() {
                         let message = format!("`base=` is written more than once in `{}(...)`", words::BACKOFF);
                         self.refuse(file, arg.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
@@ -8958,6 +8969,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 Some(named) if named.text == "max" => {
+                    seen_named = true;
                     if max.is_some() {
                         let message = format!("`max=` is written more than once in `{}(...)`", words::BACKOFF);
                         self.refuse(file, arg.span, ids::RESOURCE_RETRY, message, ids::RESOURCE_RETRY.remedy());
@@ -8983,6 +8995,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 Some(named) => {
+                    seen_named = true;
                     let message = format!(
                         "unknown argument `{}` in `{}(...)`; expected `{}(<attempts>, base=<duration>, max=<duration>)`",
                         named.text,

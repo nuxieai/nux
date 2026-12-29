@@ -5530,6 +5530,246 @@ test "catalog loads"
     );
 }
 
+#[test]
+fn wave_c2a_round1_review_regressions_bounded_retry_oldest_call_followup_history_and_dispatch_counts() {
+    // 1. Periodic task refreshing a retrying resource at the backoff deadline
+    //    must NOT hang retry exploration, and multi-wake `clock + 3s` must count
+    //    every dispatched attempt (4 attempts, 4 logical calls) rather than only
+    //    surviving pending calls.
+    let periodic_refresh_pr = r#"
+shape Catalog
+  title: string
+
+source load_catalog(): Catalog  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state active = false
+  resource catalog = load_catalog() retry=backoff(2, base=1s, max=5s)
+
+  task poll when active needs ui
+    every(1s, reload)
+
+  on opened
+    open
+
+  action open
+    active = true
+    nav = push(nav, path("home"))
+
+  action reload
+    refresh catalog
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(title=catalog.title, loading=pending(catalog), errored=failed(catalog))
+
+component Home
+  props
+    title: option<string>
+    loading: boolean
+    errored: boolean
+  view
+    column
+      if errored
+        text "Failed" id="error"
+      else if loading
+        text "Loading..." id="spinner"
+      else
+        text (title ?? "Empty") id="title"
+"#;
+    let periodic_test = r#"
+test "periodic refresh across multi-wake clock step"
+  event opened
+  expect called load_catalog
+  clock + 3s
+  expect text "spinner" == "Loading..."
+"#;
+    let files_periodic = [("main.pr", periodic_refresh_pr), ("main.test.pr", periodic_test)];
+    let built_periodic = compile_and_assert_passing(&files_periodic);
+    let report_periodic = explore_folder(
+        &built_periodic,
+        &files_periodic,
+        ROOT,
+        None,
+        ExploreOptions::default(),
+    );
+    assert_eq!(
+        report_periodic.total_attempt_count, 4,
+        "1 initial + 3 periodic refreshes during `clock + 3s` must count as 4 attempts"
+    );
+    assert_eq!(
+        report_periodic.total_logical_calls, 4,
+        "all 4 dispatches are fresh logical calls (none are backoff retries)"
+    );
+
+    // 2. Two resources sharing the same source where the second resource's
+    //    original call is older than the first resource's retry: the explorer
+    //    must NOT settle the second resource in place of the first retry and
+    //    must NOT emit a false silent-failure finding while the retry is pending.
+    let shared_source_pr = r#"
+shape Item
+  label: string
+
+source fetch_item(kind: string): Item  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource first = fetch_item("first") retry=backoff(2, base=500ms, max=5s)
+  resource second = fetch_item("second")
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(
+          first_label=first.label,
+          first_loading=pending(first),
+          second_label=second.label,
+          second_failed=failed(second)
+        )
+
+component Home
+  props
+    first_label: option<string>
+    first_loading: boolean
+    second_label: option<string>
+    second_failed: boolean
+  view
+    column
+      if first_loading
+        text "Loading first..." id="first_spinner"
+      else
+        text (first_label ?? "No first") id="first_label"
+      if second_failed
+        text "Second failed" id="second_error"
+      else
+        text (second_label ?? "No second") id="second_label"
+"#;
+    let shared_test = r#"
+test "shared source loads both"
+  event opened
+  fetch_item answers label="First OK"
+  fetch_item answers label="Second OK"
+  expect text "first_label" == "First OK"
+  expect text "second_label" == "Second OK"
+"#;
+    let files_shared = [("main.pr", shared_source_pr), ("main.test.pr", shared_test)];
+    let built_shared = compile_and_assert_passing(&files_shared);
+    let report_shared = explore_folder(
+        &built_shared,
+        &files_shared,
+        ROOT,
+        None,
+        ExploreOptions::default(),
+    );
+    assert!(
+        !report_shared.findings.iter().any(|f| {
+            matches!(
+                &f.kind,
+                ExploreFindingKind::SilentTransportFailure { target_name, .. } if target_name == "first"
+            )
+        }),
+        "must not emit a false silent failure for `first` when `second` is older than `first`'s retry: {:#?}",
+        report_shared.findings
+    );
+
+    // 3. Fallback resource guarded by `when failed(catalog)` after `catalog`'s
+    //    retries exhaust: explorer must carry the full retry clock/failure
+    //    history and advanced timing into follow-up exploration so a silent
+    //    fallback failure produces a verified repro.
+    let fallback_pr = r#"
+shape Catalog
+  title: string
+
+source load_primary(): Catalog  needs client
+source load_fallback(): Catalog  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource catalog = load_primary() retry=backoff(2, base=500ms, max=5s)
+  resource backup = load_fallback() when failed(catalog)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(
+          title=catalog.title,
+          backup_title=backup.title,
+          loading=pending(catalog) or pending(backup)
+        )
+
+component Home
+  props
+    title: option<string>
+    backup_title: option<string>
+    loading: boolean
+  view
+    column
+      if loading
+        text "Loading..." id="spinner"
+      else
+        text (title ?? backup_title ?? "Empty") id="title"
+"#;
+    let fallback_test = r#"
+test "primary catalog succeeds"
+  event opened
+  load_primary answers title="Primary"
+  expect text "title" == "Primary"
+"#;
+    let files_fallback = [("main.pr", fallback_pr), ("main.test.pr", fallback_test)];
+    let built_fallback = compile_and_assert_passing(&files_fallback);
+    let report_fallback = explore_folder(
+        &built_fallback,
+        &files_fallback,
+        ROOT,
+        None,
+        ExploreOptions::default(),
+    );
+    let backup_hit = report_fallback
+        .findings
+        .iter()
+        .find(|f| {
+            matches!(
+                &f.kind,
+                ExploreFindingKind::SilentTransportFailure { target_name, .. } if target_name == "backup"
+            )
+        })
+        .expect("expected verified silent failure finding for post-exhaustion `backup` fallback");
+    assert!(backup_hit.repro_verified);
+    assert!(
+        backup_hit.repro_test.contains("clock + 500ms")
+            && backup_hit.repro_test.contains("clock + 1s")
+            && backup_hit.repro_test.contains("load_fallback fails"),
+        "fallback repro must include full primary retry schedule + fallback failure:\n{}",
+        backup_hit.repro_test
+    );
+}
+
 
 
 

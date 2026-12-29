@@ -2728,14 +2728,24 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 .ok_or_else(Failure::shape),
         };
         let asking = self.record.state.asking.get(read).and_then(|asking| asking.as_ref());
-        // Comparing the ask's arguments with the read's and retry state walks them.
+        // Comparing the ask's arguments with the read's walks them both;
+        // charge extra comparison work only when active retry state must be checked.
+        let retry_policy = t.reads.get(read).and_then(|row| row.retry);
+        let needs_retry_compare = reply.is_err()
+            && retry_policy.is_some()
+            && self
+                .record
+                .state
+                .reads
+                .get(read)
+                .is_some_and(|rec| rec.retry_for.is_some());
         let size = asking.map_or(0, |(_, measure)| measure.size);
-        if !budget.take_steps(size.saturating_mul(4).saturating_add(1)) {
+        let mult = if needs_retry_compare { 4 } else { 2 };
+        if !budget.take_steps(size.saturating_mul(mult).saturating_add(1)) {
             self.end(Ending::Fault(FaultCode::ActionCheck));
             return true;
         }
         let asking = asking.map(|(value, _)| value);
-        let retry_policy = t.reads.get(read).and_then(|row| row.retry);
         let now = self.now;
         let Some(record) = self.record.state.reads.get_mut(read) else {
             return false;
@@ -2752,18 +2762,17 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 record.landed(Ok(value), asked);
             }
             Err(failure) => {
-                let prior_attempts = if record.retry_for.as_ref() == asked.as_ref() {
-                    record.retry_attempts
-                } else {
-                    0
-                };
                 let next_retry = retry_policy
-                    .filter(|policy| {
-                        same_asking
-                            && failure.code.is_retryable()
-                            && prior_attempts < policy.max_attempts
-                    })
+                    .filter(|_| same_asking && failure.code.is_retryable())
                     .and_then(|policy| {
+                        let prior_attempts = if record.retry_for.as_ref() == asked.as_ref() {
+                            record.retry_attempts
+                        } else {
+                            0
+                        };
+                        if prior_attempts >= policy.max_attempts {
+                            return None;
+                        }
                         let attempt = prior_attempts.saturating_add(1);
                         let due = now.after(policy.delay_ms(attempt));
                         (due > now).then_some((attempt, due))
@@ -2865,7 +2874,14 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 continue;
             };
             let size = asking.as_ref().map_or(0, |(_, measure)| measure.size);
-            if !budget.take_steps(size.saturating_mul(6).saturating_add(1)) {
+            let has_retry_state = self
+                .record
+                .state
+                .reads
+                .get(at)
+                .is_some_and(|rec| rec.has_retry_state());
+            let mult = if has_retry_state { 6 } else { 4 };
+            if !budget.take_steps(size.saturating_mul(mult).saturating_add(1)) {
                 self.end(Ending::Fault(FaultCode::ActionCheck));
                 return true;
             }

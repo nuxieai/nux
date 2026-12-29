@@ -1796,6 +1796,8 @@ component App
         "retry=backoff(3, max=5s)",
         "retry=backoff(base=500ms, max=5s)",
         "retry=backoff(3, base=500ms, max=5s, jitter=1s)",
+        "retry=backoff(base=500ms, max=5s, 2)",
+        "retry=backoff(base=500ms, 2, max=5s)",
         "retry=linear(3, base=500ms, max=5s)",
         "retry=3",
     ];

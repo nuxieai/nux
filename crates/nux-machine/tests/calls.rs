@@ -3071,3 +3071,71 @@ fn resource_retry_schedule_boundaries_exhaustion_cancellation_terminal_and_move_
     let moved_args = move_record(&plan, &plan_v2_args, &r_on_wait.record, Moment(2_450)).expect("move with changed read args");
     assert!(!moved_args.record.reads()[0].has_retry_state());
 }
+
+#[test]
+fn non_retry_reads_preserve_step_budget_with_seven_large_reads() {
+    let mut b = Builder::new("app", "large_non_retry_reads", 1);
+    let text = b.text();
+    let payload = "x".repeat(60_000);
+    let big = b.slot("big", text, |e| {
+        e.text(&payload);
+    });
+    let fetch = b.declare_source("fetch", &[("payload", text)], Place::Server, text);
+    for idx in 0..7 {
+        b.read(&format!("r{idx}"), fetch, 1, |e| {
+            e.slot(big);
+        });
+    }
+    let main = b.component("Main");
+    let route = b.route("main", main, Presentation::Push);
+    let start = b.action("start", &[], &[], |e| {
+        e.go(route, false);
+    });
+    let entry = b.entry(start, &[]);
+    b.entry_on_event(entry, Place::Client, "go");
+    let provides = Provides::nothing().performing([("fetch", Place::Server)]);
+    let plan = Plan::load(b.finish(), &provides).unwrap();
+
+    let rec = Record::new(&plan, RecordId(201)).unwrap();
+    let started = step(
+        &plan,
+        rec,
+        View::default(),
+        Event {
+            now: Moment(1_000),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: 0,
+            kind: EventKind::Start { entry, fields: Vec::new() },
+        },
+    );
+    assert!(
+        started.record.ended().is_none(),
+        "7 non-retry reads of a 60,000-byte slot must not fault: {:?}",
+        started.record.ended()
+    );
+    let calls = calls_of(&started.effects, fetch);
+    assert_eq!(calls.len(), 7);
+
+    // Answering one of the large reads must also stay within the original budget.
+    let answered = step(
+        &plan,
+        started.record.clone(),
+        View::default(),
+        Event {
+            now: Moment(1_001),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: started.record.generation(),
+            kind: EventKind::Reply {
+                call: calls[0].0,
+                reply: Reply::Value(vec![Value::text("ok")]),
+            },
+        },
+    );
+    assert!(
+        answered.record.ended().is_none(),
+        "answering a large non-retry read must not fault: {:?}",
+        answered.record.ended()
+    );
+}

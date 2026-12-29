@@ -1224,6 +1224,10 @@ pub(crate) struct StandaloneSession<'a> {
     pub(crate) sends_made: Vec<Sent>,
     pub(crate) calls_made: Vec<(usize, ExternId, Vec<Value>)>,
     pub(crate) call_args: std::collections::BTreeMap<u64, Vec<Value>>,
+    /// Every dispatched `Effect::Call` in chronological order, paired with
+    /// whether it was a declarative retry attempt (`retry_attempts > 0`) at
+    /// the instant it was emitted.
+    pub(crate) dispatched_calls: Vec<(nux_machine::Id, bool)>,
     pub(crate) haptics_made: Vec<HapticMade>,
     pub(crate) asks: Vec<(nux_machine::CallId, ExternId)>,
     step_seq: usize,
@@ -1295,6 +1299,7 @@ impl<'a> StandaloneSession<'a> {
             sends_made: Vec::new(),
             calls_made: Vec::new(),
             call_args: std::collections::BTreeMap::new(),
+            dispatched_calls: Vec::new(),
             haptics_made: Vec::new(),
             asks: Vec::new(),
             step_seq: 0,
@@ -1583,6 +1588,17 @@ impl<'a> StandaloneSession<'a> {
             if let Effect::Call { id, ext, arguments, .. } = effect {
                 self.calls_made.push((self.step_seq, *ext, arguments.clone()));
                 self.call_args.insert(id.counter, arguments.clone());
+                let is_retry = self
+                    .device
+                    .alive
+                    .copy
+                    .as_ref()
+                    .is_some_and(|rec| {
+                        rec.reads()
+                            .iter()
+                            .any(|read| read.out == Some(*id) && read.retry_attempts > 0)
+                    });
+                self.dispatched_calls.push((*id, is_retry));
                 if t.externs.get(ext.index()).is_some_and(|row| row.source) {
                     self.asks.push((*id, *ext));
                 }
