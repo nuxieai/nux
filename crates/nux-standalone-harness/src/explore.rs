@@ -35,20 +35,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use nux_machine::{
-    CallId, CommandValue, Ending, FaultCode, Key, QueryMask, Reply, Step, View,
-    view_with_masked_queries,
+    CallId, CommandValue, Ending, FaultCode, Key, Moment, QueryMask, Record, Reply, Step,
+    TaskState, View, next_due, view_with_masked_queries,
 };
+use primer_compile::syntax::Span;
 use primer_compile::{
-    Act, CompiledTest, Element, Header, ReplyParts, TestKind, TestSettings, json_string,
+    Act, CompiledTest, Element, Header, ReplyParts, TestKind, TestSettings, Typed, json_string,
 };
 use primer_folder::{Built, Compiled, Folder, compile};
 use primer_plan::{
-    ExternId, Mode, MutationId, Number, Plan, ReadId, RowId, TypeId, TypeKind, Value,
+    ExternId, Mode, MutationId, Number, Plan, ReadId, RowId, Schedule, TypeId, TypeKind, Value,
 };
 
 use crate::Engine;
 use crate::runner::{
-    ReadScreenState, StandaloneSession, StepDriver, WaitingTy, run_one, waiting_type,
+    LiveControlCandidate, NextTimes, ReadScreenState, StandaloneSession, StepDriver, WaitingTy,
+    run_one, waiting_type,
 };
 
 /// Default exploration budgets matching Spec §1.4.
@@ -111,6 +113,9 @@ pub enum ExploreCategory {
     SilentMutationFailure,
     DuplicateCallWhilePending,
     StuckAfterFailure,
+    LateReplyDuplicateNavigation,
+    LateReplyRouteHijack,
+    LateReplyStaleWrite,
     BlockingReadFailure,
     QuietBackgroundRead,
 }
@@ -122,6 +127,9 @@ impl ExploreCategory {
             ExploreCategory::SilentMutationFailure => "silent_mutation_failure",
             ExploreCategory::DuplicateCallWhilePending => "duplicate_call_while_pending",
             ExploreCategory::StuckAfterFailure => "stuck_after_failure",
+            ExploreCategory::LateReplyDuplicateNavigation => "late_reply_duplicate_navigation",
+            ExploreCategory::LateReplyRouteHijack => "late_reply_route_hijack",
+            ExploreCategory::LateReplyStaleWrite => "late_reply_stale_write",
             ExploreCategory::BlockingReadFailure => "blocking_read_failure",
             ExploreCategory::QuietBackgroundRead => "quiet_background_read",
         }
@@ -132,8 +140,12 @@ impl ExploreCategory {
             ExploreCategory::FaultOnOutcome
             | ExploreCategory::SilentMutationFailure
             | ExploreCategory::DuplicateCallWhilePending
-            | ExploreCategory::StuckAfterFailure => ExploreSeverity::Error,
-            ExploreCategory::BlockingReadFailure => ExploreSeverity::Warning,
+            | ExploreCategory::StuckAfterFailure
+            | ExploreCategory::LateReplyDuplicateNavigation
+            | ExploreCategory::LateReplyRouteHijack => ExploreSeverity::Error,
+            ExploreCategory::LateReplyStaleWrite | ExploreCategory::BlockingReadFailure => {
+                ExploreSeverity::Warning
+            }
             ExploreCategory::QuietBackgroundRead => ExploreSeverity::Info,
         }
     }
@@ -215,6 +227,28 @@ pub enum ExploreFindingKind {
         outcome: String,
         fault_code: String,
     },
+    LateReplyDuplicateNavigation {
+        extern_name: String,
+        target_kind: &'static str,
+        target_name: String,
+        interleaving: String,
+        settlement: String,
+    },
+    LateReplyRouteHijack {
+        extern_name: String,
+        target_kind: &'static str,
+        target_name: String,
+        interleaving: String,
+        settlement: String,
+        destination_route: Option<String>,
+    },
+    LateReplyStaleWrite {
+        extern_name: String,
+        target_kind: &'static str,
+        target_name: String,
+        interleaving: String,
+        settlement: String,
+    },
 }
 
 impl ExploreFindingKind {
@@ -224,6 +258,30 @@ impl ExploreFindingKind {
             ExploreFindingKind::DuplicateCallWhilePending { .. } => "duplicate_call_while_pending",
             ExploreFindingKind::StuckAfterFailure { .. } => "stuck_after_failure",
             ExploreFindingKind::FaultOnOutcome { .. } => "fault_on_outcome",
+            ExploreFindingKind::LateReplyDuplicateNavigation { .. } => {
+                "late_reply_duplicate_navigation"
+            }
+            ExploreFindingKind::LateReplyRouteHijack { .. } => "late_reply_route_hijack",
+            ExploreFindingKind::LateReplyStaleWrite { .. } => "late_reply_stale_write",
+        }
+    }
+
+    pub fn target_key(&self) -> String {
+        match self {
+            ExploreFindingKind::SilentTransportFailure { target_name, .. }
+            | ExploreFindingKind::LateReplyDuplicateNavigation { target_name, .. }
+            | ExploreFindingKind::LateReplyRouteHijack { target_name, .. }
+            | ExploreFindingKind::LateReplyStaleWrite { target_name, .. } => target_name.clone(),
+            ExploreFindingKind::DuplicateCallWhilePending {
+                extern_name,
+                control_id,
+            }
+            | ExploreFindingKind::StuckAfterFailure {
+                extern_name,
+                control_id,
+                ..
+            } => format!("{extern_name}:{control_id}"),
+            ExploreFindingKind::FaultOnOutcome { extern_name, .. } => extern_name.clone(),
         }
     }
 }
@@ -235,6 +293,8 @@ pub struct ExploreFinding {
     pub file: String,
     pub line: u32,
     pub depth: usize,
+    pub entry_point: String,
+    pub causal_path: String,
     pub severity: ExploreSeverity,
     pub category: ExploreCategory,
     pub trigger: ExploreTrigger,
@@ -243,6 +303,46 @@ pub struct ExploreFinding {
     pub summary: String,
     pub repro_test: String,
     pub repro_verified: bool,
+}
+
+/// An armed timed task observed during exploration that never fired within the
+/// search budget (explicit coverage gap, never a behavioral defect).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExploreCoverageGap {
+    pub test: String,
+    pub file: String,
+    pub line: u32,
+    pub task: String,
+    pub kind: String,
+    pub due_ms: Option<i64>,
+    pub reason: String,
+}
+
+/// Individual verified repro retained inside a causal finding group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExploreGroupedRepro {
+    pub test: String,
+    pub file: String,
+    pub line: u32,
+    pub repro_test: String,
+    pub repro_verified: bool,
+}
+
+/// Causal group deduplicating repeated findings by
+/// `(entry_point, target, failure_kind, causal_path)` while retaining every
+/// individual verified minimal repro.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExploreFindingGroup {
+    pub entry_point: String,
+    pub target: String,
+    pub failure_kind: String,
+    pub causal_path: String,
+    pub severity: ExploreSeverity,
+    pub category: ExploreCategory,
+    pub count: usize,
+    pub summary: String,
+    pub finding_indices: Vec<usize>,
+    pub repros: Vec<ExploreGroupedRepro>,
 }
 
 /// Exploration statistics and findings for a single passing `.test.pr` story.
@@ -255,6 +355,7 @@ pub struct StoryExploreReport {
     pub truncated: bool,
     pub truncation_reason: Option<String>,
     pub findings: Vec<ExploreFinding>,
+    pub coverage_gaps: Vec<ExploreCoverageGap>,
 }
 
 impl StoryExploreReport {
@@ -271,6 +372,8 @@ pub struct ExploreReport {
     pub total_skipped_non_oldest: usize,
     pub any_truncated: bool,
     pub findings: Vec<ExploreFinding>,
+    pub groups: Vec<ExploreFindingGroup>,
+    pub coverage_gaps: Vec<ExploreCoverageGap>,
 }
 
 fn pluralize(count: usize, one: &str, many: &str) -> String {
@@ -287,6 +390,52 @@ fn format_codes_summary(codes: &[String]) -> String {
         .map(|code| format!("\"{code}\""))
         .collect::<Vec<_>>()
         .join(" / ")
+}
+
+fn build_finding_groups(findings: &[ExploreFinding]) -> Vec<ExploreFindingGroup> {
+    let mut index_by_key: BTreeMap<(String, String, String, String), usize> = BTreeMap::new();
+    let mut groups: Vec<ExploreFindingGroup> = Vec::new();
+    for (idx, finding) in findings.iter().enumerate() {
+        let target = finding.kind.target_key();
+        let failure_kind = finding.kind.tag().to_owned();
+        let key = (
+            finding.entry_point.clone(),
+            target.clone(),
+            failure_kind.clone(),
+            finding.causal_path.clone(),
+        );
+        let repro = ExploreGroupedRepro {
+            test: finding.test.clone(),
+            file: finding.file.clone(),
+            line: finding.line,
+            repro_test: finding.repro_test.clone(),
+            repro_verified: finding.repro_verified,
+        };
+        if let Some(&group_idx) = index_by_key.get(&key)
+            && let Some(group) = groups.get_mut(group_idx)
+        {
+            group.severity = group.severity.max(finding.severity);
+            group.count = group.count.saturating_add(1);
+            group.finding_indices.push(idx);
+            group.repros.push(repro);
+        } else {
+            let group_idx = groups.len();
+            index_by_key.insert(key, group_idx);
+            groups.push(ExploreFindingGroup {
+                entry_point: finding.entry_point.clone(),
+                target,
+                failure_kind,
+                causal_path: finding.causal_path.clone(),
+                severity: finding.severity,
+                category: finding.category,
+                count: 1,
+                summary: finding.summary.clone(),
+                finding_indices: vec![idx],
+                repros: vec![repro],
+            });
+        }
+    }
+    groups
 }
 
 impl ExploreReport {
@@ -325,6 +474,13 @@ impl ExploreReport {
             self.total_skipped_non_oldest,
             if self.any_truncated { ", truncated" } else { "" },
         );
+        let fallback_groups;
+        let groups: &[ExploreFindingGroup] = if self.groups.is_empty() && !self.findings.is_empty() {
+            fallback_groups = build_finding_groups(&self.findings);
+            &fallback_groups
+        } else {
+            &self.groups
+        };
         for tier in [
             ExploreSeverity::Error,
             ExploreSeverity::Warning,
@@ -333,19 +489,45 @@ impl ExploreReport {
             if tier < min_severity {
                 continue;
             }
-            for finding in self.findings.iter().filter(|f| f.severity == tier) {
-                let _ = writeln!(
-                    out,
-                    "\n  [{}:{}] {}:{} ({}): {}",
-                    finding.severity.as_str(),
-                    finding.category.as_str(),
-                    finding.file,
-                    finding.line,
-                    finding.test,
-                    finding.summary
-                );
-                for line in finding.repro_test.lines() {
+            for group in groups.iter().filter(|g| g.severity == tier) {
+                let Some(primary) = group.repros.first() else {
+                    continue;
+                };
+                if group.count > 1 {
+                    let _ = writeln!(
+                        out,
+                        "\n  [{}:{}] {}:{} ({}; {} occurrences): {}",
+                        group.severity.as_str(),
+                        group.category.as_str(),
+                        primary.file,
+                        primary.line,
+                        primary.test,
+                        group.count,
+                        group.summary
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "\n  [{}:{}] {}:{} ({}): {}",
+                        group.severity.as_str(),
+                        group.category.as_str(),
+                        primary.file,
+                        primary.line,
+                        primary.test,
+                        group.summary
+                    );
+                }
+                for line in primary.repro_test.lines() {
                     let _ = writeln!(out, "    {line}");
+                }
+                if group.repros.len() > 1 {
+                    let others: Vec<String> = group
+                        .repros
+                        .iter()
+                        .skip(1)
+                        .map(|r| format!("{}:{} ({})", r.file, r.line, r.test))
+                        .collect();
+                    let _ = writeln!(out, "    also reproduced in: {}", others.join(", "));
                 }
             }
         }
@@ -380,6 +562,23 @@ impl ExploreReport {
                 }
             }
         }
+        if !self.coverage_gaps.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n  coverage gaps ({}):",
+                pluralize(self.coverage_gaps.len(), "unfired armed task", "unfired armed tasks")
+            );
+            for gap in &self.coverage_gaps {
+                let due = gap
+                    .due_ms
+                    .map_or_else(String::new, |ms| format!(" (due +{ms}ms)"));
+                let _ = writeln!(
+                    out,
+                    "    {}:{} ({}): task `{}`{} — {}",
+                    gap.file, gap.line, gap.test, gap.task, due, gap.reason
+                );
+            }
+        }
         out
     }
 
@@ -397,8 +596,13 @@ impl ExploreReport {
                     .map_or_else(|| "null".to_owned(), json_string);
                 let findings_json: Vec<String> =
                     story.findings.iter().map(finding_json).collect();
+                let gaps_json: Vec<String> = story
+                    .coverage_gaps
+                    .iter()
+                    .map(coverage_gap_json)
+                    .collect();
                 format!(
-                    "{{\"test\":{},\"file\":{},\"explored_branches\":{},\"skipped_non_oldest\":{},\"truncated\":{},\"truncation_reason\":{},\"counts\":{},\"findings\":[{}]}}",
+                    "{{\"test\":{},\"file\":{},\"explored_branches\":{},\"skipped_non_oldest\":{},\"truncated\":{},\"truncation_reason\":{},\"counts\":{},\"coverage_gaps\":[{}],\"findings\":[{}]}}",
                     json_string(&story.test),
                     json_string(&story.file),
                     story.explored_branches,
@@ -406,21 +610,88 @@ impl ExploreReport {
                     story.truncated,
                     reason,
                     story_counts.json_object(),
+                    gaps_json.join(","),
                     findings_json.join(","),
                 )
             })
             .collect();
         let all_findings_json: Vec<String> = self.findings.iter().map(finding_json).collect();
+        let fallback_groups;
+        let groups: &[ExploreFindingGroup] = if self.groups.is_empty() && !self.findings.is_empty() {
+            fallback_groups = build_finding_groups(&self.findings);
+            &fallback_groups
+        } else {
+            &self.groups
+        };
+        let groups_json: Vec<String> = groups.iter().map(group_json).collect();
+        let all_gaps_json: Vec<String> = self
+            .coverage_gaps
+            .iter()
+            .map(coverage_gap_json)
+            .collect();
         format!(
-            "{{\"explored_branches\":{},\"skipped_non_oldest\":{},\"truncated\":{},\"counts\":{},\"stories\":[{}],\"findings\":[{}]}}",
+            "{{\"explored_branches\":{},\"skipped_non_oldest\":{},\"truncated\":{},\"counts\":{},\"coverage_gaps\":[{}],\"groups\":[{}],\"stories\":[{}],\"findings\":[{}]}}",
             self.total_explored_branches,
             self.total_skipped_non_oldest,
             self.any_truncated,
             counts.json_object(),
+            all_gaps_json.join(","),
+            groups_json.join(","),
             stories_json.join(","),
             all_findings_json.join(","),
         )
     }
+}
+
+fn coverage_gap_json(gap: &ExploreCoverageGap) -> String {
+    let due = gap
+        .due_ms
+        .map_or_else(|| "null".to_owned(), |ms| ms.to_string());
+    format!(
+        "{{\"test\":{},\"file\":{},\"line\":{},\"task\":{},\"kind\":{},\"due_ms\":{},\"reason\":{}}}",
+        json_string(&gap.test),
+        json_string(&gap.file),
+        gap.line,
+        json_string(&gap.task),
+        json_string(&gap.kind),
+        due,
+        json_string(&gap.reason),
+    )
+}
+
+fn group_json(group: &ExploreFindingGroup) -> String {
+    let indices: Vec<String> = group
+        .finding_indices
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let repros: Vec<String> = group
+        .repros
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"test\":{},\"file\":{},\"line\":{},\"repro_test\":{},\"repro_verified\":{}}}",
+                json_string(&r.test),
+                json_string(&r.file),
+                r.line,
+                json_string(&r.repro_test),
+                r.repro_verified,
+            )
+        })
+        .collect();
+    format!(
+        "{{\"entry_point\":{},\"target\":{},\"failure_kind\":{},\"causal_path\":{},\"severity\":{},\"category\":{},\"count\":{},\"summary\":{},\"finding_indices\":[{}],\"repros\":[{}]}}",
+        json_string(&group.entry_point),
+        json_string(&group.target),
+        json_string(&group.failure_kind),
+        json_string(&group.causal_path),
+        json_string(group.severity.as_str()),
+        json_string(group.category.as_str()),
+        group.count,
+        json_string(&group.summary),
+        indices.join(","),
+        repros.join(","),
+    )
 }
 
 fn finding_json(finding: &ExploreFinding) -> String {
@@ -465,13 +736,64 @@ fn finding_json(finding: &ExploreFinding) -> String {
             json_string(outcome),
             json_string(fault_code),
         ),
+        ExploreFindingKind::LateReplyDuplicateNavigation {
+            extern_name,
+            target_kind,
+            target_name,
+            interleaving,
+            settlement,
+        } => format!(
+            ",\"extern\":{},\"target_kind\":{},\"target\":{},\"interleaving\":{},\"settlement\":{}",
+            json_string(extern_name),
+            json_string(target_kind),
+            json_string(target_name),
+            json_string(interleaving),
+            json_string(settlement),
+        ),
+        ExploreFindingKind::LateReplyRouteHijack {
+            extern_name,
+            target_kind,
+            target_name,
+            interleaving,
+            settlement,
+            destination_route,
+        } => {
+            let dest = destination_route
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), json_string);
+            format!(
+                ",\"extern\":{},\"target_kind\":{},\"target\":{},\"interleaving\":{},\"settlement\":{},\"destination_route\":{}",
+                json_string(extern_name),
+                json_string(target_kind),
+                json_string(target_name),
+                json_string(interleaving),
+                json_string(settlement),
+                dest,
+            )
+        }
+        ExploreFindingKind::LateReplyStaleWrite {
+            extern_name,
+            target_kind,
+            target_name,
+            interleaving,
+            settlement,
+        } => format!(
+            ",\"extern\":{},\"target_kind\":{},\"target\":{},\"interleaving\":{},\"settlement\":{}",
+            json_string(extern_name),
+            json_string(target_kind),
+            json_string(target_name),
+            json_string(interleaving),
+            json_string(settlement),
+        ),
     };
     let codes_json: Vec<String> = finding.codes.iter().map(|c| json_string(c)).collect();
     format!(
-        "{{\"severity\":{},\"category\":{},\"trigger\":{},\"codes\":[{}],\"kind\":{},\"test\":{},\"file\":{},\"line\":{},\"depth\":{},\"summary\":{},\"repro_test\":{},\"repro_verified\":{}{}}}",
+        "{{\"severity\":{},\"category\":{},\"trigger\":{},\"entry_point\":{},\"causal_path\":{},\"codes\":[{}],\"kind\":{},\"test\":{},\"file\":{},\"line\":{},\"depth\":{},\"summary\":{},\"repro_test\":{},\"repro_verified\":{}{}}}",
         json_string(finding.severity.as_str()),
         json_string(finding.category.as_str()),
         json_string(finding.trigger.as_str()),
+        json_string(&finding.entry_point),
+        json_string(&finding.causal_path),
         codes_json.join(","),
         json_string(finding.kind.tag()),
         json_string(&finding.test),
@@ -878,6 +1200,7 @@ fn extract_prefix_lines_with_checkpoints(
         return Vec::new();
     }
     let lines: Vec<&str> = source.lines().collect();
+    let mut base_indent: Option<usize> = None;
     let mut out = Vec::new();
     for line_no in start_line..=end_line {
         let Some(idx) = line_no.checked_sub(1).map(|n| n as usize) else {
@@ -888,13 +1211,109 @@ fn extract_prefix_lines_with_checkpoints(
         };
         let trimmed = raw.trim();
         if !trimmed.is_empty() && !trimmed.starts_with("//") {
-            out.push(trimmed.to_owned());
+            let leading = raw.len().saturating_sub(raw.trim_start_matches(' ').len());
+            let base = *base_indent.get_or_insert(leading);
+            let strip = leading.min(base);
+            let kept = raw.get(strip..).unwrap_or(trimmed).trim_end();
+            out.push(kept.to_owned());
         }
         if checkpoint_after_lines.contains(&line_no) {
             out.push(checkpoint_step.to_owned());
         }
     }
     out
+}
+
+fn extract_test_person_suffix(source: &str, test: &CompiledTest) -> String {
+    let Some(idx) = test.span.start.line.checked_sub(1).map(|n| n as usize) else {
+        return String::new();
+    };
+    let Some(line) = source.lines().nth(idx) else {
+        return String::new();
+    };
+    let trimmed = line.trim();
+    let Some(after_kw) = trimmed.strip_prefix("test") else {
+        return String::new();
+    };
+    let after_kw = after_kw.trim_start();
+    let Some(after_open) = after_kw.strip_prefix('"') else {
+        return String::new();
+    };
+    let mut escaped = false;
+    let mut close_pos = None;
+    for (byte_idx, ch) in after_open.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            close_pos = Some(byte_idx);
+            break;
+        }
+    }
+    let Some(pos) = close_pos else {
+        return String::new();
+    };
+    let rest = after_open
+        .get(pos.saturating_add(1)..)
+        .unwrap_or("")
+        .trim();
+    if rest.starts_with("as ") {
+        format!(" {rest}")
+    } else {
+        String::new()
+    }
+}
+
+fn extract_step_text(source_lines: &[&str], span: Span) -> String {
+    let start_idx = span.start.line.saturating_sub(1) as usize;
+    let end_idx = span.end.line.saturating_sub(1) as usize;
+    let Some(last_valid) = source_lines.len().checked_sub(1) else {
+        return String::new();
+    };
+    if start_idx > last_valid {
+        return String::new();
+    }
+    let raw = source_lines
+        .get(start_idx..=end_idx.min(last_valid))
+        .map(|slice| {
+            slice
+                .iter()
+                .copied()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let mut single_line = String::with_capacity(raw.len());
+    let mut in_quote = false;
+    let mut escaped = false;
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        if in_quote {
+            single_line.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+            }
+        } else if ch == '"' {
+            in_quote = true;
+            prev_ws = false;
+            single_line.push(ch);
+        } else if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                single_line.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            prev_ws = false;
+            single_line.push(ch);
+        }
+    }
+    single_line.trim().to_owned()
 }
 
 fn format_settings_lines(settings: &TestSettings) -> Vec<String> {
@@ -926,6 +1345,7 @@ fn format_settings_lines(settings: &TestSettings) -> Vec<String> {
 fn format_repro_test(
     title: &str,
     settings: &TestSettings,
+    person_suffix: &str,
     prefix_lines: &[String],
     extra_lines: &[String],
 ) -> String {
@@ -934,7 +1354,7 @@ fn format_repro_test(
     for line in format_settings_lines(settings) {
         let _ = writeln!(out, "{line}");
     }
-    let _ = writeln!(out, "test \"{safe_title}\"");
+    let _ = writeln!(out, "test \"{safe_title}\"{person_suffix}");
     for line in prefix_lines {
         let _ = writeln!(out, "  {line}");
     }
@@ -1565,13 +1985,953 @@ fn causal_key(steps: &[CausalStep]) -> String {
     out
 }
 
+#[derive(Debug, Clone)]
+struct ObservedStoryReply {
+    reply: Reply,
+    step_text: String,
+    is_negative_outcome: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ArmedTaskObserved {
+    task_name: String,
+    first_line: u32,
+    due_ms: Option<i64>,
+    blocked_by_budget: bool,
+}
+
+struct StoryPrescan {
+    story_answered_externs: BTreeSet<ExternId>,
+    story_answer_samples: BTreeMap<ExternId, StoryAnswerSample>,
+    call_replies: BTreeMap<u64, ObservedStoryReply>,
+    extern_replies: BTreeMap<ExternId, Vec<ObservedStoryReply>>,
+    step_dispatched_args: Vec<(usize, ExternId, Vec<Value>)>,
+    observed_armed_tasks: BTreeMap<usize, ArmedTaskObserved>,
+    fired_tasks: BTreeSet<usize>,
+}
+
+fn is_negative_reply_text(step_text: &str) -> bool {
+    let lower = step_text.to_ascii_lowercase();
+    lower.contains("=\"canceled\"")
+        || lower.contains("=\"cancelled\"")
+        || lower.contains("=\"failed\"")
+        || lower.contains("=\"denied\"")
+        || lower.contains("=\"unavailable\"")
+}
+
+fn observe_session_tasks(
+    plan: &Plan,
+    session: &StandaloneSession<'_>,
+    line: u32,
+    prev_fired: &[Option<Moment>],
+    observed: &mut BTreeMap<usize, ArmedTaskObserved>,
+    fired: &mut BTreeSet<usize>,
+) {
+    let Some(record) = session.record() else {
+        return;
+    };
+    let t = plan.tables();
+    let now = session.clock();
+    for (idx, (row, task)) in t.tasks.iter().zip(record.tasks()).enumerate() {
+        let prev = prev_fired.get(idx).copied().flatten();
+        if task.fired.is_some() && (task.fired != prev || matches!(task.state, TaskState::Spent)) {
+            fired.insert(idx);
+        }
+        if matches!(
+            row.schedule,
+            Schedule::After(_) | Schedule::AfterMoment(_) | Schedule::Every(_)
+        ) && let TaskState::Armed { at, due } = task.state
+        {
+            let due_at = next_due(row, at, due, task.fired);
+            let due_ms = due_at.map(|m| m.0.saturating_sub(now.0).max(0));
+            if due_at.is_none_or(|m| m > now) {
+                let task_name = t.string(row.name).unwrap_or("?").to_owned();
+                observed.entry(idx).or_insert(ArmedTaskObserved {
+                    task_name,
+                    first_line: line,
+                    due_ms,
+                    blocked_by_budget: false,
+                });
+            }
+        }
+    }
+}
+
+fn snapshot_task_fired(session: &StandaloneSession<'_>) -> Vec<Option<Moment>> {
+    session
+        .record()
+        .map(|r| r.tasks().iter().map(|t| t.fired).collect())
+        .unwrap_or_default()
+}
+
+fn newly_armed_timed_task(
+    plan: &Plan,
+    before: &StandaloneSession<'_>,
+    after: &StandaloneSession<'_>,
+) -> bool {
+    let (Some(b), Some(a)) = (before.record(), after.record()) else {
+        return false;
+    };
+    let t = plan.tables();
+    t.tasks
+        .iter()
+        .zip(b.tasks().iter().zip(a.tasks().iter()))
+        .any(|(row, (bt, at))| {
+            matches!(
+                row.schedule,
+                Schedule::After(_) | Schedule::AfterMoment(_) | Schedule::Every(_)
+            ) && !matches!(bt.state, TaskState::Armed { .. })
+                && matches!(at.state, TaskState::Armed { .. })
+        })
+}
+
+fn prescan_story(
+    built: &Built,
+    test: &CompiledTest,
+    source_lines: &[&str],
+) -> Option<StoryPrescan> {
+    let plan = built.loaded_plan();
+    let mut driver = StepDriver::start(plan, &built.names, test).ok()?;
+
+    let mut story_answered_externs = BTreeSet::new();
+    let mut story_answer_samples: BTreeMap<ExternId, StoryAnswerSample> = BTreeMap::new();
+    let mut call_replies: BTreeMap<u64, ObservedStoryReply> = BTreeMap::new();
+    let mut extern_replies: BTreeMap<ExternId, Vec<ObservedStoryReply>> = BTreeMap::new();
+    let mut step_dispatched_args: Vec<(usize, ExternId, Vec<Value>)> = Vec::new();
+    let mut observed_armed_tasks: BTreeMap<usize, ArmedTaskObserved> = BTreeMap::new();
+    let mut fired_tasks: BTreeSet<usize> = BTreeSet::new();
+
+    let empty_fired: Vec<Option<Moment>> = Vec::new();
+    observe_session_tasks(
+        plan,
+        &driver.session,
+        test.span.start.line,
+        &empty_fired,
+        &mut observed_armed_tasks,
+        &mut fired_tasks,
+    );
+
+    for (step_idx, written) in test.steps.iter().enumerate() {
+        let prev_fired = snapshot_task_fired(&driver.session);
+        let before_calls_len = driver.session.calls_made.len();
+
+        let pending_reply_info = if let Act::Reply { ext, reply } = &written.act {
+            story_answered_externs.insert(*ext);
+            let step_text = extract_step_text(source_lines, written.span);
+            if let ReplyParts::Fields(values) = reply
+                && !story_answer_samples.contains_key(ext)
+            {
+                let start_idx = written.span.start.line.saturating_sub(1) as usize;
+                let end_idx = written.span.end.line.saturating_sub(1) as usize;
+                let span_text = source_lines
+                    .get(start_idx..=end_idx.min(source_lines.len().saturating_sub(1)))
+                    .map(|slice| {
+                        slice
+                            .iter()
+                            .copied()
+                            .filter(|line| !line.trim_start().starts_with("//"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                story_answer_samples.insert(
+                    *ext,
+                    StoryAnswerSample {
+                        values: values.clone(),
+                        field_literals: parse_answer_field_literals(&span_text),
+                    },
+                );
+            }
+            let target_call = driver.session.oldest_out(*ext);
+            let resolved = driver.session.resolve_reply(*ext, reply);
+            Some((*ext, target_call, resolved, step_text))
+        } else {
+            if let Act::Fail { ext, .. } = &written.act {
+                story_answered_externs.insert(*ext);
+            }
+            None
+        };
+
+        if driver.run_step(test, step_idx).is_err() {
+            return None;
+        }
+
+        if let Some((ext, target_call, Some(resolved_reply), step_text)) = pending_reply_info
+            && !step_text.is_empty()
+        {
+            let obs = ObservedStoryReply {
+                reply: resolved_reply,
+                is_negative_outcome: is_negative_reply_text(&step_text),
+                step_text,
+            };
+            if let Some(call_id) = target_call {
+                call_replies.entry(call_id.counter).or_insert_with(|| obs.clone());
+            }
+            let list = extern_replies.entry(ext).or_default();
+            if !list.iter().any(|existing| existing.step_text == obs.step_text) {
+                list.push(obs);
+            }
+        }
+
+        if let Some(added) = driver.session.calls_made.get(before_calls_len..) {
+            for (_, ext, args) in added {
+                step_dispatched_args.push((step_idx, *ext, args.clone()));
+            }
+        }
+
+        observe_session_tasks(
+            plan,
+            &driver.session,
+            written.span.start.line,
+            &prev_fired,
+            &mut observed_armed_tasks,
+            &mut fired_tasks,
+        );
+    }
+
+    Some(StoryPrescan {
+        story_answered_externs,
+        story_answer_samples,
+        call_replies,
+        extern_replies,
+        step_dispatched_args,
+        observed_armed_tasks,
+        fired_tasks,
+    })
+}
+
+fn call_is_live_in_record(session: &StandaloneSession<'_>, call: PendingCall) -> bool {
+    let Some(record) = session.record() else {
+        return false;
+    };
+    match call.target {
+        PendingTarget::Mutation(mid) => record
+            .mutations()
+            .get(mid.index())
+            .is_some_and(|m| m.out.iter().any(|out| out.id == call.id)),
+        PendingTarget::Read(rid) => record
+            .reads()
+            .get(rid.index())
+            .is_some_and(|r| r.out == Some(call.id)),
+    }
+}
+
+fn split_identifier_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(cur.to_ascii_lowercase());
+                cur.clear();
+            }
+        } else if ch.is_ascii_uppercase() && !cur.is_empty() {
+            tokens.push(cur.to_ascii_lowercase());
+            cur.clear();
+            cur.push(ch);
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur.to_ascii_lowercase());
+    }
+    tokens
+}
+
+fn is_dismiss_control(id: &str, label: Option<&str>) -> bool {
+    const DISMISS_TOKENS: &[&str] = &[
+        "close", "dismiss", "back", "previous", "prev", "return", "cancel", "leave", "exit",
+        "skip", "decline", "deny",
+    ];
+    let id_match = split_identifier_tokens(id)
+        .iter()
+        .any(|tok| DISMISS_TOKENS.contains(&tok.as_str()));
+    if id_match {
+        return true;
+    }
+    label.is_some_and(|lbl| {
+        split_identifier_tokens(lbl)
+            .iter()
+            .any(|tok| DISMISS_TOKENS.contains(&tok.as_str()))
+    })
+}
+
+fn is_tooltip_control(id: &str, label: Option<&str>) -> bool {
+    const TOOLTIP_TOKENS: &[&str] = &["tip", "tooltip", "toast", "banner", "hint", "badge"];
+    split_identifier_tokens(id)
+        .iter()
+        .any(|tok| TOOLTIP_TOKENS.contains(&tok.as_str()))
+        || label.is_some_and(|lbl| {
+            split_identifier_tokens(lbl)
+                .iter()
+                .any(|tok| TOOLTIP_TOKENS.contains(&tok.as_str()))
+        })
+}
+
+fn value_contains_text(values: &[Value], needle: &str) -> bool {
+    fn visit(val: &Value, needle: &str, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match val {
+            Value::Text(s) => s == needle,
+            Value::Some(inner) => visit(inner, needle, depth.saturating_add(1)),
+            Value::List(items) | Value::Record(items) => items
+                .iter()
+                .any(|item| visit(item, needle, depth.saturating_add(1))),
+            _ => false,
+        }
+    }
+    !needle.is_empty() && values.iter().any(|v| visit(v, needle, 0))
+}
+
+fn value_appears_in_args(args: &[Value], candidate: &Value) -> bool {
+    fn is_meaningful_scalar(v: &Value) -> bool {
+        match v {
+            Value::Text(s) => !s.is_empty(),
+            Value::Number(_) | Value::Bool(_) | Value::Duration(_) => true,
+            Value::Some(inner) => is_meaningful_scalar(inner),
+            _ => false,
+        }
+    }
+    fn visit(val: &Value, target: &Value, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if val == target {
+            return true;
+        }
+        match val {
+            Value::Some(inner) => visit(inner, target, depth.saturating_add(1)),
+            Value::List(items) | Value::Record(items) => items
+                .iter()
+                .any(|item| visit(item, target, depth.saturating_add(1))),
+            _ => false,
+        }
+    }
+    is_meaningful_scalar(candidate) && args.iter().any(|arg| visit(arg, candidate, 0))
+}
+
+fn collect_own_slots(view: &View) -> BTreeMap<(u64, String), Vec<Value>> {
+    let mut map = BTreeMap::new();
+    for inst in &view.instances {
+        if let Some(state) = &inst.state
+            && !state.slots.is_empty()
+        {
+            map.insert((inst.instance.0, String::new()), state.slots.clone());
+        }
+        let mut paths: Vec<Vec<Step>> = Vec::with_capacity(inst.nested.len());
+        for nested in &inst.nested {
+            let mut path = nested
+                .parent
+                .and_then(|p| paths.get(p as usize))
+                .cloned()
+                .unwrap_or_default();
+            path.push(nested.step.clone());
+            if !nested.state.slots.is_empty() {
+                map.insert(
+                    (inst.instance.0, format_path(&path)),
+                    nested.state.slots.clone(),
+                );
+            }
+            paths.push(path);
+        }
+    }
+    map
+}
+
+fn slot_matching_args_changed(
+    before: &StandaloneSession<'_>,
+    after: &StandaloneSession<'_>,
+    orig_args: &[Value],
+) -> bool {
+    if orig_args.is_empty() {
+        return false;
+    }
+    let router_slot = before.plan.tables().router.map(|r| r.slot.index());
+    if let (Some(b), Some(a)) = (before.record(), after.record()) {
+        for (idx, (vb, va)) in b.state().slots().iter().zip(a.state().slots()).enumerate() {
+            if Some(idx) == router_slot {
+                continue;
+            }
+            if vb != va && value_appears_in_args(orig_args, vb) {
+                return true;
+            }
+        }
+    }
+    let own_before = collect_own_slots(before.view());
+    let own_after = collect_own_slots(after.view());
+    for (key, slots_b) in &own_before {
+        if let Some(slots_a) = own_after.get(key) {
+            for (vb, va) in slots_b.iter().zip(slots_a.iter()) {
+                if vb != va && value_appears_in_args(orig_args, vb) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn synthesize_alt_text(prior: &str, maxlength: Option<u32>) -> String {
+    let max_chars = maxlength.map(|m| m as usize);
+    let candidate = format!("{prior}2");
+    if max_chars.is_none_or(|cap| candidate.chars().count() <= cap) {
+        return candidate;
+    }
+    let mut chars: Vec<char> = prior.chars().collect();
+    if let Some(last) = chars.last_mut() {
+        *last = if *last == 'z' || *last == 'Z' { 'a' } else { 'z' };
+        let replaced: String = chars.into_iter().collect();
+        if replaced != prior {
+            return replaced;
+        }
+    }
+    if prior == "x" {
+        "y".to_owned()
+    } else {
+        "x".to_owned()
+    }
+}
+
+fn format_clock_delta(delta_ms: i64) -> Option<(i64, String)> {
+    if delta_ms <= 0 {
+        return None;
+    }
+    let units: &[(i64, &str)] = &[
+        (86_400_000, "d"),
+        (3_600_000, "h"),
+        (60_000, "m"),
+        (1_000, "s"),
+        (1, "ms"),
+    ];
+    for &(unit_ms, suffix) in units {
+        if delta_ms.checked_rem(unit_ms) == Some(0)
+            && let Some(count) = delta_ms.checked_div(unit_ms)
+            && let Ok(count_u32) = u32::try_from(count)
+            && count_u32 > 0
+        {
+            return Some((delta_ms, format!("{count_u32}{suffix}")));
+        }
+    }
+    let secs = delta_ms.saturating_add(999).checked_div(1_000)?;
+    let secs_u32 = u32::try_from(secs).ok()?;
+    let rounded_ms = i64::from(secs_u32).checked_mul(1_000)?;
+    Some((rounded_ms, format!("{secs_u32}s")))
+}
+
+struct StaleWriteAnalysis {
+    mutated: bool,
+    elevated_error: bool,
+    first_expect_state: Option<String>,
+}
+
+fn analyze_stale_write(
+    pre_dispatch: &StandaloneSession<'_>,
+    dispatched: &StandaloneSession<'_>,
+    after_interleave: &StandaloneSession<'_>,
+    after_reply: &StandaloneSession<'_>,
+    target: PendingTarget,
+) -> StaleWriteAnalysis {
+    let plan = after_reply.plan;
+    let t = plan.tables();
+    let router_slot = t.router.map(|r| r.slot.index());
+
+    let route_or_ended_changed = after_reply.stack_routes() != after_interleave.stack_routes()
+        || after_reply.ended() != after_interleave.ended();
+    let sends_added = after_reply.sends_made.len() > after_interleave.sends_made.len();
+
+    let mut non_busy_root_mutated = false;
+    let mut busy_lock_released = false;
+    let mut persisted_slot_mutated = false;
+    let mut first_expect_state: Option<String> = None;
+
+    if let (Some(r1), Some(r2)) = (after_interleave.record(), after_reply.record()) {
+        let slots_pre = pre_dispatch.record().map(|r| r.state().slots());
+        let slots0 = dispatched.record().map(|r| r.state().slots());
+        for (idx, (v1, v2)) in r1.state().slots().iter().zip(r2.state().slots()).enumerate() {
+            if Some(idx) == router_slot || v1 == v2 {
+                continue;
+            }
+            let v_pre = slots_pre.and_then(|s| s.get(idx));
+            let v0 = slots0.and_then(|s| s.get(idx));
+            let is_pure_busy_release = matches!(
+                (v_pre, v0, v1, v2),
+                (
+                    Some(Value::Bool(false)),
+                    Some(Value::Bool(true)),
+                    Value::Bool(true),
+                    Value::Bool(false)
+                )
+            );
+            if is_pure_busy_release {
+                busy_lock_released = true;
+                continue;
+            }
+            non_busy_root_mutated = true;
+            if let Some(slot_row) = t.slots.get(idx) {
+                if slot_row.persist {
+                    persisted_slot_mutated = true;
+                }
+                if first_expect_state.is_none()
+                    && let Some(slot_name) = t.string(slot_row.name)
+                    && let Some(lit) = primer_literal(plan, slot_row.ty, v1)
+                {
+                    first_expect_state = Some(format!("expect state {slot_name} == {lit}"));
+                }
+            }
+        }
+    }
+
+    let own_mutated = surviving_own_slots_changed(after_interleave.view(), after_reply.view());
+    let overlay_reopened = after_reply.live_overlay_count() > after_interleave.live_overlay_count();
+    let ui_changed = !busy_lock_released
+        && live_ui_snapshot(after_reply) != masked_ui_snapshot(after_interleave, target.pending_mask());
+    let armed_new_task = newly_armed_timed_task(plan, after_interleave, after_reply);
+
+    let mutated = route_or_ended_changed
+        || sends_added
+        || non_busy_root_mutated
+        || own_mutated
+        || overlay_reopened
+        || ui_changed;
+    let elevated_error =
+        route_or_ended_changed || persisted_slot_mutated || armed_new_task;
+
+    StaleWriteAnalysis {
+        mutated,
+        elevated_error,
+        first_expect_state,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DismissKind {
+    RouteChanged,
+    OverlayDismissed,
+    StepBackedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterleavingKind {
+    Dismiss(DismissKind),
+    ArgChange,
+    ClockAdvance,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DismissPostState {
+    routes: Vec<String>,
+    ended: Option<Ending>,
+    overlays: usize,
+    root_slots: Vec<Value>,
+}
+
+fn dismiss_post_state_of(session: &StandaloneSession<'_>) -> DismissPostState {
+    DismissPostState {
+        routes: session.stack_routes(),
+        ended: session.ended(),
+        overlays: session.live_overlay_count(),
+        root_slots: session
+            .record()
+            .map(|r| r.state().slots().to_vec())
+            .unwrap_or_default(),
+    }
+}
+
+fn classify_interleaving_outcome(
+    pre_dispatch: &StandaloneSession<'_>,
+    dispatched: &StandaloneSession<'_>,
+    after_interleave: &StandaloneSession<'_>,
+    after_reply: &StandaloneSession<'_>,
+    target: PendingTarget,
+    interleaving: InterleavingKind,
+    is_offline_failure: bool,
+) -> Option<(ExploreCategory, ExploreSeverity, Option<String>)> {
+    if matches!(after_reply.ended(), Some(Ending::Fault(_))) {
+        return None;
+    }
+    let routes0 = dispatched.stack_routes();
+    let routes1 = after_interleave.stack_routes();
+    let routes2 = after_reply.stack_routes();
+    let ended1 = after_interleave.ended();
+    let ended2 = after_reply.ended();
+    let overlays0 = dispatched.live_overlay_count();
+    let overlays1 = after_interleave.live_overlay_count();
+    let overlays2 = after_reply.live_overlay_count();
+
+    match interleaving {
+        InterleavingKind::Dismiss(dismiss_kind) => {
+            let route_changed_on_dismiss = routes1 != routes0;
+            if route_changed_on_dismiss
+                && (routes2.len() < routes1.len()
+                    || (ended2.is_some() && ended1.is_none() && !routes1.is_empty()))
+            {
+                let expect = if routes1.last() != routes2.last()
+                    || (ended2.is_some() && ended1.is_none())
+                {
+                    Some(match routes1.last() {
+                        Some(r) => format!("expect route {r}"),
+                        None => "expect route none".to_owned(),
+                    })
+                } else {
+                    None
+                };
+                return Some((
+                    ExploreCategory::LateReplyDuplicateNavigation,
+                    ExploreSeverity::Error,
+                    expect,
+                ));
+            }
+            if routes2 != routes1 || (ended2.is_some() && ended1.is_none()) {
+                let expect = if routes1.last() != routes2.last()
+                    || (ended2.is_some() && ended1.is_none())
+                {
+                    Some(match routes1.last() {
+                        Some(r) => format!("expect route {r}"),
+                        None => "expect route none".to_owned(),
+                    })
+                } else {
+                    None
+                };
+                return Some((
+                    ExploreCategory::LateReplyRouteHijack,
+                    ExploreSeverity::Error,
+                    expect,
+                ));
+            }
+            if overlays2 > overlays1 {
+                let analysis = analyze_stale_write(
+                    pre_dispatch,
+                    dispatched,
+                    after_interleave,
+                    after_reply,
+                    target,
+                );
+                return Some((
+                    ExploreCategory::LateReplyStaleWrite,
+                    ExploreSeverity::Warning,
+                    analysis.first_expect_state,
+                ));
+            }
+            if dismiss_kind == DismissKind::OverlayDismissed {
+                let analysis = analyze_stale_write(
+                    pre_dispatch,
+                    dispatched,
+                    after_interleave,
+                    after_reply,
+                    target,
+                );
+                if analysis.mutated {
+                    let sev = if analysis.elevated_error {
+                        ExploreSeverity::Error
+                    } else {
+                        ExploreSeverity::Warning
+                    };
+                    return Some((
+                        ExploreCategory::LateReplyStaleWrite,
+                        sev,
+                        analysis.first_expect_state,
+                    ));
+                }
+            }
+            if dismiss_kind == DismissKind::RouteChanged
+                && is_offline_failure
+                && live_ui_snapshot(after_reply)
+                    != masked_ui_snapshot(after_interleave, target.pending_mask())
+            {
+                let analysis = analyze_stale_write(
+                    pre_dispatch,
+                    dispatched,
+                    after_interleave,
+                    after_reply,
+                    target,
+                );
+                return Some((
+                    ExploreCategory::LateReplyStaleWrite,
+                    ExploreSeverity::Warning,
+                    analysis.first_expect_state,
+                ));
+            }
+            None
+        }
+        InterleavingKind::ArgChange => {
+            let analysis = analyze_stale_write(
+                pre_dispatch,
+                dispatched,
+                after_interleave,
+                after_reply,
+                target,
+            );
+            if !analysis.mutated {
+                return None;
+            }
+            let sev = if analysis.elevated_error {
+                ExploreSeverity::Error
+            } else {
+                ExploreSeverity::Warning
+            };
+            let expect = if routes2 != routes1 || (ended2.is_some() && ended1.is_none()) {
+                if routes1.last() != routes2.last() || (ended2.is_some() && ended1.is_none()) {
+                    Some(match routes1.last() {
+                        Some(r) => format!("expect route {r}"),
+                        None => "expect route none".to_owned(),
+                    })
+                } else {
+                    analysis.first_expect_state
+                }
+            } else {
+                analysis.first_expect_state
+            };
+            Some((ExploreCategory::LateReplyStaleWrite, sev, expect))
+        }
+        InterleavingKind::ClockAdvance => {
+            let route_changed = routes1 != routes0;
+            let overlay_dismissed = overlays1 < overlays0;
+            if route_changed
+                && (routes2.len() < routes1.len()
+                    || (ended2.is_some() && ended1.is_none() && !routes1.is_empty()))
+            {
+                let expect = if routes1.last() != routes2.last()
+                    || (ended2.is_some() && ended1.is_none())
+                {
+                    Some(match routes1.last() {
+                        Some(r) => format!("expect route {r}"),
+                        None => "expect route none".to_owned(),
+                    })
+                } else {
+                    None
+                };
+                return Some((
+                    ExploreCategory::LateReplyDuplicateNavigation,
+                    ExploreSeverity::Error,
+                    expect,
+                ));
+            }
+            if (route_changed || overlay_dismissed)
+                && (routes2 != routes1 || (ended2.is_some() && ended1.is_none()))
+            {
+                let expect = if routes1.last() != routes2.last()
+                    || (ended2.is_some() && ended1.is_none())
+                {
+                    Some(match routes1.last() {
+                        Some(r) => format!("expect route {r}"),
+                        None => "expect route none".to_owned(),
+                    })
+                } else {
+                    None
+                };
+                return Some((
+                    ExploreCategory::LateReplyRouteHijack,
+                    ExploreSeverity::Error,
+                    expect,
+                ));
+            }
+            if overlay_dismissed && overlays2 > overlays1 {
+                let analysis = analyze_stale_write(
+                    pre_dispatch,
+                    dispatched,
+                    after_interleave,
+                    after_reply,
+                    target,
+                );
+                return Some((
+                    ExploreCategory::LateReplyStaleWrite,
+                    ExploreSeverity::Warning,
+                    analysis.first_expect_state,
+                ));
+            }
+            if overlay_dismissed {
+                let analysis = analyze_stale_write(
+                    pre_dispatch,
+                    dispatched,
+                    after_interleave,
+                    after_reply,
+                    target,
+                );
+                if analysis.mutated {
+                    let sev = if analysis.elevated_error {
+                        ExploreSeverity::Error
+                    } else {
+                        ExploreSeverity::Warning
+                    };
+                    return Some((
+                        ExploreCategory::LateReplyStaleWrite,
+                        sev,
+                        analysis.first_expect_state,
+                    ));
+                }
+            }
+            if route_changed
+                && is_offline_failure
+                && live_ui_snapshot(after_reply)
+                    != masked_ui_snapshot(after_interleave, target.pending_mask())
+            {
+                let analysis = analyze_stale_write(
+                    pre_dispatch,
+                    dispatched,
+                    after_interleave,
+                    after_reply,
+                    target,
+                );
+                return Some((
+                    ExploreCategory::LateReplyStaleWrite,
+                    ExploreSeverity::Warning,
+                    analysis.first_expect_state,
+                ));
+            }
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_interleaving_repro(
+    built: &Built,
+    repro_test: &str,
+    has_expect_step: bool,
+    expected_category: ExploreCategory,
+    target: PendingTarget,
+    interleaving: InterleavingKind,
+    is_offline_failure: bool,
+    allow_clock_arg_stale: bool,
+    compile_repro: &dyn Fn(&str) -> Option<CompiledTest>,
+) -> bool {
+    let Some(compiled) = compile_repro(repro_test) else {
+        return false;
+    };
+    let min_steps = if has_expect_step { 3usize } else { 2usize };
+    if compiled.steps.len() < min_steps {
+        return false;
+    }
+    let settle_idx = if has_expect_step {
+        compiled.steps.len().saturating_sub(2)
+    } else {
+        compiled.steps.len().saturating_sub(1)
+    };
+    let Some(interleave_idx) = settle_idx.checked_sub(1) else {
+        return false;
+    };
+    let plan = built.loaded_plan();
+    let Ok(mut driver) = StepDriver::start(plan, &built.names, &compiled) else {
+        return false;
+    };
+    let mut pre_dispatch = driver.session.clone();
+    for idx in 0..interleave_idx {
+        if idx.saturating_add(1) == interleave_idx {
+            pre_dispatch = driver.session.clone();
+        }
+        if driver.run_step(&compiled, idx).is_err() {
+            return false;
+        }
+        if matches!(driver.session.ended(), Some(Ending::Fault(_))) {
+            return false;
+        }
+    }
+    let s0 = driver.session.clone();
+    if driver.run_step(&compiled, interleave_idx).is_err() {
+        return false;
+    }
+    if matches!(driver.session.ended(), Some(Ending::Fault(_))) {
+        return false;
+    }
+    let s1 = driver.session.clone();
+    match interleaving {
+        InterleavingKind::Dismiss(DismissKind::RouteChanged) => {
+            if s1.stack_routes() == s0.stack_routes() {
+                return false;
+            }
+        }
+        InterleavingKind::Dismiss(DismissKind::OverlayDismissed) => {
+            if s1.live_overlay_count() >= s0.live_overlay_count() {
+                return false;
+            }
+        }
+        InterleavingKind::Dismiss(DismissKind::StepBackedOut) | InterleavingKind::ArgChange => {
+            if !has_imperative_settlement_effect(&s0, &s1)
+                && live_ui_snapshot(&s1) == live_ui_snapshot(&s0)
+            {
+                return false;
+            }
+        }
+        InterleavingKind::ClockAdvance => {
+            if s1.clock() <= s0.clock() {
+                return false;
+            }
+        }
+    }
+    if driver.run_step(&compiled, settle_idx).is_err() {
+        return false;
+    }
+    if matches!(driver.session.ended(), Some(Ending::Fault(_))) {
+        return false;
+    }
+    let s2 = driver.session.clone();
+
+    let verified_cat = if allow_clock_arg_stale
+        && matches!(interleaving, InterleavingKind::ClockAdvance)
+        && expected_category == ExploreCategory::LateReplyStaleWrite
+    {
+        analyze_stale_write(&pre_dispatch, &s0, &s1, &s2, target)
+            .mutated
+            .then_some(ExploreCategory::LateReplyStaleWrite)
+    } else {
+        classify_interleaving_outcome(
+            &pre_dispatch,
+            &s0,
+            &s1,
+            &s2,
+            target,
+            interleaving,
+            is_offline_failure,
+        )
+        .map(|(cat, _, _)| cat)
+    };
+    if verified_cat != Some(expected_category) {
+        return false;
+    }
+    if has_expect_step {
+        let last_line = compiled.steps.last().map(|s| s.span.start.line);
+        let synthetic_files = [(compiled.file.as_str(), repro_test)];
+        let tested = run_one(
+            "explore",
+            &synthetic_files,
+            plan,
+            &built.names,
+            &compiled,
+            false,
+        );
+        let Some(failure) = tested.failure else {
+            return false;
+        };
+        return last_line.is_some_and(|line| failure.at.line == line);
+    }
+    true
+}
+
+fn format_causal_path(branch_prefix: &[String], leaf: &str) -> String {
+    if branch_prefix.is_empty() {
+        leaf.to_owned()
+    } else {
+        format!("{} -> {leaf}", branch_prefix.join(" -> "))
+    }
+}
+
 struct StoryExplorer<'a> {
     built: &'a Built,
     test: &'a CompiledTest,
+    source_lines: &'a [&'a str],
+    person_suffix: String,
     options: ExploreOptions,
     compile_repro: &'a dyn Fn(&str) -> Option<CompiledTest>,
     story_answered_externs: BTreeSet<ExternId>,
     story_answer_samples: BTreeMap<ExternId, StoryAnswerSample>,
+    call_replies: BTreeMap<u64, ObservedStoryReply>,
+    extern_replies: BTreeMap<ExternId, Vec<ObservedStoryReply>>,
+    step_dispatched_args: Vec<(usize, ExternId, Vec<Value>)>,
+    observed_armed_tasks: BTreeMap<usize, ArmedTaskObserved>,
+    fired_tasks: BTreeSet<usize>,
     explored_branches: usize,
     skipped_non_oldest: usize,
     truncated: bool,
@@ -1597,6 +2957,119 @@ impl<'a> StoryExplorer<'a> {
         true
     }
 
+    fn mark_currently_armed_blocked(&mut self, session: &StandaloneSession<'_>, line: u32) {
+        let Some(record) = session.record() else {
+            return;
+        };
+        let plan = self.built.loaded_plan();
+        let t = plan.tables();
+        let now = session.clock();
+        for (idx, (row, task)) in t.tasks.iter().zip(record.tasks()).enumerate() {
+            if matches!(
+                row.schedule,
+                Schedule::After(_) | Schedule::AfterMoment(_) | Schedule::Every(_)
+            ) && let TaskState::Armed { at, due } = task.state
+            {
+                let due_at = next_due(row, at, due, task.fired);
+                let due_ms = due_at.map(|m| m.0.saturating_sub(now.0).max(0));
+                if due_at.is_none_or(|m| m > now) {
+                    let task_name = t.string(row.name).unwrap_or("?").to_owned();
+                    let entry = self
+                        .observed_armed_tasks
+                        .entry(idx)
+                        .or_insert(ArmedTaskObserved {
+                            task_name,
+                            first_line: line,
+                            due_ms,
+                            blocked_by_budget: true,
+                        });
+                    entry.blocked_by_budget = true;
+                }
+            }
+        }
+    }
+
+    fn observe_tasks(
+        &mut self,
+        session: &StandaloneSession<'_>,
+        line: u32,
+        prev_fired: &[Option<Moment>],
+    ) {
+        observe_session_tasks(
+            self.built.loaded_plan(),
+            session,
+            line,
+            prev_fired,
+            &mut self.observed_armed_tasks,
+            &mut self.fired_tasks,
+        );
+    }
+
+    fn preferred_reply_for(
+        &self,
+        dispatched: &StandaloneSession<'_>,
+        call: PendingCall,
+        ext_name: &str,
+    ) -> Option<ObservedStoryReply> {
+        if let Some(obs) = self.call_replies.get(&call.id.counter) {
+            return Some(obs.clone());
+        }
+        if let Some(list) = self.extern_replies.get(&call.ext) {
+            if let Some(pos) = list.iter().find(|obs| !obs.is_negative_outcome) {
+                return Some(pos.clone());
+            }
+            if let Some(first) = list.first() {
+                return Some(first.clone());
+            }
+        }
+        // Synthesize a representable default/enum success reply when the story
+        // itself never wrote an `answers` step for this extern.
+        let plan = self.built.loaded_plan();
+        let ret_ty = dispatched
+            .record()
+            .and_then(|rec| waiting_type(plan.tables(), rec, call.id))
+            .map(|wt| match wt {
+                WaitingTy::Send(ty) | WaitingTy::Read(ty) => ty,
+            })?;
+        let built_enums = build_enum_outcomes(plan, ret_ty, 4, 4, self.story_answer_samples.get(&call.ext));
+        if let Some(outcome) = built_enums
+            .outcomes
+            .iter()
+            .find(|o| !o.is_canceled)
+            .or_else(|| built_enums.outcomes.first())
+        {
+            let step_text = format!("{ext_name} answers {}", outcome.answer_line_args);
+            return Some(ObservedStoryReply {
+                reply: Reply::Value(outcome.fields.clone()),
+                is_negative_outcome: is_negative_reply_text(&step_text),
+                step_text,
+            });
+        }
+        let t = plan.tables();
+        if let Some(TypeKind::Shape { fields, .. }) = t.types.get(ret_ty.index()) {
+            let mut budget = MAX_DEFAULT_VALUE_NODES;
+            let mut vals = Vec::with_capacity(fields.len as usize);
+            let mut args = Vec::with_capacity(fields.len as usize);
+            for fid in fields.iter() {
+                let field = t.fields.get(fid.index())?;
+                let name = t.string(field.name)?;
+                let val = default_value_for_type(plan, field.ty, 0, &mut budget)?;
+                let lit = primer_literal(plan, field.ty, &val)?;
+                vals.push(val);
+                args.push(format!("{name}={lit}"));
+            }
+            if t.fits(&Value::Record(vals.clone()), ret_ty) {
+                let step_text = format!("{ext_name} answers {}", args.join(" "));
+                return Some(ObservedStoryReply {
+                    reply: Reply::Value(vals),
+                    is_negative_outcome: false,
+                    step_text,
+                });
+            }
+        }
+        None
+    }
+
     fn target_dedup_tag(target: PendingTarget) -> String {
         match target {
             PendingTarget::Mutation(id) => format!("m:{}", id.0),
@@ -1610,13 +3083,15 @@ impl<'a> StoryExplorer<'a> {
         call: PendingCall,
         depth: usize,
         step_line: u32,
+        entry_point: &str,
         ext_name: &str,
         outcome_label: &str,
         trigger: ExploreTrigger,
         codes: Vec<String>,
         prefix_lines: &[String],
+        branch_path: &[String],
         causal_steps: &[CausalStep],
-        trigger_step: String,
+        extra_steps: &[String],
         fault_code: FaultCode,
     ) {
         let dedup = (
@@ -1635,16 +3110,21 @@ impl<'a> StoryExplorer<'a> {
         let repro = format_repro_test(
             &format!("explore: {} — {ext_name} {outcome_label}", self.test.name),
             &self.test.settings,
+            &self.person_suffix,
             prefix_lines,
-            &[trigger_step],
+            extra_steps,
         );
         if verify_fault_repro(self.built, &repro, fault_code, self.compile_repro) {
             let category = ExploreCategory::FaultOnOutcome;
+            let causal_path =
+                format_causal_path(branch_path, &format!("{ext_name} {outcome_label}"));
             self.findings.push(ExploreFinding {
                 test: self.test.name.clone(),
                 file: self.test.file.clone(),
                 line: step_line,
                 depth,
+                entry_point: entry_point.to_owned(),
+                causal_path,
                 severity: category.severity(),
                 category,
                 trigger,
@@ -1662,6 +3142,883 @@ impl<'a> StoryExplorer<'a> {
                 repro_verified: true,
             });
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_interleaving_finding(
+        &mut self,
+        call: PendingCall,
+        depth: usize,
+        step_line: u32,
+        entry_point: &str,
+        ext_name: &str,
+        call_trigger: ExploreTrigger,
+        prefix_lines: &[String],
+        branch_path: &[String],
+        causal_steps: &[CausalStep],
+        interleaving_step: &str,
+        alt_interleaving_step: Option<&str>,
+        settlement_step: &str,
+        interleaving_kind: InterleavingKind,
+        is_offline_failure: bool,
+        allow_clock_arg_stale: bool,
+        category: ExploreCategory,
+        severity: ExploreSeverity,
+        expect_step: Option<String>,
+        destination_route: Option<String>,
+    ) {
+        let dedup = (
+            category.as_str(),
+            format!(
+                "{}:{}:{}:{}:{}",
+                Self::target_dedup_tag(call.target),
+                ext_name,
+                interleaving_step,
+                settlement_step,
+                causal_key(causal_steps)
+            ),
+        );
+        if !self.seen_keys.insert(dedup) {
+            return;
+        }
+
+        let mut step_choices: Vec<&str> = vec![interleaving_step];
+        if let Some(alt) = alt_interleaving_step
+            && alt != interleaving_step
+        {
+            step_choices.push(alt);
+        }
+
+        let mut verified_repro: Option<(String, String)> = None;
+        for chosen_step in step_choices {
+            let title = format!(
+                "explore: {} — late {ext_name} after {chosen_step}",
+                self.test.name
+            );
+            if let Some(ref expect_line) = expect_step {
+                let candidate = format_repro_test(
+                    &title,
+                    &self.test.settings,
+                    &self.person_suffix,
+                    prefix_lines,
+                    &[
+                        chosen_step.to_owned(),
+                        settlement_step.to_owned(),
+                        expect_line.clone(),
+                    ],
+                );
+                if verify_interleaving_repro(
+                    self.built,
+                    &candidate,
+                    true,
+                    category,
+                    call.target,
+                    interleaving_kind,
+                    is_offline_failure,
+                    allow_clock_arg_stale,
+                    self.compile_repro,
+                ) {
+                    verified_repro = Some((chosen_step.to_owned(), candidate));
+                    break;
+                }
+            }
+            let fallback = format_repro_test(
+                &title,
+                &self.test.settings,
+                &self.person_suffix,
+                prefix_lines,
+                &[chosen_step.to_owned(), settlement_step.to_owned()],
+            );
+            if verify_interleaving_repro(
+                self.built,
+                &fallback,
+                false,
+                category,
+                call.target,
+                interleaving_kind,
+                is_offline_failure,
+                allow_clock_arg_stale,
+                self.compile_repro,
+            ) {
+                verified_repro = Some((chosen_step.to_owned(), fallback));
+                break;
+            }
+        }
+        let Some((used_interleaving_step, repro_test)) = verified_repro else {
+            return;
+        };
+
+        let plan = self.built.loaded_plan();
+        let target_name = call.target.name(plan);
+        let target_kind = call.target.kind_str();
+        let causal_path = format_causal_path(
+            branch_path,
+            &format!("{used_interleaving_step} -> {settlement_step}"),
+        );
+        let codes = if is_offline_failure {
+            vec!["offline".to_owned()]
+        } else {
+            Vec::new()
+        };
+        let (summary, kind) = match category {
+            ExploreCategory::LateReplyDuplicateNavigation => (
+                format!(
+                    "late `{settlement_step}` ({target_kind} `{target_name}`) pops or closes navigation again after `{used_interleaving_step}`"
+                ),
+                ExploreFindingKind::LateReplyDuplicateNavigation {
+                    extern_name: ext_name.to_owned(),
+                    target_kind,
+                    target_name,
+                    interleaving: used_interleaving_step,
+                    settlement: settlement_step.to_owned(),
+                },
+            ),
+            ExploreCategory::LateReplyRouteHijack => {
+                let dest_note = destination_route
+                    .as_deref()
+                    .map_or_else(|| "another route".to_owned(), |r| format!("`{r}`"));
+                (
+                    format!(
+                        "late `{settlement_step}` ({target_kind} `{target_name}`) hijacks navigation onto {dest_note} after `{used_interleaving_step}`"
+                    ),
+                    ExploreFindingKind::LateReplyRouteHijack {
+                        extern_name: ext_name.to_owned(),
+                        target_kind,
+                        target_name,
+                        interleaving: used_interleaving_step,
+                        settlement: settlement_step.to_owned(),
+                        destination_route,
+                    },
+                )
+            }
+            _ => (
+                format!(
+                    "late `{settlement_step}` ({target_kind} `{target_name}`) mutates state for a superseded item after `{used_interleaving_step}`"
+                ),
+                ExploreFindingKind::LateReplyStaleWrite {
+                    extern_name: ext_name.to_owned(),
+                    target_kind,
+                    target_name,
+                    interleaving: used_interleaving_step,
+                    settlement: settlement_step.to_owned(),
+                },
+            ),
+        };
+        self.findings.push(ExploreFinding {
+            test: self.test.name.clone(),
+            file: self.test.file.clone(),
+            line: step_line,
+            depth,
+            entry_point: entry_point.to_owned(),
+            causal_path,
+            severity,
+            category,
+            trigger: call_trigger,
+            codes,
+            kind,
+            summary,
+            repro_test,
+            repro_verified: true,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_interleaving_branch(
+        &mut self,
+        pre_dispatch: &StandaloneSession<'_>,
+        dispatched: &StandaloneSession<'_>,
+        after_interleave: &StandaloneSession<'_>,
+        call: PendingCall,
+        depth: usize,
+        step_line: u32,
+        entry_point: &str,
+        ext_name: &str,
+        call_trigger: ExploreTrigger,
+        prefix_lines: &[String],
+        branch_path: &[String],
+        causal_steps: &[CausalStep],
+        interleaving_step: &str,
+        alt_interleaving_step: Option<&str>,
+        interleaving_kind: InterleavingKind,
+        allow_clock_arg_stale: bool,
+    ) {
+        if after_interleave.ended().is_some()
+            || !call_is_live_in_record(after_interleave, call)
+            || after_interleave.oldest_out(call.ext) != Some(call.id)
+        {
+            return;
+        }
+
+        // (a) Late success using the story's observed reply payload.
+        if let Some(obs) = self.preferred_reply_for(dispatched, call, ext_name)
+            && self.try_consume_branch()
+        {
+            let prev_fired = snapshot_task_fired(after_interleave);
+            let mut after_reply = after_interleave.clone();
+            if after_reply.reply_raw(call.id, obs.reply).is_ok() {
+                self.observe_tasks(&after_reply, step_line, &prev_fired);
+                if let Some(Ending::Fault(fault_code)) = after_reply.ended() {
+                    self.record_fault_finding(
+                        call,
+                        depth,
+                        step_line,
+                        entry_point,
+                        ext_name,
+                        &format!("after {interleaving_step} ({})", obs.step_text),
+                        call_trigger,
+                        Vec::new(),
+                        prefix_lines,
+                        branch_path,
+                        causal_steps,
+                        &[interleaving_step.to_owned(), obs.step_text.clone()],
+                        fault_code,
+                    );
+                } else {
+                    let hit = if allow_clock_arg_stale
+                        && matches!(interleaving_kind, InterleavingKind::ClockAdvance)
+                    {
+                        classify_interleaving_outcome(
+                            pre_dispatch,
+                            dispatched,
+                            after_interleave,
+                            &after_reply,
+                            call.target,
+                            interleaving_kind,
+                            false,
+                        )
+                        .or_else(|| {
+                            let analysis = analyze_stale_write(
+                                pre_dispatch,
+                                dispatched,
+                                after_interleave,
+                                &after_reply,
+                                call.target,
+                            );
+                            analysis.mutated.then(|| {
+                                let sev = if analysis.elevated_error {
+                                    ExploreSeverity::Error
+                                } else {
+                                    ExploreSeverity::Warning
+                                };
+                                (
+                                    ExploreCategory::LateReplyStaleWrite,
+                                    sev,
+                                    analysis.first_expect_state,
+                                )
+                            })
+                        })
+                    } else {
+                        classify_interleaving_outcome(
+                            pre_dispatch,
+                            dispatched,
+                            after_interleave,
+                            &after_reply,
+                            call.target,
+                            interleaving_kind,
+                            false,
+                        )
+                    };
+                    if let Some((category, severity, expect_step)) = hit {
+                        let destination_route = after_reply.stack_routes().last().cloned();
+                        self.record_interleaving_finding(
+                            call,
+                            depth,
+                            step_line,
+                            entry_point,
+                            ext_name,
+                            call_trigger,
+                            prefix_lines,
+                            branch_path,
+                            causal_steps,
+                            interleaving_step,
+                            alt_interleaving_step,
+                            &obs.step_text,
+                            interleaving_kind,
+                            false,
+                            allow_clock_arg_stale,
+                            category,
+                            severity,
+                            expect_step,
+                            destination_route,
+                        );
+                    }
+                }
+            }
+        }
+
+        // (b) Late `offline` failure.
+        if self.try_consume_branch() {
+            let prev_fired = snapshot_task_fired(after_interleave);
+            let mut after_fail = after_interleave.clone();
+            if after_fail.fail_call(call.ext, 0, "", "").is_ok() {
+                self.observe_tasks(&after_fail, step_line, &prev_fired);
+                let fail_step = format!("{ext_name} fails \"offline\"");
+                if let Some(Ending::Fault(fault_code)) = after_fail.ended() {
+                    self.record_fault_finding(
+                        call,
+                        depth,
+                        step_line,
+                        entry_point,
+                        ext_name,
+                        &format!("after {interleaving_step} (fails \"offline\")"),
+                        call_trigger,
+                        vec!["offline".to_owned()],
+                        prefix_lines,
+                        branch_path,
+                        causal_steps,
+                        &[interleaving_step.to_owned(), fail_step],
+                        fault_code,
+                    );
+                } else if let Some((category, severity, expect_step)) =
+                    classify_interleaving_outcome(
+                        pre_dispatch,
+                        dispatched,
+                        after_interleave,
+                        &after_fail,
+                        call.target,
+                        interleaving_kind,
+                        true,
+                    )
+                {
+                    let destination_route = after_fail.stack_routes().last().cloned();
+                    self.record_interleaving_finding(
+                        call,
+                        depth,
+                        step_line,
+                        entry_point,
+                        ext_name,
+                        call_trigger,
+                        prefix_lines,
+                        branch_path,
+                        causal_steps,
+                        interleaving_step,
+                        alt_interleaving_step,
+                        &fail_step,
+                        interleaving_kind,
+                        true,
+                        false,
+                        category,
+                        severity,
+                        expect_step,
+                        destination_route,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_dismissal_interleavings(
+        &mut self,
+        pre_dispatch: &StandaloneSession<'_>,
+        dispatched: &StandaloneSession<'_>,
+        call: PendingCall,
+        depth: usize,
+        step_line: u32,
+        entry_point: &str,
+        ext_name: &str,
+        call_trigger: ExploreTrigger,
+        prefix_lines: &[String],
+        branch_path: &[String],
+        causal_steps: &[CausalStep],
+    ) {
+        enum DismissCandidate {
+            Escape,
+            Swipe,
+            SwipeBack,
+            Back,
+            TapControl(LiveControlCandidate),
+        }
+
+        let mut candidates: Vec<DismissCandidate> = Vec::new();
+        if dispatched.has_live_overlay() {
+            candidates.push(DismissCandidate::Escape);
+        }
+        if dispatched.can_swipe() {
+            candidates.push(DismissCandidate::Swipe);
+        }
+        if dispatched.can_back() {
+            candidates.push(DismissCandidate::Back);
+        }
+        if dispatched.can_swipe_back() {
+            candidates.push(DismissCandidate::SwipeBack);
+        }
+        for ctrl in dispatched.live_dismiss_candidates() {
+            if ctrl.is_swipe_control
+                || ctrl.is_overlay_child
+                || is_dismiss_control(&ctrl.id, ctrl.label.as_deref())
+            {
+                candidates.push(DismissCandidate::TapControl(ctrl));
+            }
+        }
+
+        let routes0 = dispatched.stack_routes();
+        let overlays0 = dispatched.live_overlay_count();
+        let mut seen_states: Vec<DismissPostState> = Vec::new();
+
+        for cand in candidates {
+            if self.explored_branches >= self.options.max_branches {
+                self.mark_truncated("max_branches");
+                return;
+            }
+            let prev_fired = snapshot_task_fired(dispatched);
+            let mut after_move = dispatched.clone();
+            let (move_step, alt_move_step, tap_meta) = match cand {
+                DismissCandidate::Escape => {
+                    if after_move.press_key("Escape").is_err() {
+                        continue;
+                    }
+                    ("press key \"Escape\"".to_owned(), None, None)
+                }
+                DismissCandidate::Swipe => {
+                    if after_move.swipe().is_err() {
+                        continue;
+                    }
+                    ("swipe".to_owned(), None, None)
+                }
+                DismissCandidate::SwipeBack => {
+                    if after_move.swipe_back().is_err() {
+                        continue;
+                    }
+                    ("swipe back".to_owned(), None, None)
+                }
+                DismissCandidate::Back => {
+                    if after_move.back().is_err() {
+                        continue;
+                    }
+                    ("back".to_owned(), None, None)
+                }
+                DismissCandidate::TapControl(ctrl) => {
+                    if after_move
+                        .tap_live_control(
+                            ctrl.instance,
+                            ctrl.path,
+                            ctrl.component,
+                            ctrl.object,
+                            &ctrl.id,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let alt = ctrl.scoped_selector.map(|s| format!("tap {s}"));
+                    (
+                        format!("tap {}", ctrl.selector),
+                        alt,
+                        Some((ctrl.id, ctrl.label)),
+                    )
+                }
+            };
+            self.observe_tasks(&after_move, step_line, &prev_fired);
+            if after_move.ended().is_some()
+                || !call_is_live_in_record(&after_move, call)
+                || after_move.oldest_out(call.ext) != Some(call.id)
+            {
+                continue;
+            }
+            let routes1 = after_move.stack_routes();
+            let overlays1 = after_move.live_overlay_count();
+            let dismiss_kind = if routes1 != routes0 {
+                DismissKind::RouteChanged
+            } else if overlays1 < overlays0 {
+                DismissKind::OverlayDismissed
+            } else if let Some((ref id, ref label)) = tap_meta
+                && !is_tooltip_control(id, label.as_deref())
+                && (has_imperative_settlement_effect(dispatched, &after_move)
+                    || live_ui_snapshot(&after_move) != live_ui_snapshot(dispatched))
+            {
+                DismissKind::StepBackedOut
+            } else {
+                continue;
+            };
+
+            let post_state = dismiss_post_state_of(&after_move);
+            if seen_states.contains(&post_state) {
+                continue;
+            }
+            seen_states.push(post_state);
+
+            self.settle_interleaving_branch(
+                pre_dispatch,
+                dispatched,
+                &after_move,
+                call,
+                depth,
+                step_line,
+                entry_point,
+                ext_name,
+                call_trigger,
+                prefix_lines,
+                branch_path,
+                causal_steps,
+                &move_step,
+                alt_move_step.as_deref(),
+                InterleavingKind::Dismiss(dismiss_kind),
+                false,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_arg_change_interleavings(
+        &mut self,
+        pre_dispatch: &StandaloneSession<'_>,
+        dispatched: &StandaloneSession<'_>,
+        call: PendingCall,
+        depth: usize,
+        step_idx: usize,
+        step_line: u32,
+        entry_point: &str,
+        ext_name: &str,
+        call_trigger: ExploreTrigger,
+        prefix_lines: &[String],
+        branch_path: &[String],
+        causal_steps: &[CausalStep],
+        trigger_element: Option<&Element>,
+        prior_typed_inputs: &BTreeMap<String, (Element, String)>,
+        orig_args: &[Value],
+    ) {
+        enum ArgEdit {
+            Type {
+                element: Element,
+                typed: Typed,
+                new_text: String,
+                later_step_idx: Option<usize>,
+                step_text: String,
+            },
+            Select {
+                element: Element,
+                value: String,
+                later_step_idx: usize,
+                step_text: String,
+            },
+            Tap {
+                element: Element,
+                later_step_idx: usize,
+                step_text: String,
+            },
+        }
+
+        let mut edits: Vec<ArgEdit> = Vec::new();
+        let mut seen_step_texts: BTreeSet<String> = BTreeSet::new();
+        let mut covered_type_targets: BTreeSet<String> = BTreeSet::new();
+
+        // 1. Subsequent story `type`, `select`, and `tap` steps.
+        if let Some(rest) = self.test.steps.get(step_idx.saturating_add(1)..) {
+            for (rel_idx, later) in rest.iter().enumerate() {
+                let later_idx = step_idx.saturating_add(1).saturating_add(rel_idx);
+                match &later.act {
+                    Act::Type {
+                        element,
+                        typed: Typed::Text(text),
+                    } => {
+                        if !dispatched.has_element(element) || dispatched.is_element_disabled(element)
+                        {
+                            continue;
+                        }
+                        let target_key = format_element_target(element);
+                        let step_text = extract_step_text(self.source_lines, later.span);
+                        if !step_text.is_empty() && seen_step_texts.insert(step_text.clone()) {
+                            covered_type_targets.insert(target_key);
+                            edits.push(ArgEdit::Type {
+                                element: element.clone(),
+                                typed: Typed::Text(text.clone()),
+                                new_text: text.clone(),
+                                later_step_idx: Some(later_idx),
+                                step_text,
+                            });
+                        }
+                    }
+                    Act::Select { element, value } => {
+                        if !dispatched.has_element(element) || dispatched.is_element_disabled(element)
+                        {
+                            continue;
+                        }
+                        let step_text = extract_step_text(self.source_lines, later.span);
+                        if !step_text.is_empty() && seen_step_texts.insert(step_text.clone()) {
+                            edits.push(ArgEdit::Select {
+                                element: element.clone(),
+                                value: value.clone(),
+                                later_step_idx: later_idx,
+                                step_text,
+                            });
+                        }
+                    }
+                    Act::Tap(element) => {
+                        if trigger_element.is_some_and(|t| t == element)
+                            || !dispatched.has_element(element)
+                            || dispatched.is_element_disabled(element)
+                        {
+                            continue;
+                        }
+                        let step_text = extract_step_text(self.source_lines, later.span);
+                        if !step_text.is_empty() && seen_step_texts.insert(step_text.clone()) {
+                            edits.push(ArgEdit::Tap {
+                                element: element.clone(),
+                                later_step_idx: later_idx,
+                                step_text,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Synthetic input edit when a prior `type` in the same story fed a
+        //    string argument of this pending call and no later `type` exists
+        //    on that input.
+        for (target_key, (element, prior_text)) in prior_typed_inputs {
+            if covered_type_targets.contains(target_key)
+                || prior_text.is_empty()
+                || !value_contains_text(orig_args, prior_text)
+                || !dispatched.has_element(element)
+                || dispatched.is_element_disabled(element)
+            {
+                continue;
+            }
+            let alt_text = synthesize_alt_text(prior_text, dispatched.element_maxlength(element));
+            let Some(quoted_alt) = primer_compile::words::quoted(&alt_text) else {
+                continue;
+            };
+            let step_text = format!("type {target_key} {quoted_alt}");
+            if seen_step_texts.insert(step_text.clone()) {
+                edits.push(ArgEdit::Type {
+                    element: element.clone(),
+                    typed: Typed::Text(alt_text.clone()),
+                    new_text: alt_text,
+                    later_step_idx: None,
+                    step_text,
+                });
+            }
+        }
+
+        let routes0 = dispatched.stack_routes();
+        let overlays0 = dispatched.live_overlay_count();
+        let before_calls_len = dispatched.calls_made.len();
+        let before_waiting_len = match call.target {
+            PendingTarget::Mutation(mid) => dispatched
+                .record()
+                .and_then(|r| r.mutations().get(mid.index()))
+                .map_or(0, |m| m.waiting.len()),
+            PendingTarget::Read(_) => 0,
+        };
+        let mut seen_states: Vec<DismissPostState> = Vec::new();
+
+        for edit in edits {
+            if self.explored_branches >= self.options.max_branches {
+                self.mark_truncated("max_branches");
+                return;
+            }
+            let prev_fired = snapshot_task_fired(dispatched);
+            let mut after_change = dispatched.clone();
+            let (step_text, later_step_idx, input_changed_arg) = match &edit {
+                ArgEdit::Type {
+                    element,
+                    typed,
+                    new_text,
+                    later_step_idx,
+                    step_text,
+                } => {
+                    let prev_val = dispatched.element_input_value(element);
+                    if after_change.type_element(element, typed).is_err() {
+                        continue;
+                    }
+                    let changed_arg = prev_val.as_deref().is_some_and(|old| {
+                        old != new_text.as_str() && value_contains_text(orig_args, old)
+                    });
+                    (step_text.clone(), *later_step_idx, changed_arg)
+                }
+                ArgEdit::Select {
+                    element,
+                    value,
+                    later_step_idx,
+                    step_text,
+                } => {
+                    if after_change.select_element(element, value).is_err() {
+                        continue;
+                    }
+                    (step_text.clone(), Some(*later_step_idx), false)
+                }
+                ArgEdit::Tap {
+                    element,
+                    later_step_idx,
+                    step_text,
+                } => {
+                    if after_change.tap_element(element).is_err() {
+                        continue;
+                    }
+                    (step_text.clone(), Some(*later_step_idx), false)
+                }
+            };
+            self.observe_tasks(&after_change, step_line, &prev_fired);
+            if after_change.ended().is_some()
+                || after_change.stack_routes() != routes0
+                || after_change.live_overlay_count() != overlays0
+                || !call_is_live_in_record(&after_change, call)
+                || after_change.oldest_out(call.ext) != Some(call.id)
+            {
+                continue;
+            }
+
+            let state_changed = has_imperative_settlement_effect(dispatched, &after_change)
+                || live_ui_snapshot(&after_change) != live_ui_snapshot(dispatched);
+            if !state_changed {
+                continue;
+            }
+
+            let dispatched_diff_args = after_change
+                .calls_made
+                .get(before_calls_len..)
+                .is_some_and(|slice| {
+                    slice
+                        .iter()
+                        .any(|(_, ext, args)| *ext == call.ext && args.as_slice() != orig_args)
+                });
+            let queued_diff_args = match call.target {
+                PendingTarget::Mutation(mid) => after_change
+                    .record()
+                    .and_then(|r| r.mutations().get(mid.index()))
+                    .and_then(|m| m.waiting.get(before_waiting_len..))
+                    .is_some_and(|slice| {
+                        slice
+                            .iter()
+                            .any(|w| w.ext == call.ext && w.arguments.as_slice() != orig_args)
+                    }),
+                PendingTarget::Read(_) => false,
+            };
+            let story_later_diff_args = later_step_idx.is_some_and(|idx| {
+                self.step_dispatched_args
+                    .iter()
+                    .any(|(s_idx, ext, args)| {
+                        *s_idx >= idx && *ext == call.ext && args.as_slice() != orig_args
+                    })
+            });
+            let slot_arg_changed = slot_matching_args_changed(dispatched, &after_change, orig_args);
+
+            let altered_args = input_changed_arg
+                || dispatched_diff_args
+                || queued_diff_args
+                || story_later_diff_args
+                || slot_arg_changed;
+            if !altered_args {
+                continue;
+            }
+
+            let post_state = dismiss_post_state_of(&after_change);
+            if seen_states.contains(&post_state) {
+                continue;
+            }
+            seen_states.push(post_state);
+
+            self.settle_interleaving_branch(
+                pre_dispatch,
+                dispatched,
+                &after_change,
+                call,
+                depth,
+                step_line,
+                entry_point,
+                ext_name,
+                call_trigger,
+                prefix_lines,
+                branch_path,
+                causal_steps,
+                &step_text,
+                None,
+                InterleavingKind::ArgChange,
+                false,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_clock_advance_interleavings(
+        &mut self,
+        pre_dispatch: &StandaloneSession<'_>,
+        dispatched: &StandaloneSession<'_>,
+        dispatched_times: &NextTimes,
+        call: PendingCall,
+        depth: usize,
+        step_line: u32,
+        entry_point: &str,
+        ext_name: &str,
+        call_trigger: ExploreTrigger,
+        prefix_lines: &[String],
+        branch_path: &[String],
+        causal_steps: &[CausalStep],
+        orig_args: &[Value],
+    ) {
+        let Some(wake) = dispatched.record().and_then(Record::wake) else {
+            return;
+        };
+        let now = dispatched.clock();
+        if wake <= now {
+            return;
+        }
+        let Some((delta_ms, duration_lit)) = format_clock_delta(wake.0.saturating_sub(now.0))
+        else {
+            return;
+        };
+
+        if !self.try_consume_branch() {
+            self.mark_currently_armed_blocked(dispatched, step_line);
+            return;
+        }
+
+        let prev_fired = snapshot_task_fired(dispatched);
+        let mut after_clock = dispatched.clone();
+        let mut branch_times = dispatched_times.clone();
+        if after_clock.clock_by(&mut branch_times, delta_ms).is_err() {
+            return;
+        }
+        self.observe_tasks(&after_clock, step_line, &prev_fired);
+
+        let clock_step = format!("clock + {duration_lit}");
+        if let Some(Ending::Fault(fault_code)) = after_clock.ended() {
+            self.record_fault_finding(
+                call,
+                depth,
+                step_line,
+                entry_point,
+                ext_name,
+                &format!("during {clock_step}"),
+                call_trigger,
+                Vec::new(),
+                prefix_lines,
+                branch_path,
+                causal_steps,
+                &[clock_step],
+                fault_code,
+            );
+            return;
+        }
+        if after_clock.ended().is_some()
+            || !call_is_live_in_record(&after_clock, call)
+            || after_clock.oldest_out(call.ext) != Some(call.id)
+        {
+            return;
+        }
+
+        let args_altered = slot_matching_args_changed(dispatched, &after_clock, orig_args);
+        self.settle_interleaving_branch(
+            pre_dispatch,
+            dispatched,
+            &after_clock,
+            call,
+            depth,
+            step_line,
+            entry_point,
+            ext_name,
+            call_trigger,
+            prefix_lines,
+            branch_path,
+            causal_steps,
+            &clock_step,
+            None,
+            InterleavingKind::ClockAdvance,
+            args_altered,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1716,6 +4073,7 @@ impl<'a> StoryExplorer<'a> {
                 self.test.name, el.id
             ),
             &self.test.settings,
+            &self.person_suffix,
             call_checked_prefix,
             &[outcome_step.to_owned(), tap_step, expect_step],
         );
@@ -1729,7 +4087,9 @@ impl<'a> StoryExplorer<'a> {
         call: PendingCall,
         depth: usize,
         step_line: u32,
+        entry_point: &str,
         failing_ext: &str,
+        branch_path: &[String],
         causal_steps: &[CausalStep],
         el: &Element,
         dedup_group: &str,
@@ -1755,11 +4115,17 @@ impl<'a> StoryExplorer<'a> {
         let codes: Vec<String> = verified.into_iter().map(|(code, _)| code).collect();
         let codes_str = format_codes_summary(&codes);
         let category = ExploreCategory::StuckAfterFailure;
+        let causal_path = format_causal_path(
+            branch_path,
+            &format!("{failing_ext} settles {codes_str} -> tap {target_text}"),
+        );
         self.findings.push(ExploreFinding {
             test: self.test.name.clone(),
             file: self.test.file.clone(),
             line: step_line,
             depth,
+            entry_point: entry_point.to_owned(),
+            causal_path,
             severity: category.severity(),
             category,
             trigger: ExploreTrigger::UserAction,
@@ -1781,17 +4147,22 @@ impl<'a> StoryExplorer<'a> {
     #[allow(clippy::too_many_arguments)]
     fn explore_followup_calls(
         &mut self,
+        pre_branch: &StandaloneSession<'_>,
         branch: &StandaloneSession<'_>,
+        branch_times: &NextTimes,
         before_ids: &BTreeSet<u64>,
         depth: usize,
+        step_idx: usize,
         step_line: u32,
         prefix_lines: &[String],
         call_checked_prefix: &[String],
+        branch_path: &[String],
         causal_steps: &[CausalStep],
         extra_step: &str,
         extra_causal: CausalStep,
         recovery_element: Option<&Element>,
         recovery_expect_extern: Option<&str>,
+        prior_typed_inputs: &BTreeMap<String, (Element, String)>,
     ) {
         let new_calls: Vec<PendingCall> = collect_pending_calls(branch)
             .into_iter()
@@ -1815,21 +4186,28 @@ impl<'a> StoryExplorer<'a> {
         next_prefix.push(extra_step.to_owned());
         let mut next_checked = call_checked_prefix.to_vec();
         next_checked.push(extra_step.to_owned());
+        let mut next_branch_path = branch_path.to_vec();
+        next_branch_path.push(extra_step.to_owned());
         let mut next_causal = causal_steps.to_vec();
         next_causal.push(extra_causal);
         for next_call in new_calls {
             self.explore_pending_call(
+                pre_branch,
                 branch,
+                branch_times,
                 next_call,
                 next_depth,
+                step_idx,
                 step_line,
                 &next_prefix,
                 &next_checked,
+                &next_branch_path,
                 &next_causal,
                 recovery_element,
                 recovery_expect_extern,
                 true,
                 false,
+                prior_typed_inputs,
             );
         }
     }
@@ -1837,17 +4215,22 @@ impl<'a> StoryExplorer<'a> {
     #[allow(clippy::too_many_arguments)]
     fn explore_pending_call(
         &mut self,
+        pre_dispatch: &StandaloneSession<'_>,
         dispatched: &StandaloneSession<'_>,
+        dispatched_times: &NextTimes,
         call: PendingCall,
         depth: usize,
+        step_idx: usize,
         step_line: u32,
         prefix_lines: &[String],
         call_checked_prefix: &[String],
+        branch_path: &[String],
         causal_steps: &[CausalStep],
         trigger_element: Option<&Element>,
         retry_expect_extern: Option<&str>,
         triggered_by_user: bool,
         direct_user_refresh: bool,
+        prior_typed_inputs: &BTreeMap<String, (Element, String)>,
     ) {
         if self.options.only_mutations && matches!(call.target, PendingTarget::Read(_)) {
             return;
@@ -1855,6 +4238,7 @@ impl<'a> StoryExplorer<'a> {
 
         let plan = self.built.loaded_plan();
         let ext_name = extern_name(plan, call.ext);
+        let entry_point = dispatched.entry_point_name();
 
         // Enforce representable call selection: only fork when this call is
         // the oldest pending call for its extern name (`runner::oldest_out`).
@@ -1911,23 +4295,27 @@ impl<'a> StoryExplorer<'a> {
                 budget_exhausted = true;
                 break;
             }
+            let prev_fired = snapshot_task_fired(dispatched);
             let mut branch = dispatched.clone();
             if branch.fail_call(call.ext, code_idx, "", "").is_err() {
                 continue;
             }
+            self.observe_tasks(&branch, step_line, &prev_fired);
             let fail_step = format!("{ext_name} fails \"{code_name}\"");
             if let Some(Ending::Fault(fault_code)) = branch.ended() {
                 self.record_fault_finding(
                     call,
                     depth,
                     step_line,
+                    &entry_point,
                     &ext_name,
                     &format!("fails \"{code_name}\""),
                     call_trigger,
                     vec![code_name.to_owned()],
                     prefix_lines,
+                    branch_path,
                     causal_steps,
-                    fail_step,
+                    &[fail_step],
                     fault_code,
                 );
                 continue;
@@ -1988,8 +4376,9 @@ impl<'a> StoryExplorer<'a> {
                 let repro = format_repro_test(
                     &format!("explore: {} — {ext_name} fails {code_name}", self.test.name),
                     &self.test.settings,
+                    &self.person_suffix,
                     prefix_lines,
-                    &[fail_step.clone()],
+                    std::slice::from_ref(fail_step),
                 );
                 if verify_silent_failure_repro(self.built, &repro, call.target, self.compile_repro) {
                     verified.push((code_name, repro, screen_state));
@@ -2042,11 +4431,15 @@ impl<'a> StoryExplorer<'a> {
                     "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} silently"
                 ),
             };
+            let causal_path =
+                format_causal_path(branch_path, &format!("{ext_name} fails {codes_str}"));
             self.findings.push(ExploreFinding {
                 test: self.test.name.clone(),
                 file: self.test.file.clone(),
                 line: step_line,
                 depth,
+                entry_point: entry_point.clone(),
+                causal_path,
                 severity: category.severity(),
                 category,
                 trigger: call_trigger,
@@ -2064,6 +4457,7 @@ impl<'a> StoryExplorer<'a> {
         }
 
         if budget_exhausted {
+            self.mark_currently_armed_blocked(dispatched, step_line);
             return;
         }
 
@@ -2072,17 +4466,22 @@ impl<'a> StoryExplorer<'a> {
         // once the fallback/recovery call settles.
         for (code_idx, _, fail_step, branch) in &settled_failures {
             self.explore_followup_calls(
+                dispatched,
                 branch,
+                dispatched_times,
                 &before_ids,
                 depth,
+                step_idx,
                 step_line,
                 prefix_lines,
                 call_checked_prefix,
+                branch_path,
                 causal_steps,
                 fail_step,
                 CausalStep::Fail(ext_name.clone(), *code_idx, String::new(), String::new()),
                 trigger_element,
                 Some(retry_expect_extern.unwrap_or(ext_name.as_str())),
+                prior_typed_inputs,
             );
         }
 
@@ -2145,16 +4544,23 @@ impl<'a> StoryExplorer<'a> {
                                 self.test.name, el.id
                             ),
                             &self.test.settings,
+                            &self.person_suffix,
                             call_checked_prefix,
                             &extra,
                         );
                         if verify_failing_repro(self.built, &repro, self.compile_repro) {
                             let category = ExploreCategory::DuplicateCallWhilePending;
+                            let causal_path = format_causal_path(
+                                branch_path,
+                                &format!("tap {target_text} while {ext_name} pending"),
+                            );
                             self.findings.push(ExploreFinding {
                                 test: self.test.name.clone(),
                                 file: self.test.file.clone(),
                                 line: step_line,
                                 depth,
+                                entry_point: entry_point.clone(),
+                                causal_path,
                                 severity: category.severity(),
                                 category,
                                 trigger: ExploreTrigger::UserAction,
@@ -2202,7 +4608,9 @@ impl<'a> StoryExplorer<'a> {
                     call,
                     depth,
                     step_line,
+                    &entry_point,
                     &ext_name,
+                    branch_path,
                     causal_steps,
                     el,
                     "transport",
@@ -2211,7 +4619,65 @@ impl<'a> StoryExplorer<'a> {
             }
         }
 
-        // 4. Bounded enum outcomes (and bounded depth recursion + canceled recovery probe).
+        // 4. Interleaving probes while pending (dismissal/back/Escape, arg-change,
+        //    and virtual clock advance across armed task deadlines) + late settlement.
+        if depth == 0 {
+            let orig_args: Vec<Value> = dispatched
+                .call_args
+                .get(&call.id.counter)
+                .cloned()
+                .unwrap_or_default();
+
+            self.probe_dismissal_interleavings(
+                pre_dispatch,
+                dispatched,
+                call,
+                depth,
+                step_line,
+                &entry_point,
+                &ext_name,
+                call_trigger,
+                prefix_lines,
+                branch_path,
+                causal_steps,
+            );
+
+            self.probe_arg_change_interleavings(
+                pre_dispatch,
+                dispatched,
+                call,
+                depth,
+                step_idx,
+                step_line,
+                &entry_point,
+                &ext_name,
+                call_trigger,
+                prefix_lines,
+                branch_path,
+                causal_steps,
+                trigger_element,
+                prior_typed_inputs,
+                &orig_args,
+            );
+
+            self.probe_clock_advance_interleavings(
+                pre_dispatch,
+                dispatched,
+                dispatched_times,
+                call,
+                depth,
+                step_line,
+                &entry_point,
+                &ext_name,
+                call_trigger,
+                prefix_lines,
+                branch_path,
+                causal_steps,
+                &orig_args,
+            );
+        }
+
+        // 5. Bounded enum outcomes (and bounded depth recursion + canceled recovery probe).
         let ret_ty = dispatched
             .record()
             .and_then(|rec| waiting_type(plan.tables(), rec, call.id))
@@ -2237,6 +4703,7 @@ impl<'a> StoryExplorer<'a> {
                 if !self.try_consume_branch() {
                     return;
                 }
+                let prev_fired = snapshot_task_fired(dispatched);
                 let mut enum_branch = dispatched.clone();
                 if enum_branch
                     .reply_raw(call.id, Reply::Value(outcome.fields.clone()))
@@ -2244,19 +4711,22 @@ impl<'a> StoryExplorer<'a> {
                 {
                     continue;
                 }
+                self.observe_tasks(&enum_branch, step_line, &prev_fired);
                 let answer_step = format!("{ext_name} answers {}", outcome.answer_line_args);
                 if let Some(Ending::Fault(fault_code)) = enum_branch.ended() {
                     self.record_fault_finding(
                         call,
                         depth,
                         step_line,
+                        &entry_point,
                         &ext_name,
                         &outcome.summary,
                         call_trigger,
                         Vec::new(),
                         prefix_lines,
+                        branch_path,
                         causal_steps,
-                        answer_step,
+                        &[answer_step],
                         fault_code,
                     );
                     continue;
@@ -2281,7 +4751,9 @@ impl<'a> StoryExplorer<'a> {
                         call,
                         depth,
                         step_line,
+                        &entry_point,
                         &ext_name,
+                        branch_path,
                         causal_steps,
                         el,
                         &format!("canceled:{}", outcome.summary),
@@ -2291,17 +4763,22 @@ impl<'a> StoryExplorer<'a> {
 
                 // Depth recursion into any new pending calls triggered by this outcome.
                 self.explore_followup_calls(
+                    dispatched,
                     &enum_branch,
+                    dispatched_times,
                     &before_ids,
                     depth,
+                    step_idx,
                     step_line,
                     prefix_lines,
                     call_checked_prefix,
+                    branch_path,
                     causal_steps,
                     &answer_step,
                     CausalStep::ReplyFields(ext_name.clone(), outcome.fields),
                     trigger_element,
                     Some(expect_ext),
+                    prior_typed_inputs,
                 );
             }
         }
@@ -2325,54 +4802,24 @@ fn explore_story(
         .map_or("", |(_, text)| *text);
     let source_lines: Vec<&str> = source.lines().collect();
 
-    // Collect every extern explicitly answered or failed in this story, plus
-    // representative sample field values and literals for mixed return shapes.
-    let mut story_answered_externs = BTreeSet::new();
-    let mut story_answer_samples: BTreeMap<ExternId, StoryAnswerSample> = BTreeMap::new();
-    for step in &test.steps {
-        match &step.act {
-            Act::Reply { ext, reply } => {
-                story_answered_externs.insert(*ext);
-                if let ReplyParts::Fields(values) = reply
-                    && !story_answer_samples.contains_key(ext)
-                {
-                    let start_idx = step.span.start.line.saturating_sub(1) as usize;
-                    let end_idx = step.span.end.line.saturating_sub(1) as usize;
-                    let span_text = source_lines
-                        .get(start_idx..=end_idx.min(source_lines.len().saturating_sub(1)))
-                        .map(|slice| {
-                            slice
-                                .iter()
-                                .copied()
-                                .filter(|line| !line.trim_start().starts_with("//"))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default();
-                    story_answer_samples.insert(
-                        *ext,
-                        StoryAnswerSample {
-                            values: values.clone(),
-                            field_literals: parse_answer_field_literals(&span_text),
-                        },
-                    );
-                }
-            }
-            Act::Fail { ext, .. } => {
-                story_answered_externs.insert(*ext);
-            }
-            _ => {}
-        }
-    }
+    let prescan = prescan_story(built, test, &source_lines)?;
+    let person_suffix = extract_test_person_suffix(source, test);
 
     let mut driver = StepDriver::start(plan, &built.names, test).ok()?;
     let mut explorer = StoryExplorer {
         built,
         test,
+        source_lines: &source_lines,
+        person_suffix,
         options,
         compile_repro,
-        story_answered_externs,
-        story_answer_samples,
+        story_answered_externs: prescan.story_answered_externs,
+        story_answer_samples: prescan.story_answer_samples,
+        call_replies: prescan.call_replies,
+        extern_replies: prescan.extern_replies,
+        step_dispatched_args: prescan.step_dispatched_args,
+        observed_armed_tasks: prescan.observed_armed_tasks,
+        fired_tasks: prescan.fired_tasks,
         explored_branches: 0,
         skipped_non_oldest: 0,
         truncated: false,
@@ -2390,12 +4837,24 @@ fn explore_story(
     // can advance the call cursor cleanly before probing repeat/retry taps.
     let mut unasserted_call_lines: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let mut causal_steps: Vec<CausalStep> = Vec::new();
+    let mut prior_typed_inputs: BTreeMap<String, (Element, String)> = BTreeMap::new();
 
     for (step_idx, written) in test.steps.iter().enumerate() {
+        let pre_dispatch = driver.session.clone();
         let before_calls_len = driver.session.calls_made.len();
         if driver.run_step(test, step_idx).is_err() {
             // Only passing stories are explored (callers normally run tests first).
             return None;
+        }
+        if let Act::Type {
+            element,
+            typed: Typed::Text(text),
+        } = &written.act
+        {
+            prior_typed_inputs.insert(
+                format_element_target(element),
+                (element.clone(), text.clone()),
+            );
         }
         if let Some(step) = causal_step_of(plan, step_idx, &written.act) {
             causal_steps.push(step);
@@ -2455,6 +4914,7 @@ fn explore_story(
         let prefix_lines =
             extract_prefix_lines_with_checkpoints(source, test, written.span.end.line, &[], "");
         let dispatched = driver.session.clone();
+        let dispatched_times = driver.times.clone();
         for call in new_calls {
             let ext_str = extern_name(plan, call.ext);
             let checkpoints = unasserted_call_lines
@@ -2470,19 +4930,48 @@ fn explore_story(
                 &checkpoint_step,
             );
             explorer.explore_pending_call(
+                &pre_dispatch,
                 &dispatched,
+                &dispatched_times,
                 call,
                 0,
+                step_idx,
                 written.span.start.line,
                 &prefix_lines,
                 &call_checked_prefix,
+                &[],
                 &causal_steps,
                 trigger_element,
                 None,
                 triggered_by_user,
                 triggered_by_user,
+                &prior_typed_inputs,
             );
         }
+    }
+
+    let mut coverage_gaps = Vec::new();
+    for (task_idx, armed) in &explorer.observed_armed_tasks {
+        if explorer.fired_tasks.contains(task_idx) {
+            continue;
+        }
+        let reason = if armed.blocked_by_budget {
+            "armed task never fired within max_branches budget".to_owned()
+        } else if let Some(ref trunc) = explorer.truncation_reason {
+            format!("armed task never fired (exploration truncated: {trunc})")
+        } else {
+            "armed task remained armed without firing during story or bounded exploration"
+                .to_owned()
+        };
+        coverage_gaps.push(ExploreCoverageGap {
+            test: test.name.clone(),
+            file: test.file.clone(),
+            line: armed.first_line,
+            task: armed.task_name.clone(),
+            kind: "unfired_armed_task".to_owned(),
+            due_ms: armed.due_ms,
+            reason,
+        });
     }
 
     Some(StoryExploreReport {
@@ -2493,6 +4982,7 @@ fn explore_story(
         truncated: explorer.truncated,
         truncation_reason: explorer.truncation_reason,
         findings: explorer.findings,
+        coverage_gaps,
     })
 }
 
@@ -2526,9 +5016,13 @@ where
                 .saturating_add(story.skipped_non_oldest);
             report.any_truncated |= story.truncated;
             report.findings.extend(story.findings.iter().cloned());
+            report
+                .coverage_gaps
+                .extend(story.coverage_gaps.iter().cloned());
             report.stories.push(story);
         }
     }
+    report.groups = build_finding_groups(&report.findings);
     report
 }
 
