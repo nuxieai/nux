@@ -5046,6 +5046,7 @@ fn covered(program: &Checked) {
         file_styles: _,  // preserved for incremental editor lowering (`Lowering::probe_preamble`)
         theme_visible_files: _, // preserved for incremental editor lowering (`Lowering::probe_preamble`)
         token_scopes: _,        // preserved for incremental editor lowering (`Lowering::probe_preamble`)
+        fonts: _,               // preserved for combined-typography face recomputation in `emit/slots.rs`
         symbols: _,             // optional symbol/reference index for `nux callers` and `nux rename`, never emitted to plan
         targets: _,      // deployment targets used by target-compatibility warnings (`warnings::target_web_only`)
         required_capabilities: _, // statically derived capability IDs carried to `primer-folder` & bundle manifests
@@ -5272,6 +5273,8 @@ fn covered_element(element: &ElementDecl) {
         svg: _,     // the scene's own records, a node for each part under its box (`scene::Emit::svg_records`)
         face: _,    // the font asset its text style names (`scene::Scene::assets`)
         face_from: _, // where the face is written, for the editor's map
+        raw_border_widths: _, // pre-fold border widths preserved for instance overrides (`emit/slots.rs`)
+        run_inherited: _, // paragraph-inherited property names on runs for instance overrides (`emit/slots.rs`)
         animation: _,       // the scene's own timelines and its layer of the machine (`scene::motion`)
         enter_animation: _, // one-shot enter animation played on mount (`scene::motion`)
         exit_animation: _,  // the exit definition carried on the plan (`scene::motion`)
@@ -5727,7 +5730,7 @@ fn use_uses_device_supports_haptics<'a>(
         }
     }
     for ov in meter.each(overrides) {
-        for attr in meter.each(ov.attributes.iter().chain(ov.face_from.iter())) {
+        for attr in meter.each(&ov.attributes) {
             if attr_uses_device_supports_haptics(attr, device_shape, meter) {
                 return true;
             }
@@ -5807,6 +5810,8 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                 part,
                 face,
                 face_from,
+                raw_border_widths,
+                run_inherited: _,
                 animation: _,
                 enter_animation: _,
                 exit_animation: _,
@@ -5860,6 +5865,11 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                 return true;
             }
             for attr in meter.each(face_from) {
+                if attr_uses_device_supports_haptics(attr, device_shape, meter) {
+                    return true;
+                }
+            }
+            for attr in meter.each(raw_border_widths) {
                 if attr_uses_device_supports_haptics(attr, device_shape, meter) {
                     return true;
                 }

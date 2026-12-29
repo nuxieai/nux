@@ -122,7 +122,10 @@ mod test;
 pub(crate) mod types;
 mod view;
 
-pub(crate) use look::{StoredMove, expand_collapsed_shorthands, held as held_number, resolve_borders_and_shorthands, stored_move};
+pub(crate) use look::{
+    StoredMove, expand_collapsed_shorthands, held as held_number, raw_border_widths_before_fold,
+    resolve_borders_and_shorthands, select_face, stored_move,
+};
 
 use std::cell::Cell;
 use crate::hashed::{HashMap, HashSet};
@@ -1174,6 +1177,7 @@ fn empty_starter_checked(
         file_styles: Vec::new(),
         theme_visible_files: Vec::new(),
         token_scopes: Vec::new(),
+        fonts: Vec::new(),
         symbols: None,
         bytes,
     }
@@ -10603,6 +10607,26 @@ impl<'a> Checker<'a> {
         self.collect_symbol_defs();
         let symbols = self.symbol_refs.take().map(|refs| (*refs).into_index());
         let meter = self.meter;
+        let fonts: Vec<(String, Vec<out::FaceFile>)> = meter
+            .each(&self.fonts)
+            .map(|info| {
+                let name = info.syntax.name.text.clone();
+                meter.charge(name.len());
+                let faces: Vec<out::FaceFile> = meter
+                    .each(&info.faces)
+                    .filter(|f| !f.too_large)
+                    .map(|f| {
+                        meter.charge(f.path.len());
+                        out::FaceFile {
+                            weights: f.weights,
+                            italic: f.italic,
+                            path: Some(f.path.to_owned()),
+                        }
+                    })
+                    .collect();
+                (name, faces)
+            })
+            .collect();
         let probe_styles: Vec<out::ProbeStyle> = meter
             .each(self.styles.iter())
             .map(|info| {
@@ -10906,6 +10930,7 @@ impl<'a> Checker<'a> {
             file_styles,
             theme_visible_files,
             token_scopes,
+            fonts,
             symbols,
             bytes,
         }

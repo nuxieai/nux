@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::check::meter::Meter;
 use crate::checked::{
-    AttributeDecl, Call, Checked, ComponentDecl, ComponentId, Content, ElementDecl, Environed, Expr, ExprKind, FaceDecl, FieldDecl, Fill,
+    AttributeDecl, Call, Checked, ComponentDecl, ComponentId, Content, ElementDecl, Environed, Expr, ExprKind, FaceDecl, FaceFile, FieldDecl, Fill,
     ForDecl, MatchedExtract, OverrideContent, Part, Press, Read, RouterCall, Scheme, Shown, SlotConst, Step as ActionStep, Ty, UseDecl,
     UseOverride, ViewNode, eval_slot_const, match_slot_case, reachable_folded_arms, slot_const_of_literal,
 };
@@ -1205,7 +1205,7 @@ fn lower_enhanced_use(
 
     let mut spec_view = core::mem::take(&mut spec_comp.view);
     if !overrides.is_empty() {
-        apply_overrides_to_nodes(meter, &mut spec_view, overrides, &mut folded_text_map);
+        apply_overrides_to_nodes(meter, &program.fonts, &mut spec_view, overrides, &mut folded_text_map);
     }
     let mut direct_slot_uses: Vec<(Span, ComponentId)> = Vec::new();
     let mut forward_use_spans: Vec<Span> = Vec::new();
@@ -1279,15 +1279,17 @@ fn lower_enhanced_use(
 
 fn apply_overrides_to_nodes(
     meter: &Meter,
+    fonts: &[(String, Vec<FaceFile>)],
     nodes: &mut [ViewNode],
     overrides: Vec<UseOverride>,
     folded_text_map: &mut HashMap<Span, String>,
 ) {
+    let mut touched_face = false;
     for ov in meter.each(overrides) {
         if ov.target.text == words::ROOT {
             if nodes.len() == 1 {
                 match &mut nodes[0] {
-                    ViewNode::Element(el) => patch_element_with_override(meter, el, ov, folded_text_map),
+                    ViewNode::Element(el) => patch_element_with_override(meter, el, ov, folded_text_map, &mut touched_face),
                     ViewNode::Use(inner) => inner.overrides.push(ov),
                     _ => {}
                 }
@@ -1295,7 +1297,10 @@ fn apply_overrides_to_nodes(
             continue;
         }
         let mut pending = Some(ov);
-        apply_one_override_in_nodes(meter, nodes, &mut pending, folded_text_map);
+        apply_one_override_in_nodes(meter, nodes, &mut pending, folded_text_map, &mut touched_face);
+    }
+    if touched_face {
+        recompute_faces_in_nodes(meter, fonts, nodes);
     }
 }
 
@@ -1304,6 +1309,7 @@ fn apply_one_override_in_nodes(
     nodes: &mut [ViewNode],
     pending: &mut Option<UseOverride>,
     folded_text_map: &mut HashMap<Span, String>,
+    touched_face: &mut bool,
 ) {
     if pending.is_none() {
         return;
@@ -1323,11 +1329,11 @@ fn apply_one_override_in_nodes(
             ViewNode::Element(el) => {
                 if rest.is_none() && el.id.as_ref().is_some_and(|id| id.text == seg) {
                     if let Some(ov) = pending.take() {
-                        patch_element_with_override(meter, el, ov, folded_text_map);
+                        patch_element_with_override(meter, el, ov, folded_text_map, touched_face);
                     }
                     return;
                 }
-                apply_one_override_in_nodes(meter, &mut el.children, pending, folded_text_map);
+                apply_one_override_in_nodes(meter, &mut el.children, pending, folded_text_map, touched_face);
             }
             ViewNode::Use(inner) => {
                 if inner.id.as_ref().is_some_and(|id| id.text == seg) {
@@ -1341,24 +1347,24 @@ fn apply_one_override_in_nodes(
                     }
                     return;
                 }
-                apply_one_override_in_nodes(meter, &mut inner.children, pending, folded_text_map);
+                apply_one_override_in_nodes(meter, &mut inner.children, pending, folded_text_map, touched_face);
                 for sf in meter.each(inner.named_slots.iter_mut()) {
-                    apply_one_override_in_nodes(meter, &mut sf.nodes, pending, folded_text_map);
+                    apply_one_override_in_nodes(meter, &mut sf.nodes, pending, folded_text_map, touched_face);
                 }
             }
             ViewNode::If { then, otherwise, .. } => {
-                apply_one_override_in_nodes(meter, core::slice::from_mut(then.as_mut()), pending, folded_text_map);
+                apply_one_override_in_nodes(meter, core::slice::from_mut(then.as_mut()), pending, folded_text_map, touched_face);
                 if let Some(other) = otherwise {
-                    apply_one_override_in_nodes(meter, core::slice::from_mut(other.as_mut()), pending, folded_text_map);
+                    apply_one_override_in_nodes(meter, core::slice::from_mut(other.as_mut()), pending, folded_text_map, touched_face);
                 }
             }
             ViewNode::Match { cases, .. } => {
                 for case in meter.each(cases.iter_mut()) {
-                    apply_one_override_in_nodes(meter, core::slice::from_mut(case.shows.as_mut()), pending, folded_text_map);
+                    apply_one_override_in_nodes(meter, core::slice::from_mut(case.shows.as_mut()), pending, folded_text_map, touched_face);
                 }
             }
             ViewNode::Children { fallback, .. } => {
-                apply_one_override_in_nodes(meter, fallback, pending, folded_text_map);
+                apply_one_override_in_nodes(meter, fallback, pending, folded_text_map, touched_face);
             }
             ViewNode::For(_) => {}
         }
@@ -1370,16 +1376,40 @@ fn patch_element_with_override(
     el: &mut ElementDecl,
     ov: UseOverride,
     folded_text_map: &mut HashMap<Span, String>,
+    touched_face: &mut bool,
 ) {
     crate::check::expand_collapsed_shorthands(meter, &mut el.attributes);
+    for raw in meter.each(&el.raw_border_widths) {
+        if !charge_attribute_clone(meter, raw) {
+            return;
+        }
+        meter.charge(el.attributes.len());
+        el.attributes.retain(|existing| existing.name.text != raw.name.text); // unmetered: charged above
+        el.attributes.push(raw.clone());
+    }
     if el.paragraph() {
         let mut inherited_for_runs: Vec<AttributeDecl> = Vec::new();
         let mut para_attrs: Vec<AttributeDecl> = Vec::new();
         for attr in meter.each(ov.attributes) {
             let name = attr.name.text.as_str();
-            if words::PARAGRAPH_INHERITED.contains(&name) { // unmetered: eight words
+            if name == words::FONT_FAMILY || name == words::FONT_STYLE {
+                *touched_face = true;
+                if !charge_attribute_clone(meter, &attr) {
+                    return;
+                }
+                meter.charge(el.face_from.len());
+                el.face_from.retain(|existing| existing.name.text != name); // unmetered: charged above
+                el.face_from.push(attr.clone());
+                inherited_for_runs.push(attr);
+            } else if words::PARAGRAPH_INHERITED.contains(&name) { // unmetered: eight words
+                if name == words::FONT_WEIGHT {
+                    *touched_face = true;
+                }
                 inherited_for_runs.push(attr);
             } else if name == words::WHITE_SPACE {
+                if !charge_attribute_clone(meter, &attr) {
+                    return;
+                }
                 inherited_for_runs.push(attr.clone());
                 para_attrs.push(attr);
             } else {
@@ -1387,33 +1417,59 @@ fn patch_element_with_override(
             }
         }
         for attr in meter.each(para_attrs) {
+            if words::BORDER_WIDTH_SIDES.contains(&attr.name.text.as_str()) { // unmetered: four sides
+                if !charge_attribute_clone(meter, &attr) {
+                    return;
+                }
+                meter.charge(el.raw_border_widths.len());
+                el.raw_border_widths.retain(|existing| existing.name.text != attr.name.text); // unmetered: charged above
+                el.raw_border_widths.push(attr.clone());
+            }
             meter.charge(el.attributes.len());
             el.attributes.retain(|existing| existing.name.text != attr.name.text); // unmetered: charged above
             el.attributes.push(attr);
         }
-        if !inherited_for_runs.is_empty() || !ov.face_from.is_empty() || !ov.run_faces.is_empty() {
-            patch_paragraph_runs_with_override(
-                meter,
-                &mut el.children,
-                &inherited_for_runs,
-                &ov.face_from,
-                &ov.run_faces,
-            );
+        if !inherited_for_runs.is_empty() {
+            patch_paragraph_runs_with_override(meter, &mut el.children, &inherited_for_runs);
         }
     } else {
         for attr in meter.each(ov.attributes) {
-            meter.charge(el.attributes.len());
-            el.attributes.retain(|existing| existing.name.text != attr.name.text); // unmetered: charged above
-            el.attributes.push(attr);
+            let name = attr.name.text.as_str();
+            if el.run {
+                meter.charge(el.run_inherited.len());
+                el.run_inherited.retain(|k| k != name); // unmetered: charged above
+            }
+            if name == words::FONT_FAMILY || name == words::FONT_STYLE {
+                *touched_face = true;
+                meter.charge(el.face_from.len());
+                el.face_from.retain(|existing| existing.name.text != name); // unmetered: charged above
+                el.face_from.push(attr);
+            } else {
+                if name == words::FONT_WEIGHT {
+                    *touched_face = true;
+                }
+                if words::BORDER_WIDTH_SIDES.contains(&name) { // unmetered: four sides
+                    if !charge_attribute_clone(meter, &attr) {
+                        return;
+                    }
+                    meter.charge(el.raw_border_widths.len());
+                    el.raw_border_widths.retain(|existing| existing.name.text != name); // unmetered: charged above
+                    el.raw_border_widths.push(attr.clone());
+                }
+                meter.charge(el.attributes.len());
+                el.attributes.retain(|existing| existing.name.text != name); // unmetered: charged above
+                el.attributes.push(attr);
+            }
         }
-        if let Some(face) = ov.face {
-            el.face = face;
+    }
+    let newly_folded_raw = crate::check::raw_border_widths_before_fold(meter, el.disabled.as_ref(), &el.attributes);
+    for raw in meter.each(newly_folded_raw) {
+        if !charge_attribute_clone(meter, &raw) {
+            return;
         }
-        for face_attr in meter.each(ov.face_from) {
-            meter.charge(el.face_from.len());
-            el.face_from.retain(|existing| existing.name.text != face_attr.name.text); // unmetered: charged above
-            el.face_from.push(face_attr);
-        }
+        meter.charge(el.raw_border_widths.len());
+        el.raw_border_widths.retain(|existing| existing.name.text != raw.name.text); // unmetered: charged above
+        el.raw_border_widths.push(raw);
     }
     crate::check::resolve_borders_and_shorthands(meter, el.disabled.as_ref(), &mut el.attributes);
     if let Some(press) = ov.press {
@@ -1455,51 +1511,85 @@ fn patch_paragraph_runs_with_override(
     meter: &Meter,
     nodes: &mut [ViewNode],
     inherited: &[AttributeDecl],
-    face_from: &[AttributeDecl],
-    run_faces: &[(Span, FaceDecl, bool)],
 ) {
     for node in meter.each(nodes.iter_mut()) {
         match node {
             ViewNode::Element(run_el) if run_el.run => {
-                let run_owns = |span: Span| span.start >= run_el.span.start && span.end <= run_el.span.end;
                 for attr in meter.each(inherited) {
-                    let existing_owned = meter
-                        .each(&run_el.attributes)
-                        .any(|a| a.name.text == attr.name.text && run_owns(a.span));
-                    if existing_owned {
+                    let name = attr.name.text.as_str();
+                    let is_face_from = name == words::FONT_FAMILY || name == words::FONT_STYLE;
+                    let existing = if is_face_from {
+                        meter.each(&run_el.face_from).any(|a| a.name.text == name)
+                    } else {
+                        meter.each(&run_el.attributes).any(|a| a.name.text == name)
+                    };
+                    let was_inherited = meter.each(&run_el.run_inherited).any(|k| k == name);
+                    if existing && !was_inherited {
                         continue;
                     }
-                    meter.charge(run_el.attributes.len());
-                    run_el.attributes.retain(|a| a.name.text != attr.name.text); // unmetered: charged above
-                    run_el.attributes.push(attr.clone());
-                }
-                for fa in meter.each(face_from) {
-                    let existing_owned = meter
-                        .each(&run_el.face_from)
-                        .any(|a| a.name.text == fa.name.text && run_owns(a.span));
-                    if existing_owned {
-                        continue;
+                    if !charge_attribute_clone(meter, attr) {
+                        return;
                     }
-                    meter.charge(run_el.face_from.len());
-                    run_el.face_from.retain(|a| a.name.text != fa.name.text); // unmetered: charged above
-                    run_el.face_from.push(fa.clone());
-                }
-                if let Some((_, face, _)) = meter.each(run_faces).find(|(span, _, _)| *span == run_el.span) {
-                    run_el.face = face.clone();
+                    if is_face_from {
+                        meter.charge(run_el.face_from.len());
+                        run_el.face_from.retain(|a| a.name.text != name); // unmetered: charged above
+                        run_el.face_from.push(attr.clone());
+                    } else {
+                        meter.charge(run_el.attributes.len());
+                        run_el.attributes.retain(|a| a.name.text != name); // unmetered: charged above
+                        run_el.attributes.push(attr.clone());
+                    }
+                    if !was_inherited {
+                        meter.charge(name.len());
+                        run_el.run_inherited.push(name.to_owned());
+                    }
                 }
             }
             ViewNode::If { then, otherwise, .. } => {
-                patch_paragraph_runs_with_override(meter, core::slice::from_mut(then.as_mut()), inherited, face_from, run_faces);
+                patch_paragraph_runs_with_override(meter, core::slice::from_mut(then.as_mut()), inherited);
                 if let Some(other) = otherwise {
-                    patch_paragraph_runs_with_override(meter, core::slice::from_mut(other.as_mut()), inherited, face_from, run_faces);
+                    patch_paragraph_runs_with_override(meter, core::slice::from_mut(other.as_mut()), inherited);
                 }
             }
             ViewNode::Match { cases, .. } => {
                 for case in meter.each(cases.iter_mut()) {
-                    patch_paragraph_runs_with_override(meter, core::slice::from_mut(case.shows.as_mut()), inherited, face_from, run_faces);
+                    patch_paragraph_runs_with_override(meter, core::slice::from_mut(case.shows.as_mut()), inherited);
                 }
             }
             _ => {}
+        }
+    }
+}
+
+fn recompute_faces_in_nodes(meter: &Meter, fonts: &[(String, Vec<FaceFile>)], nodes: &mut [ViewNode]) {
+    for node in meter.each(nodes.iter_mut()) {
+        match node {
+            ViewNode::Element(el) => {
+                if el.shows_text() && !el.paragraph() {
+                    if let Some(style) = meter.each(&el.face_from).find(|a| a.name.text == words::FONT_STYLE)
+                        && !charge_attribute_clone(meter, style)
+                    {
+                        return;
+                    }
+                    el.face = crate::check::select_face(meter, fonts, el.disabled.as_ref(), &el.face_from, &el.attributes);
+                }
+                recompute_faces_in_nodes(meter, fonts, &mut el.children);
+            }
+            ViewNode::If { then, otherwise, .. } => {
+                recompute_faces_in_nodes(meter, fonts, core::slice::from_mut(then.as_mut()));
+                if let Some(other) = otherwise {
+                    recompute_faces_in_nodes(meter, fonts, core::slice::from_mut(other.as_mut()));
+                }
+            }
+            ViewNode::Match { cases, .. } => {
+                for case in meter.each(cases.iter_mut()) {
+                    recompute_faces_in_nodes(meter, fonts, core::slice::from_mut(case.shows.as_mut()));
+                }
+            }
+            ViewNode::Children { fallback, .. } => {
+                recompute_faces_in_nodes(meter, fonts, fallback);
+            }
+            ViewNode::Use(_) | ViewNode::For(_) => {}
         }
     }
 }
@@ -2460,6 +2550,11 @@ fn charge_element_clone(meter: &Meter, root: &ElementDecl) -> bool {
             return false;
         }
         for attr in meter.each(&el.face_from) {
+            if !charge_attribute_clone(meter, attr) {
+                return false;
+            }
+        }
+        for attr in meter.each(&el.raw_border_widths) {
             if !charge_attribute_clone(meter, attr) {
                 return false;
             }
@@ -3456,6 +3551,9 @@ fn walk_element_fields_mut(meter: &Meter, el: &mut ElementDecl, v: &mut impl Exp
     for attr in meter.each(el.face_from.iter_mut()) {
         v.visit_attribute(attr);
     }
+    for attr in meter.each(el.raw_border_widths.iter_mut()) {
+        v.visit_attribute(attr);
+    }
     if let Some(disabled) = &mut el.disabled {
         v.visit_shown(disabled);
     }
@@ -3856,22 +3954,6 @@ impl<'a> HasSlotFolder<'a> {
         for ov in self.meter.each(used.overrides.iter_mut()) {
             for attr in self.meter.each(ov.attributes.iter_mut()) {
                 self.visit_attribute(attr);
-            }
-            let caller_owns_slant = self.meter.each(&ov.face_from).any(|a| a.name.text == words::FONT_STYLE);
-            for attr in self.meter.each(ov.face_from.iter_mut()) {
-                self.visit_attribute(attr);
-            }
-            if caller_owns_slant
-                && let Some(FaceDecl::Running { slant: Some(slant_attr), .. }) = &mut ov.face
-            {
-                self.visit_attribute(slant_attr);
-            }
-            for (_, run_face, run_caller_slant) in self.meter.each(ov.run_faces.iter_mut()) {
-                if *run_caller_slant
-                    && let FaceDecl::Running { slant: Some(slant_attr), .. } = run_face
-                {
-                    self.visit_attribute(slant_attr);
-                }
             }
             if let Some(press) = &mut ov.press {
                 self.visit_press(press);
@@ -4503,22 +4585,6 @@ impl<'a> Capture<'a> {
     fn rewrite_override(&mut self, ov: &mut UseOverride) {
         for attr in self.meter.each(ov.attributes.iter_mut()) {
             self.visit_attribute(attr);
-        }
-        let caller_owns_slant = self.meter.each(&ov.face_from).any(|a| a.name.text == words::FONT_STYLE);
-        for attr in self.meter.each(ov.face_from.iter_mut()) {
-            self.visit_attribute(attr);
-        }
-        if caller_owns_slant
-            && let Some(FaceDecl::Running { slant: Some(slant_attr), .. }) = &mut ov.face
-        {
-            self.visit_attribute(slant_attr);
-        }
-        for (_, run_face, run_caller_slant) in self.meter.each(ov.run_faces.iter_mut()) {
-            if *run_caller_slant
-                && let FaceDecl::Running { slant: Some(slant_attr), .. } = run_face
-            {
-                self.visit_attribute(slant_attr);
-            }
         }
         if let Some(press) = &mut ov.press {
             self.visit_press(press);
