@@ -997,6 +997,9 @@ impl Found {
                 }
                 self.at(COLON, Place::Mark);
                 self.ty(&resource.is);
+                if resource.retry.is_some() {
+                    self.at(RETRY, Place::Component);
+                }
                 if resource.transient.is_some() {
                     self.at(TRANSIENT, Place::Component);
                 }
@@ -1281,6 +1284,28 @@ impl Found {
                 if let Some(when) = &asked.when {
                     self.at(WHEN, Place::Component);
                     self.value(when);
+                }
+                if let Some(retry) = &asked.retry {
+                    self.at(RETRY, Place::Component);
+                    self.at(EQUALS, Place::Mark);
+                    if let syn::ExprKind::Call { name, arguments } = &retry.policy.kind {
+                        if name.text == BACKOFF {
+                            self.at(BACKOFF, Place::Component);
+                        }
+                        self.at(OPEN, Place::Mark);
+                        if arguments.len() > 1 {
+                            self.at(COMMA, Place::Mark);
+                        }
+                        for argument in arguments {
+                            if argument.name.is_some() {
+                                self.at(EQUALS, Place::Mark);
+                            }
+                            self.value(&argument.value);
+                        }
+                        self.at(CLOSE, Place::Mark);
+                    } else {
+                        self.value(&retry.policy);
+                    }
                 }
                 if asked.transient.is_some() {
                     self.at(TRANSIENT, Place::Component);

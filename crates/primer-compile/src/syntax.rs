@@ -1040,6 +1040,9 @@ pub struct Resource {
     pub place: Option<SideAt>,
     pub name: Name,
     pub is: Type,
+    /// `retry=...` written on its line: read so the checker refuses it
+    /// (`resource.retry`), as a handed-in value is never asked.
+    pub retry: Option<Box<RetryClause>>,
     /// `transient` written last on its line: read so the checker refuses
     /// it (`transient.handed_in`), as a handed-in value is never asked.
     pub transient: Option<Span>,
@@ -1112,13 +1115,25 @@ pub struct Mutation {
     /// `else <action>`: the action run once each time a send fails at
     /// transport.
     pub else_action: Option<ThenAt>,
+    /// `retry=...` written mistakenly on a mutation: read so the checker
+    /// refuses it (`mutation.retry`).
+    pub retry: Option<Box<RetryClause>>,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,
 }
 
+/// `retry=backoff(<attempts>, base=<duration>, max=<duration>)` on a `resource`
+/// (or mistakenly on a `mutation` / handed-in `resource`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetryClause {
+    pub span: Span,
+    /// What follows `retry=`, as written: expected to be `backoff(...)`.
+    pub policy: Expr,
+}
+
 /// `resource <name> = <source>(<arguments>) [when <condition>]
-/// [transient]`, in the root: a read of a source, asked again each time an
-/// argument changes, and only while the condition holds.
+/// [retry=backoff(...)] [transient]`, in the root: a read of a source, asked
+/// again each time an argument changes, and only while the condition holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asked {
     pub span: Span,
@@ -1130,6 +1145,8 @@ pub struct Asked {
     pub call: Expr,
     /// The condition after `when`.
     pub when: Option<Expr>,
+    /// Optional declarative retry policy (`retry=backoff(...)`).
+    pub retry: Option<Box<RetryClause>>,
     /// The word `transient`, last on the line: its answer is kept off the
     /// person's device between launches.
     pub transient: Option<Span>,

@@ -100,7 +100,7 @@ pub use scene::{
 pub use screen_assets::EntryServerDependencies;
 pub use tables::{
     ActionRow, AnswerParts, AnsweredBy, DeriveRow, EnumValueRow, ExternRow, FAILURE_CODES, FeatureRow, FieldRow, Format, FunctionTarget, Goal, Header, Home, MAX_FUNCTION_TARGET_SEGMENT_BYTES, Mode,
-    MutationRow, Place, PlanKind, PreparedRow, RESOURCE_STATES, ReadRow, RefreshRow, RuleKind, RuleRow, SlotRow, Start, Tables, TypeKind, VariantFieldRow, VariantRow, WriteRow,
+    MutationRow, Place, PlanKind, PreparedRow, RESOURCE_STATES, ReadRetry, ReadRow, RefreshRow, RuleKind, RuleRow, SlotRow, Start, Tables, TypeKind, VariantFieldRow, VariantRow, WriteRow,
     stack_holds, text_order,
 };
 pub use value::{Measure, Number, Plain, Value};

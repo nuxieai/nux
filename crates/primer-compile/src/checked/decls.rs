@@ -474,6 +474,8 @@ pub struct ReadDecl {
     /// `transient` is written on it: its answer is kept off the person's
     /// device between launches.
     pub transient: bool,
+    /// Optional declarative retry policy (`retry=backoff(...)`).
+    pub retry: Option<primer_plan::ReadRetry>,
     /// Whether the server makes it ahead of time, by the checker's rule
     /// (`Checker::prepared`).
     pub prepared: bool,

@@ -1361,3 +1361,40 @@ test \"tagged enum assertions\"
         "expected normalized story `is` assertion:\n{story_once}"
     );
 }
+
+#[test]
+fn formats_resource_retry_backoff_canonically_and_idempotently() {
+    let src = "\
+shape Catalog
+  count: number
+
+source fetch(r: string): Catalog  needs server
+
+event client opened()
+
+component App
+  state ok = true
+  state r = \"us\"
+  resource cat = fetch(r)  when  ok  retry = backoff( 3 , max = 5s , base = 500ms )  transient
+  resource backup = fetch(r)  retry=backoff(2,base=250ms,max=2s)
+  resource long_catalog = fetch(r)  when  ok  retry = backoff( 4 , max = 10s , base = 500ms )  transient
+  on opened
+    noop
+  action noop
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains(
+            "  resource cat = fetch(r) when ok retry=backoff(3, base=500ms, max=5s) transient\n"
+        ),
+        "expected canonical single-line resource retry clause:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("  resource backup = fetch(r) retry=backoff(2, base=250ms, max=2s)\n"),
+        "expected canonical spacing inside backoff(...):\n{formatted}"
+    );
+    assert!(
+        formatted.contains("base=500ms, max=10s"),
+        "expected canonical base/max order even when line wraps:\n{formatted}"
+    );
+}

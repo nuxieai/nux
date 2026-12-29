@@ -28,7 +28,7 @@ use crate::known::{FactCall, FactRef, FactRow, ResourceRow, Schedule, TaskRow};
 use crate::load::MACHINE_LEVEL;
 use crate::tables::{
     ActionRow, AnsweredBy, DeriveRow, EnumValueRow, ExternRow, FAILURE_CODES, FeatureRow, FieldRow, Header, Home, Mode, MutationRow,
-    Place, PlanKind, PreparedRow, ReadRow, RefreshRow, RuleKind, RuleRow, SlotRow, Tables, TypeKind, VariantFieldRow, VariantRow, WriteRow,
+    Place, PlanKind, PreparedRow, ReadRetry, ReadRow, RefreshRow, RuleKind, RuleRow, SlotRow, Tables, TypeKind, VariantFieldRow, VariantRow, WriteRow,
 };
 use crate::property::ValueKind;
 use crate::value::Value;
@@ -2117,6 +2117,7 @@ impl Builder {
             position,
             transient: false,
             answer: None,
+            retry: None,
         });
         ReadId(number_of(self.t.reads.len().saturating_sub(1)))
     }
@@ -2167,6 +2168,14 @@ impl Builder {
     pub fn read_transient(&mut self, read: ReadId) -> &mut Builder {
         if let Some(row) = self.t.reads.get_mut(read.index()) {
             row.transient = true;
+        }
+        self
+    }
+
+    /// Declarative backoff retry policy for transient failures on `read`.
+    pub fn read_retry(&mut self, read: ReadId, retry: ReadRetry) -> &mut Builder {
+        if let Some(row) = self.t.reads.get_mut(read.index()) {
+            row.retry = Some(retry);
         }
         self
     }

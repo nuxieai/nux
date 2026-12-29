@@ -85,6 +85,11 @@ the code `shape` (the Rust's `Failure::shape`). -/
 def Failure.shape : Failure :=
   ⟨"shape", "shape", "The answer is not of the type it is read as."⟩
 
+/-- Whether this failure code is eligible for declarative resource retry:
+`offline`, `timeout`, and `error` retry; `refused` and `shape` are terminal. -/
+def Failure.isRetryable (f : Failure) : Bool :=
+  f.code == "offline" || f.code == "timeout" || f.code == "error"
+
 /-- A send into a mutation that has been made: its call's id and extern. -/
 structure Out where
   id : Id
@@ -158,6 +163,9 @@ structure ReadRecord where
   out : Option Id := none
   outFor : Option Value := none
   refresh : Bool := false
+  retryAttempts : Nat := 0
+  retryAt : Option Int := none
+  retryFor : Option Value := none
 
 /-- What a read is, worked out from its facts and its arguments as they
 are. -/
@@ -168,21 +176,33 @@ structure ReadStatus where
 
 namespace ReadRecord
 
+/-- Whether any retry state field is populated. -/
+def hasRetryState (r : ReadRecord) : Bool :=
+  r.retryAttempts > 0 || r.retryAt.isSome || r.retryFor.isSome
+
+/-- Clear all retry state for this read. -/
+def clearRetry (r : ReadRecord) : ReadRecord :=
+  { r with retryAttempts := 0, retryAt := none, retryFor := none }
+
 /-- What it is for its arguments as they are, `none` while its `when` is
 false (then it is none of the three). Current: the latest answer answers
 these arguments and no later failure is for them; a refresh leaves it so.
-Failed: the latest failure is for these arguments and no refresh is owed.
-Pending: a refresh is owed, or there is neither an answer nor a failure
-for these arguments. -/
+Failed: the latest failure is for these arguments and no refresh or retry
+cycle is active. Pending: a refresh is owed, a retry cycle is active for
+these arguments, or there is neither an answer nor a failure for them. -/
 def status (r : ReadRecord) : Option Value → ReadStatus
   | none => {}
   | some args =>
+    let retrying := r.retryAttempts > 0 && r.retryFor == some args
     let failedFor := r.failedFor == some args
     let current := r.answers == some args && !failedFor
-    { pending := r.refresh || (!current && !failedFor), current, failed := failedFor && !r.refresh }
+    { pending := r.refresh || retrying || (!current && !failedFor),
+      current,
+      failed := failedFor && !r.refresh && !retrying }
 
-/-- A refresh: a newer answer is owed, and the ask out is dropped. -/
-def refreshed (r : ReadRecord) : ReadRecord := { r with refresh := true, out := none, outFor := none }
+/-- A refresh: a newer answer is owed, and the ask out and any retry state are dropped. -/
+def refreshed (r : ReadRecord) : ReadRecord :=
+  { r with refresh := true, out := none, outFor := none, retryAttempts := 0, retryAt := none, retryFor := none }
 
 /-- A reply lands for `asked`, the arguments its ask was made with: the one
 place that says what a read holds after a reply. An answer is the answer for
@@ -202,19 +222,19 @@ def dropOut (r : ReadRecord) : ReadRecord := { r with out := none, outFor := non
 /-- Whether it holds nothing, as a record that has not started has it. -/
 def isEmpty (r : ReadRecord) : Bool :=
   r.value.isNone && r.answers.isNone && r.failure.isNone && r.failedFor.isNone && r.out.isNone &&
-    r.outFor.isNone && !r.refresh
+    r.outFor.isNone && !r.refresh && !r.hasRetryState
 
 /-- Whether it holds only what a record that has not started can be made
 with (`nux-machine`'s `as_made`): nothing, or what a held answer leaves, an
 answer with its arguments or a `shape` failure with its arguments; no ask
-out and no refresh owed. -/
+out, no refresh owed, and no retry state. -/
 def asMade (r : ReadRecord) : Bool :=
   let left := match r.value, r.failure with
     | none, none => r.answers.isNone && r.failedFor.isNone
     | some _, none => r.answers.isSome && r.failedFor.isNone
     | none, some f => f.code == Failure.shape.code && r.answers.isNone && r.failedFor.isSome
     | some _, some _ => false
-  left && r.out.isNone && r.outFor.isNone && !r.refresh
+  left && r.out.isNone && r.outFor.isNone && !r.refresh && !r.hasRetryState
 
 end ReadRecord
 

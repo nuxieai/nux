@@ -353,6 +353,8 @@ pub struct StoryExploreReport {
     pub file: String,
     pub explored_branches: usize,
     pub skipped_non_oldest: usize,
+    pub logical_calls: usize,
+    pub attempt_count: usize,
     pub truncated: bool,
     pub truncation_reason: Option<String>,
     pub findings: Vec<ExploreFinding>,
@@ -371,6 +373,8 @@ pub struct ExploreReport {
     pub stories: Vec<StoryExploreReport>,
     pub total_explored_branches: usize,
     pub total_skipped_non_oldest: usize,
+    pub total_logical_calls: usize,
+    pub total_attempt_count: usize,
     pub any_truncated: bool,
     pub findings: Vec<ExploreFinding>,
     pub groups: Vec<ExploreFindingGroup>,
@@ -603,11 +607,13 @@ impl ExploreReport {
                     .map(coverage_gap_json)
                     .collect();
                 format!(
-                    "{{\"test\":{},\"file\":{},\"explored_branches\":{},\"skipped_non_oldest\":{},\"truncated\":{},\"truncation_reason\":{},\"counts\":{},\"coverage_gaps\":[{}],\"findings\":[{}]}}",
+                    "{{\"test\":{},\"file\":{},\"explored_branches\":{},\"skipped_non_oldest\":{},\"logical_calls\":{},\"attempt_count\":{},\"truncated\":{},\"truncation_reason\":{},\"counts\":{},\"coverage_gaps\":[{}],\"findings\":[{}]}}",
                     json_string(&story.test),
                     json_string(&story.file),
                     story.explored_branches,
                     story.skipped_non_oldest,
+                    story.logical_calls,
+                    story.attempt_count,
                     story.truncated,
                     reason,
                     story_counts.json_object(),
@@ -631,9 +637,11 @@ impl ExploreReport {
             .map(coverage_gap_json)
             .collect();
         format!(
-            "{{\"explored_branches\":{},\"skipped_non_oldest\":{},\"truncated\":{},\"counts\":{},\"coverage_gaps\":[{}],\"groups\":[{}],\"stories\":[{}],\"findings\":[{}]}}",
+            "{{\"explored_branches\":{},\"skipped_non_oldest\":{},\"logical_calls\":{},\"attempt_count\":{},\"truncated\":{},\"counts\":{},\"coverage_gaps\":[{}],\"groups\":[{}],\"stories\":[{}],\"findings\":[{}]}}",
             self.total_explored_branches,
             self.total_skipped_non_oldest,
+            self.total_logical_calls,
+            self.total_attempt_count,
             self.any_truncated,
             counts.json_object(),
             all_gaps_json.join(","),
@@ -5253,7 +5261,7 @@ impl<'a> StoryExplorer<'a> {
             Vec::new();
         let mut silent_candidates: Vec<(
             &'static str,
-            String,
+            Vec<String>,
             ExploreCategory,
             ReadScreenState,
         )> = Vec::new();
@@ -5270,6 +5278,51 @@ impl<'a> StoryExplorer<'a> {
             }
             self.observe_tasks(&branch, step_line, &prev_fired);
             let fail_step = format!("{ext_name} fails \"{code_name}\"");
+            let mut fail_steps = vec![fail_step.clone()];
+            let mut last_dispatched = dispatched.clone();
+            let mut branch_times = dispatched_times.clone();
+
+            // For retry-configured resources, walk virtual-clock backoff
+            // deadlines and fail each retry attempt through exhaustion so
+            // silent-failure detection judges true post-exhaustion UI rather
+            // than the intermediate backoff-pending state.
+            if let PendingTarget::Read(rid) = call.target {
+                while branch.ended().is_none() {
+                    let Some(due) = branch
+                        .record()
+                        .and_then(|r| r.reads().get(rid.index()))
+                        .and_then(|rec| rec.retry_at)
+                    else {
+                        break;
+                    };
+                    let now = branch.clock();
+                    let delta_ms = due.0.saturating_sub(now.0);
+                    let Some((step_ms, duration_lit)) = format_clock_delta(delta_ms) else {
+                        break;
+                    };
+                    let prev_retry_fired = snapshot_task_fired(&branch);
+                    if branch.clock_by(&mut branch_times, step_ms).is_err() {
+                        break;
+                    }
+                    self.observe_tasks(&branch, step_line, &prev_retry_fired);
+                    fail_steps.push(format!("clock + {duration_lit}"));
+                    let retry_in_flight = branch
+                        .record()
+                        .and_then(|r| r.reads().get(rid.index()))
+                        .is_some_and(|rec| rec.out.is_some());
+                    if !retry_in_flight {
+                        break;
+                    }
+                    last_dispatched = branch.clone();
+                    let prev_fail_fired = snapshot_task_fired(&branch);
+                    if branch.fail_call(call.ext, code_idx, "", "").is_err() {
+                        break;
+                    }
+                    self.observe_tasks(&branch, step_line, &prev_fail_fired);
+                    fail_steps.push(fail_step.clone());
+                }
+            }
+
             if let Some(Ending::Fault(fault_code)) = branch.ended() {
                 self.record_fault_finding(
                     call,
@@ -5283,17 +5336,17 @@ impl<'a> StoryExplorer<'a> {
                     prefix_lines,
                     branch_path,
                     causal_steps,
-                    &[fail_step],
+                    &fail_steps,
                     fault_code,
                 );
                 continue;
             }
             match call.target {
                 PendingTarget::Mutation(_) => {
-                    if is_silent_transport_failure(dispatched, &branch, call.target) {
+                    if is_silent_transport_failure(&last_dispatched, &branch, call.target) {
                         silent_candidates.push((
                             code_name,
-                            fail_step.clone(),
+                            fail_steps.clone(),
                             ExploreCategory::SilentMutationFailure,
                             ReadScreenState::FallbackVisible,
                         ));
@@ -5304,20 +5357,20 @@ impl<'a> StoryExplorer<'a> {
                     let is_blocking =
                         matches!(screen_state, ReadScreenState::Blocking(_)) || direct_user_refresh;
                     if is_blocking {
-                        if is_silent_transport_failure(dispatched, &branch, call.target) {
+                        if is_silent_transport_failure(&last_dispatched, &branch, call.target) {
                             silent_candidates.push((
                                 code_name,
-                                fail_step.clone(),
+                                fail_steps.clone(),
                                 ExploreCategory::BlockingReadFailure,
                                 screen_state,
                             ));
                         }
                     } else if read_advisory_eligible
-                        && is_silent_transport_failure(dispatched, &branch, call.target)
+                        && is_silent_transport_failure(&last_dispatched, &branch, call.target)
                     {
                         silent_candidates.push((
                             code_name,
-                            fail_step.clone(),
+                            fail_steps.clone(),
                             ExploreCategory::QuietBackgroundRead,
                             screen_state,
                         ));
@@ -5337,7 +5390,7 @@ impl<'a> StoryExplorer<'a> {
         }
         for category in grouped_categories {
             let mut verified: Vec<(&'static str, String, ReadScreenState)> = Vec::new();
-            for &(code_name, ref fail_step, cat, screen_state) in &silent_candidates {
+            for &(code_name, ref fail_steps, cat, screen_state) in &silent_candidates {
                 if cat != category {
                     continue;
                 }
@@ -5346,7 +5399,7 @@ impl<'a> StoryExplorer<'a> {
                     &self.test.settings,
                     &self.person_suffix,
                     prefix_lines,
-                    std::slice::from_ref(fail_step),
+                    fail_steps,
                 );
                 if verify_silent_failure_repro(self.built, &repro, call.target, self.compile_repro) {
                     verified.push((code_name, repro, screen_state));
@@ -5830,7 +5883,24 @@ fn explore_story(
         findings: Vec::new(),
     };
 
-    let mut known_call_ids: BTreeSet<u64> = collect_pending_calls(&driver.session)
+    let initial_calls = collect_pending_calls(&driver.session);
+    let mut logical_calls: usize = 0;
+    let mut attempt_count: usize = 0;
+    for call in &initial_calls {
+        attempt_count = attempt_count.saturating_add(1);
+        let is_retry = match call.target {
+            PendingTarget::Read(rid) => driver
+                .session
+                .record()
+                .and_then(|r| r.reads().get(rid.index()))
+                .is_some_and(|rec| rec.retry_attempts > 0),
+            PendingTarget::Mutation(_) => false,
+        };
+        if !is_retry {
+            logical_calls = logical_calls.saturating_add(1);
+        }
+    }
+    let mut known_call_ids: BTreeSet<u64> = initial_calls
         .into_iter()
         .map(|c| c.id.counter)
         .collect();
@@ -5904,6 +5974,20 @@ fn explore_story(
             .into_iter()
             .filter(|c| known_call_ids.insert(c.id.counter))
             .collect();
+        for call in &new_calls {
+            attempt_count = attempt_count.saturating_add(1);
+            let is_retry = match call.target {
+                PendingTarget::Read(rid) => driver
+                    .session
+                    .record()
+                    .and_then(|r| r.reads().get(rid.index()))
+                    .is_some_and(|rec| rec.retry_attempts > 0),
+                PendingTarget::Mutation(_) => false,
+            };
+            if !is_retry {
+                logical_calls = logical_calls.saturating_add(1);
+            }
+        }
 
         // Track FIFO originating actions across `queue` mutation enqueue and
         // promotion steps so promoted calls retain the action that enqueued them.
@@ -6117,6 +6201,8 @@ fn explore_story(
         file: test.file.clone(),
         explored_branches: explorer.explored_branches,
         skipped_non_oldest: explorer.skipped_non_oldest,
+        logical_calls,
+        attempt_count,
         truncated: explorer.truncated,
         truncation_reason: explorer.truncation_reason,
         findings: explorer.findings,
@@ -6152,6 +6238,12 @@ where
             report.total_skipped_non_oldest = report
                 .total_skipped_non_oldest
                 .saturating_add(story.skipped_non_oldest);
+            report.total_logical_calls = report
+                .total_logical_calls
+                .saturating_add(story.logical_calls);
+            report.total_attempt_count = report
+                .total_attempt_count
+                .saturating_add(story.attempt_count);
             report.any_truncated |= story.truncated;
             report.findings.extend(story.findings.iter().cloned());
             report

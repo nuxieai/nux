@@ -61,6 +61,12 @@ pub(crate) const REFRESHES: &str = "refreshes";
 /// person's device between launches.
 pub(crate) const TRANSIENT: &str = "transient";
 
+/// On a `resource` that asks a source: declarative retry policy (`retry=backoff(...)`).
+pub(crate) const RETRY: &str = "retry";
+
+/// Inside a `resource`'s `retry=` clause: exponential backoff policy.
+pub(crate) const BACKOFF: &str = "backoff";
+
 /// Last on a root `state`, after its value: the value is saved to the
 /// server each time it changes.
 pub(crate) const PERSIST: &str = "persist";
@@ -160,6 +166,8 @@ pub(crate) const WORDS: &[Word] = &[
     word(REFRESHES, Place::Component, "On a `mutation`, names the resources of the root asked again each time an answer lands: `refreshes taken, slots`.", HOST),
     word(RESOURCE, Place::Component, "In the root, `resource taken = check(code=code)` reads a source's newest answer, asked anew on a change; `resource n: number = …` says its type.", HOST),
     word(WHEN, Place::Component, "On a `resource` that asks a source, the condition that must hold for it to ask: `when code != \"\"`.", HOST),
+    word(RETRY, Place::Component, "On a `resource` that asks a source, retries transient failures with backoff: `retry=backoff(3, base=500ms, max=5s)`.", HOST),
+    word(BACKOFF, Place::Component, "In a `resource`'s `retry=` clause, exponential backoff with attempts (1..=10), `base=` (1ms..=60s), and `max=` (base..=5m).", HOST),
     word(TRANSIENT, Place::Component, "Last on a `resource` that asks a source: its answer is not kept on the person's device between launches.", HOST),
     word(ANIMATOR, Place::Component, "The component's one state machine: its `layer`s play side by side, each in one state at a time, moving between them on `to` lines.", CHEER),
     word(PERSIST, Place::Component, "Last on a root `state`: its value is saved to the server each time it changes, and reaches the person's other devices from there.", HOST),

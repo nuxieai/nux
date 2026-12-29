@@ -2896,6 +2896,9 @@ impl<'p> Emit<'p> {
                     if read.transient {
                         self.b.read_transient(id);
                     }
+                    if let Some(retry) = read.retry {
+                        self.b.read_retry(id, retry);
+                    }
                     if let Some(slot) = self.reads.get_mut(index) {
                         *slot = Some(id);
                     }

@@ -1289,7 +1289,7 @@ fn write_explore_stage_json(out: &mut String, stage: &ExploreStage, full: &FullO
         }
         None => {
             out.push_str(
-                ",\"branches_explored\":0,\"explored_branches\":0,\"skipped_calls\":0,\"skipped_non_oldest\":0,\"truncated\":false,\"counts\":{\"error\":0,\"warning\":0,\"info\":0},\"coverage_gaps\":[],\"groups\":[],\"grouped_findings\":[],\"stories\":[],\"findings\":[]}",
+                ",\"branches_explored\":0,\"explored_branches\":0,\"skipped_calls\":0,\"skipped_non_oldest\":0,\"logical_calls\":0,\"attempt_count\":0,\"truncated\":false,\"counts\":{\"error\":0,\"warning\":0,\"info\":0},\"coverage_gaps\":[],\"groups\":[],\"grouped_findings\":[],\"stories\":[],\"findings\":[]}",
             );
         }
     }

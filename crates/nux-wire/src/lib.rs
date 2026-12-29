@@ -324,9 +324,29 @@ use primer_plan::bytes::{FormError, value};
 pub(crate) type Reader<'a> = primer_plan::bytes::Reader<'a, WireError>;
 pub(crate) type Writer = primer_plan::bytes::Writer<WireError>;
 
-/// The format version every encoded thing carries in its header. It moves
-/// whenever the bytes of any kind change.
+/// The format version carried by non-record kinds (`Counts`, `Marks`, `Known`,
+/// `Value`, `Tally`) and legacy `Kind::Record` encodings without retry state.
 pub const WIRE_VERSION: u16 = 7;
+
+/// Legacy `Kind::Record` wire format version (no read retry fields).
+pub const RECORD_WIRE_VERSION_V7: u16 = 7;
+
+/// Extended `Kind::Record` wire format version adding `ReadRecord` retry
+/// state (`retry_attempts`, `retry_at`, `retry_for`).
+pub const RECORD_WIRE_VERSION_V8: u16 = 8;
+
+/// Maximum wire format version permitted when encoding a [`Saved`] record.
+///
+/// Supports staged reader-first rollouts across deployed services:
+/// - [`RecordWireVersion::V7`]: emits v7 bytes and refuses any record whose
+///   reads carry active retry state (preventing silent data loss).
+/// - [`RecordWireVersion::V8`]: emits v7 when all reads have zero retry state
+///   and v8 when any read carries active retry state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordWireVersion {
+    V7,
+    V8,
+}
 
 /// The first four bytes of everything encoded.
 pub const MAGIC: [u8; 4] = *b"PRMW";
@@ -403,6 +423,9 @@ pub enum WireError {
     BadText,
     /// A number whose bits are not a finite number.
     BadNumber { bits: u64 },
+    /// Encoding at `version` cannot represent active read retry state without
+    /// silent data loss.
+    UnsupportedRetryState { version: u16 },
 }
 
 impl fmt::Display for WireError {
@@ -421,6 +444,9 @@ impl fmt::Display for WireError {
             WireError::BadFlag { found } => write!(f, "a yes or no of {found}, not 0 or 1"),
             WireError::BadText => write!(f, "a text that is not UTF-8"),
             WireError::BadNumber { bits } => write!(f, "the bits {bits:#018x} are not a finite number"),
+            WireError::UnsupportedRetryState { version } => {
+                write!(f, "record format version {version} cannot encode active read retry state")
+            }
         }
     }
 }
@@ -446,13 +472,18 @@ impl From<FormError> for WireError {
     }
 }
 
-/// A writer that has written the header for `kind`.
-pub(crate) fn writer(kind: Kind) -> Writer {
+/// A writer that has written the header for `kind` at `version`.
+pub(crate) fn writer_version(kind: Kind, version: u16) -> Writer {
     let mut writer = Writer::new();
     writer.raw(&MAGIC);
     writer.u8(kind.byte());
-    writer.u16(WIRE_VERSION);
+    writer.u16(version);
     writer
+}
+
+/// A writer that has written the header for `kind` at [`WIRE_VERSION`].
+pub(crate) fn writer(kind: Kind) -> Writer {
+    writer_version(kind, WIRE_VERSION)
 }
 
 /// A reader past the header, which must be this form's, of `kind`, at
@@ -485,6 +516,37 @@ fn open(bytes: &[u8], kind: Kind) -> Result<Reader<'_>, WireError> {
     Ok(reader)
 }
 
+/// A reader past the header for `Kind::Record`, accepting both
+/// [`RECORD_WIRE_VERSION_V7`] and [`RECORD_WIRE_VERSION_V8`] and refusing all
+/// other versions fail-closed.
+fn open_record(bytes: &[u8]) -> Result<(Reader<'_>, u16), WireError> {
+    let mut reader = Reader::new(bytes);
+    if bytes.len() < HEADER_LEN {
+        return Err(WireError::Truncated {
+            needed: HEADER_LEN,
+            left: bytes.len(),
+        });
+    }
+    if reader.array::<4>()? != MAGIC {
+        return Err(WireError::NotNux);
+    }
+    let found_kind = reader.u8()?;
+    let version = reader.u16()?;
+    if version != RECORD_WIRE_VERSION_V7 && version != RECORD_WIRE_VERSION_V8 {
+        return Err(WireError::UnknownVersion {
+            found: version,
+            known: RECORD_WIRE_VERSION_V8,
+        });
+    }
+    if found_kind != Kind::Record.byte() {
+        return Err(WireError::WrongKind {
+            found: found_kind,
+            expected: Kind::Record,
+        });
+    }
+    Ok((reader, version))
+}
+
 fn encode(kind: Kind, body: impl FnOnce(&mut Writer) -> Result<(), WireError>) -> Result<Vec<u8>, WireError> {
     let mut writer = writer(kind);
     body(&mut writer)?;
@@ -498,15 +560,41 @@ fn decode<'a, T>(bytes: &'a [u8], kind: Kind, body: impl FnOnce(&mut Reader<'a>)
     Ok(decoded)
 }
 
-/// A record as saved, as bytes.
-pub fn encode_saved(saved: &Saved) -> Result<Vec<u8>, WireError> {
-    encode(Kind::Record, |w| record::write_saved(w, saved))
+/// A record as saved, as bytes, gated by `version`:
+/// - [`RecordWireVersion::V7`] always writes header version `7` and returns
+///   [`WireError::UnsupportedRetryState`] if any read holds active retry state.
+/// - [`RecordWireVersion::V8`] writes header version `7` when all reads have
+///   zero retry state and header version `8` when any read holds active retry
+///   state.
+pub fn encode_saved_version(saved: &Saved, version: RecordWireVersion) -> Result<Vec<u8>, WireError> {
+    let has_retry = saved.reads.iter().any(nux_machine::ReadRecord::has_retry_state);
+    let header_version = match (version, has_retry) {
+        (RecordWireVersion::V7, true) => {
+            return Err(WireError::UnsupportedRetryState {
+                version: RECORD_WIRE_VERSION_V7,
+            });
+        }
+        (RecordWireVersion::V7, false) | (RecordWireVersion::V8, false) => RECORD_WIRE_VERSION_V7,
+        (RecordWireVersion::V8, true) => RECORD_WIRE_VERSION_V8,
+    };
+    let mut writer = writer_version(Kind::Record, header_version);
+    record::write_saved(&mut writer, saved, header_version)?;
+    Ok(writer.finish())
 }
 
-/// A record as saved, from bytes. Load it with `Record::load` before
-/// stepping it.
+/// A record as saved, as bytes (using [`RecordWireVersion::V8`], writing
+/// header version `7` when no read has retry state and `8` when any read does).
+pub fn encode_saved(saved: &Saved) -> Result<Vec<u8>, WireError> {
+    encode_saved_version(saved, RecordWireVersion::V8)
+}
+
+/// A record as saved, from bytes (dual-reading v7 and v8). Load it with
+/// `Record::load` before stepping it.
 pub fn decode_saved(bytes: &[u8]) -> Result<Saved, WireError> {
-    decode(bytes, Kind::Record, record::read_saved)
+    let (mut reader, version) = open_record(bytes)?;
+    let decoded = record::read_saved(&mut reader, version)?;
+    reader.finish()?;
+    Ok(decoded)
 }
 
 /// One person's counts, as bytes.

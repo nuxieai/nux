@@ -2728,22 +2728,61 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 .ok_or_else(Failure::shape),
         };
         let asking = self.record.state.asking.get(read).and_then(|asking| asking.as_ref());
-        // Comparing the ask's arguments with the read's walks them both.
+        // Comparing the ask's arguments with the read's and retry state walks them.
         let size = asking.map_or(0, |(_, measure)| measure.size);
-        if !budget.take_steps(size.saturating_mul(2).saturating_add(1)) {
+        if !budget.take_steps(size.saturating_mul(4).saturating_add(1)) {
             self.end(Ending::Fault(FaultCode::ActionCheck));
             return true;
         }
         let asking = asking.map(|(value, _)| value);
+        let retry_policy = t.reads.get(read).and_then(|row| row.retry);
+        let now = self.now;
         let Some(record) = self.record.state.reads.get_mut(read) else {
             return false;
         };
         record.out = None;
         let asked = record.out_for.take();
-        if asked.is_some() && asked.as_ref() == asking {
-            record.refresh = false;
+        let same_asking = asked.is_some() && asked.as_ref() == asking;
+        match reply {
+            Ok(value) => {
+                if same_asking {
+                    record.refresh = false;
+                }
+                record.clear_retry();
+                record.landed(Ok(value), asked);
+            }
+            Err(failure) => {
+                let prior_attempts = if record.retry_for.as_ref() == asked.as_ref() {
+                    record.retry_attempts
+                } else {
+                    0
+                };
+                let next_retry = retry_policy
+                    .filter(|policy| {
+                        same_asking
+                            && failure.code.is_retryable()
+                            && prior_attempts < policy.max_attempts
+                    })
+                    .and_then(|policy| {
+                        let attempt = prior_attempts.saturating_add(1);
+                        let due = now.after(policy.delay_ms(attempt));
+                        (due > now).then_some((attempt, due))
+                    });
+                if let Some((attempt, due)) = next_retry {
+                    // Schedule backoff retry: preserve `refresh` and any retained
+                    // value without exposing the intermediate failure.
+                    record.retry_attempts = attempt;
+                    record.retry_at = Some(due);
+                    record.retry_for = asked;
+                } else {
+                    if same_asking {
+                        record.refresh = false;
+                    }
+                    record.clear_retry();
+                    record.landed(Err(failure), asked);
+                }
+            }
         }
-        record.landed(reply, asked);
         if let Ok(index) = u32::try_from(read) {
             self.flush_held_exposures(ReadId(index));
         }
@@ -2790,6 +2829,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 continue;
             };
             record.drop_out();
+            record.clear_retry();
             record.refresh = false;
             record.landed(reply, Some(arguments));
             self.flush_held_exposures(answer.read);
@@ -2825,7 +2865,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 continue;
             };
             let size = asking.as_ref().map_or(0, |(_, measure)| measure.size);
-            if !budget.take_steps(size.saturating_mul(4).saturating_add(1)) {
+            if !budget.take_steps(size.saturating_mul(6).saturating_add(1)) {
                 self.end(Ending::Fault(FaultCode::ActionCheck));
                 return true;
             }
@@ -2837,9 +2877,22 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 record.drop_out();
                 self.changed.reads = true;
             }
+            if record.has_retry_state() && record.retry_for != arguments {
+                record.clear_retry();
+                self.changed.reads = true;
+            }
             let Some(arguments) = arguments else {
                 continue;
             };
+            if let Some(retry_at) = record.retry_at {
+                if self.now < retry_at {
+                    continue;
+                }
+                // Backoff deadline reached: clear `retry_at` and allow the next
+                // attempt to dispatch while preserving `retry_attempts` and `retry_for`.
+                record.retry_at = None;
+                self.changed.reads = true;
+            }
             let place = t.externs.get(row.source.index()).map_or(Place::Client, |source| source.place);
             let asks = record.out.is_none()
                 && record.status(Some(&arguments)).pending
@@ -3717,6 +3770,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         }
         for record in &mut self.record.state.reads {
             record.drop_out();
+            record.clear_retry();
         }
         self.record.owed.clear();
         self.record.held_exposures.clear();

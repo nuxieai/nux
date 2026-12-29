@@ -5392,6 +5392,144 @@ test "focus move triggers blur search"
     assert_repro_replays_and_fails_on_expect(focus_blur_pr, &blur_offline.repro_test);
 }
 
+#[test]
+fn wave_c2a_explorer_tracks_logical_calls_vs_retry_attempts_and_walks_retry_exhaustion() {
+    // 1. Retrying resource with reactive post-exhaustion UI: story walks 2 retries
+    //    (3 total attempts for 1 logical call) -> logical_calls == 1, attempt_count == 3,
+    //    and explorer reports zero silent-failure findings because post-exhaustion UI renders error.
+    let handled_pr = r#"
+shape Catalog
+  title: string
+
+source load_catalog(region: string): Catalog  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state region = "us"
+  resource catalog = load_catalog(region) retry=backoff(2, base=500ms, max=5s)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(title=catalog.title, loading=pending(catalog), errored=failed(catalog))
+
+component Home
+  props
+    title: option<string>
+    loading: boolean
+    errored: boolean
+  view
+    column
+      if loading
+        text "Loading..." id="spinner"
+      if errored
+        text "Could not load catalog." id="err"
+      text (title ?? "") id="title"
+"#;
+    let handled_test = r#"
+test "retrying catalog recovers on third attempt"
+  event opened
+  load_catalog fails "offline"
+  clock + 500ms
+  load_catalog fails "timeout"
+  clock + 1s
+  load_catalog answers title="Spring Catalog"
+  expect text "title" == "Spring Catalog"
+"#;
+    let files_handled = [("main.pr", handled_pr), ("main.test.pr", handled_test)];
+    let built_handled = compile_and_assert_passing(&files_handled);
+    let report_handled = explore_folder(&built_handled, &files_handled, ROOT, None, ExploreOptions::default());
+    assert_eq!(report_handled.total_logical_calls, 1, "expected 1 logical call across retries");
+    assert_eq!(report_handled.total_attempt_count, 3, "expected 3 total attempts (initial + 2 retries)");
+    assert_eq!(report_handled.stories[0].logical_calls, 1);
+    assert_eq!(report_handled.stories[0].attempt_count, 3);
+    assert!(
+        report_handled.json_object().contains("\"logical_calls\":1,\"attempt_count\":3"),
+        "expected logical_calls and attempt_count in JSON:\n{}",
+        report_handled.json_object()
+    );
+    assert!(
+        !report_handled
+            .findings
+            .iter()
+            .any(|f| matches!(f.kind, ExploreFindingKind::SilentTransportFailure { .. })),
+        "handled post-exhaustion UI should produce no silent failure findings, got: {:?}",
+        report_handled.findings
+    );
+
+    // 2. Retrying resource with NO post-exhaustion failure UI: explorer walks
+    //    the backoff schedule through exhaustion and emits a verified repro
+    //    containing `clock + 500ms` and `clock + 1s`.
+    let silent_pr = r#"
+shape Catalog
+  title: string
+
+source load_catalog(region: string): Catalog  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state region = "us"
+  resource catalog = load_catalog(region) retry=backoff(2, base=500ms, max=5s)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(title=catalog.title, loading=pending(catalog))
+
+component Home
+  props
+    title: option<string>
+    loading: boolean
+  view
+    column
+      if loading
+        text "Loading..." id="spinner"
+      text (title ?? "Empty") id="title"
+"#;
+    let silent_test = r#"
+test "catalog loads"
+  event opened
+  load_catalog answers title="Spring Catalog"
+  expect text "title" == "Spring Catalog"
+"#;
+    let files_silent = [("main.pr", silent_pr), ("main.test.pr", silent_test)];
+    let built_silent = compile_and_assert_passing(&files_silent);
+    let report_silent = explore_folder(&built_silent, &files_silent, ROOT, None, ExploreOptions::default());
+    assert_eq!(report_silent.total_logical_calls, 1);
+    assert_eq!(report_silent.total_attempt_count, 1);
+    let silent_hit = report_silent
+        .findings
+        .iter()
+        .find(|f| matches!(f.kind, ExploreFindingKind::SilentTransportFailure { .. }))
+        .expect("expected explorer to catch silent failure after retry exhaustion");
+    assert!(silent_hit.repro_verified);
+    assert!(
+        silent_hit.repro_test.contains("clock + 500ms") && silent_hit.repro_test.contains("clock + 1s"),
+        "repro must walk backoff deadlines through exhaustion:\n{}",
+        silent_hit.repro_test
+    );
+}
+
 
 
 

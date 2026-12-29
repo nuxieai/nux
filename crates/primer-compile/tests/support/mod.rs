@@ -607,10 +607,15 @@ impl Walk<'_> {
         if !component.root && !reads.is_empty() {
             self.found.push(format!("{name}: resources that ask a source in a component other than the root"));
         }
-        for ReadDecl { span: _, name: read, source, ty, arguments, when, server: _, transient: _, prepared, count, media_asset: _ } in reads {
+        for ReadDecl { span: _, name: read, source, ty, arguments, when, server: _, transient: _, retry, prepared, count, media_asset: _ } in reads {
             let at = format!("{name} resource {}", read.text);
-            if *count && (*prepared || when.is_some()) {
-                self.found.push(format!("{at}: a count, prepared or with a `when`"));
+            if *count && (*prepared || when.is_some() || retry.is_some()) {
+                self.found.push(format!("{at}: a count, prepared or with a `when`/`retry`"));
+            }
+            if let Some(policy) = retry
+                && !policy.is_valid()
+            {
+                self.found.push(format!("{at}: invalid retry policy {policy:?}"));
             }
             match self.program.externs.get(source.0) {
                 Some(declared) if declared.source && declared.answer.as_ref().is_none_or(|answer| answer == ty) => {}

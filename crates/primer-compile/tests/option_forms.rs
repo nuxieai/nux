@@ -3859,10 +3859,10 @@ component App
 "#;
     let plan = compile(&[("main.pr", src)], "main", &HEADER)
         .unwrap_or_else(|r| panic!("collections runtime failed:\n{r:#?}"));
-    // Wave B1 bumped PRMP to 43 (Builtin::Append + TypeKind::TaggedEnum).
+    // Wave C2a bumped PRMP to 44 (`ReadRow::retry` for declarative resource retries).
     let bytes = encode_plan(plan.tables()).expect("encode plan");
-    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 43);
-    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 43);
+    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 44);
+    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 44);
 
     // Verify `contains(nums, target_val(1))` evaluates `target_val(1)` ONCE into a local (`SetLocal`)
     // before entering `Instr::Filter`.

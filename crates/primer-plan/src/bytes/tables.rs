@@ -9,7 +9,7 @@ use super::{
 };
 use crate::limits::MAX_VALUE_SIZE;
 use crate::tables::{
-    ActionRow, AnsweredBy, DeriveRow, EnumValueRow, ExternRow, FeatureRow, FieldRow, MutationRow, PreparedRow, ReadRow,
+    ActionRow, AnsweredBy, DeriveRow, EnumValueRow, ExternRow, FeatureRow, FieldRow, MutationRow, PreparedRow, ReadRetry, ReadRow,
     RefreshRow, RuleKind, RuleRow, SlotRow, Tables, TypeKind, VariantFieldRow, VariantRow, WriteRow,
 };
 
@@ -690,6 +690,7 @@ fn write_read(w: &mut W, row: &ReadRow) -> Result<(), BytesError> {
         position,
         transient,
         answer,
+        retry,
     } = row;
     write_id(w, *name);
     write_id(w, *source);
@@ -702,6 +703,16 @@ fn write_read(w: &mut W, row: &ReadRow) -> Result<(), BytesError> {
     if let Some(answer) = w.mark(*answer) {
         write_id(w, answer);
     }
+    if let Some(retry) = w.mark(*retry) {
+        let ReadRetry {
+            max_attempts,
+            base_ms,
+            max_ms,
+        } = retry;
+        w.u8(max_attempts);
+        w.i64(base_ms);
+        w.i64(max_ms);
+    }
     Ok(())
 }
 
@@ -713,6 +724,16 @@ fn read_read(r: &mut R<'_>) -> ReadResult<ReadRow> {
     let position = r.u32()?;
     let transient = r.flag()?;
     let answer = read_opt_id(r)?;
+    let retry = r.optional(|r| {
+        let max_attempts = r.u8()?;
+        let base_ms = r.i64()?;
+        let max_ms = r.i64()?;
+        Ok(ReadRetry {
+            max_attempts,
+            base_ms,
+            max_ms,
+        })
+    })?;
     Ok(ReadRow {
         name,
         source,
@@ -721,6 +742,7 @@ fn read_read(r: &mut R<'_>) -> ReadResult<ReadRow> {
         position,
         transient,
         answer,
+        retry,
     })
 }
 

@@ -172,6 +172,7 @@ pub(crate) mod internal {
     pub(crate) use super::component::HOST_EVENT_MARK;
     pub(crate) use super::component::LATEST;
     pub(crate) use super::component::MAX;
+    pub(crate) use super::component::BACKOFF;
     pub(crate) use super::component::MIN;
     pub(crate) use super::component::MINLENGTH;
     pub(crate) use super::component::MUTATION;
@@ -189,6 +190,7 @@ pub(crate) mod internal {
     pub(crate) use super::component::QUEUE;
     pub(crate) use super::component::REFRESHES;
     pub(crate) use super::component::REQUIRED;
+    pub(crate) use super::component::RETRY;
     pub(crate) use super::component::ROUTES;
     pub(crate) use super::component::SLOT;
     pub(crate) use super::component::STATE;

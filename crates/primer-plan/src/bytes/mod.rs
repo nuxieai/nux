@@ -178,7 +178,7 @@
 //! | `externs` | `name`, a string; `params`, a type row; `place`, a case of [place](#place); `answer`, an optional type row; `source`, a yes or no; `by`, a case of [answered by](#answered-by) |
 //! | `mutations` | `name`, a string; `ty`, a type row; `mode`, a case of [mode](#mode); `then`, an optional action row; `then_takes_value`, a yes or no; `else_action`, an optional action row; `else_takes_failure`, a yes or no; `refreshes`, rows |
 //! | `refreshes` | `mutation`, a mutation row; `read`, a read row |
-//! | `reads` | `name`, a string; `source`, an extern row; `arguments`, code; `when`, optional code; `position`, a `u32`; `transient`, a yes or no; `answer`, an optional type row |
+//! | `reads` | `name`, a string; `source`, an extern row; `arguments`, code; `when`, optional code; `position`, a `u32`; `transient`, a yes or no; `answer`, an optional type row; `retry`, an optional of: `max_attempts`, a `u8`, `base_ms`, an `i64`, `max_ms`, an `i64` |
 //! | `prepared` | `read`, a read row |
 //! | `resources` | `name`, a string; `ty`, a type row; `from`, a case of [place](#place); `host_sets`, a yes or no; `holder`, a yes or no |
 //! | `facts` | `name`, a string; `ty`, a type row; `start`, a data pool entry; `holder`, a yes or no; `call`, an optional of: `library`, a string; `function`, a string; `params`, a type row; `arguments`, rows of the data pool |
@@ -555,8 +555,10 @@ pub use write::Writer;
 /// alongside explicit `latest` (`Mode::Newest`, tag 1); version 43 adds
 /// `Builtin::Append` (number 6), `TypeKind::TaggedEnum` (tag 11), and the
 /// `variants` (`VariantRow`) and `variant_fields` (`VariantFieldRow`) tables
-/// for associated-value enums.
-pub const PLAN_FORMAT_VERSION: u16 = 43;
+/// for associated-value enums; version 44 extends `ReadRow` with an optional
+/// `retry` policy (`ReadRetry { max_attempts, base_ms, max_ms }`) for
+/// declarative resource retries (`retry=backoff(...)`).
+pub const PLAN_FORMAT_VERSION: u16 = 44;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";

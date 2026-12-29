@@ -550,6 +550,19 @@ impl<'a> Checker<'a> {
                 self.refuse(root_file, when.span, ids::MEDIA_ASSET_FIXED, message, ids::MEDIA_ASSET_FIXED.remedy());
                 continue;
             }
+            if let Some(retry_clause) = self
+                .components
+                .get(root)
+                .and_then(|info| info.read_syntax.get(index))
+                .and_then(|asked| asked.retry.as_ref())
+            {
+                let message = format!(
+                    "`{resource_name}` is a picture made at publish, so nothing asks it at run time and `{}=` is not allowed",
+                    words::RETRY
+                );
+                self.refuse(root_file, retry_clause.span, ids::MEDIA_ASSET_FIXED, message, ids::MEDIA_ASSET_FIXED.remedy());
+                continue;
+            }
             let call_text = self.format_read_call(root_file, index, &read);
             let before_refusals = self.refusals.len();
             let before_steps = self.media_steps.len();

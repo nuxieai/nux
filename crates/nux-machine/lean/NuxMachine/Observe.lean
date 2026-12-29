@@ -234,12 +234,15 @@ def showReads (spell : Spell) (p : Plan) (r : Record) : String :=
   let one := fun (q : Nat) =>
     let x := (r.reads[q]?).getD {}
     let opt := fun (v : Option Value) => (v.map (showValue spell)).getD "none"
+    let retry := if x.hasRetryState then
+      s!" retry_attempts={x.retryAttempts} retry_at={showMoment x.retryAt} retry_for={opt x.retryFor}"
+    else ""
     showRead p q ++ " value=" ++ opt x.value ++ " answers=" ++ opt x.answers
       ++ " failure=" ++ ((x.failure.map showFailure).getD "none")
       ++ " failed_for=" ++ opt x.failedFor
       ++ " out=" ++ ((x.out.map showId).getD "none")
       ++ " out_for=" ++ opt x.outFor
-      ++ " refresh=" ++ (if x.refresh then "true" else "false")
+      ++ " refresh=" ++ (if x.refresh then "true" else "false") ++ retry
   " reads=[" ++ ", ".intercalate ((List.range p.reads.size).map one) ++ "]"
 
 def showRecord (spell : Spell) (p : Plan) (r : Record) : String :=

@@ -1921,3 +1921,47 @@ component App
     );
 }
 
+#[test]
+fn resource_retry_policy_changes_surface_in_semantic_diff() {
+    let base = r#"
+shape Catalog
+  count: number
+source fetch_catalog(): Catalog  needs server
+component App
+  resource catalog = fetch_catalog()
+"#;
+    let with_retry = r#"
+shape Catalog
+  count: number
+source fetch_catalog(): Catalog  needs server
+component App
+  resource catalog = fetch_catalog() retry=backoff(3, base=500ms, max=5s)
+"#;
+    let changed_retry = r#"
+shape Catalog
+  count: number
+source fetch_catalog(): Catalog  needs server
+component App
+  resource catalog = fetch_catalog() retry=backoff(5, base=500ms, max=10s)
+"#;
+    let a = check_ok(&[("main.pr", base)]);
+    let b = check_ok(&[("main.pr", with_retry)]);
+    let c = check_ok(&[("main.pr", changed_retry)]);
+
+    let d1 = diff_programs(&a, &b);
+    assert!(!d1.is_empty(), "adding retry= must appear in semantic diff");
+    assert!(
+        d1.text().contains("retry: none -> backoff(3,base=500ms,max=5000ms)"),
+        "unexpected diff text:\n{}",
+        d1.text()
+    );
+
+    let d2 = diff_programs(&b, &c);
+    assert!(!d2.is_empty(), "changing retry= parameters must appear in semantic diff");
+    assert!(
+        d2.text().contains("retry: backoff(3,base=500ms,max=5000ms) -> backoff(5,base=500ms,max=10000ms)"),
+        "unexpected diff text:\n{}",
+        d2.text()
+    );
+}
+

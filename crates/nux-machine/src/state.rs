@@ -101,6 +101,16 @@ pub struct ReadRecord {
     /// mutation's `refreshes`, cleared when a reply lands for the
     /// arguments the read has then.
     pub refresh: bool,
+    /// Number of retries already scheduled/attempted for the current
+    /// `(read_id, retry_for)` logical generation (`0` when no retry cycle
+    /// is active; `1..=max_attempts` while a retry is scheduled or in flight).
+    pub retry_attempts: u8,
+    /// Scheduled virtual-clock deadline for the next retry attempt;
+    /// mutually exclusive with `out` (`!(out.is_some() && retry_at.is_some())`).
+    pub retry_at: Option<Moment>,
+    /// Arguments of the active retry generation: `Some(args)` iff
+    /// `retry_attempts > 0`.
+    pub retry_for: Option<Value>,
 }
 
 /// What a read is, worked out from its facts and its arguments as they
@@ -108,38 +118,56 @@ pub struct ReadRecord {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReadStatus {
     /// Its `when` holds, and there is no answer or failure for its
-    /// arguments, or a refresh is owed or out.
+    /// arguments, a refresh is owed or out, or a backoff retry cycle is
+    /// active for those arguments.
     pub pending: bool,
     /// Its `when` holds, and the latest answer answers its arguments and
     /// no later failure is for them. A refresh leaves it so.
     pub current: bool,
     /// Its `when` holds, the latest failure is for its arguments with no
-    /// answer for them since, and no refresh is owed or out.
+    /// answer for them since, and no refresh or retry cycle is active.
     pub failed: bool,
 }
 
 impl ReadRecord {
+    /// Whether any retry state field is populated.
+    pub fn has_retry_state(&self) -> bool {
+        self.retry_attempts > 0 || self.retry_at.is_some() || self.retry_for.is_some()
+    }
+
+    /// Clear all retry state for this read (invalidating the current retry
+    /// generation).
+    pub(crate) fn clear_retry(&mut self) {
+        self.retry_attempts = 0;
+        self.retry_at = None;
+        self.retry_for = None;
+    }
+
     /// What it is for `asking`: its arguments as they are, `None` while
     /// its `when` is false (then it is none of the three).
     pub fn status(&self, asking: Option<&Value>) -> ReadStatus {
         let Some(arguments) = asking else {
             return ReadStatus::default();
         };
+        let retrying = self.retry_attempts > 0 && self.retry_for.as_ref() == Some(arguments);
         let failed_for = self.failed_for.as_ref() == Some(arguments);
         let current = self.answers.as_ref() == Some(arguments) && !failed_for;
         ReadStatus {
-            pending: self.refresh || (!current && !failed_for),
+            pending: self.refresh || retrying || (!current && !failed_for),
             current,
-            failed: failed_for && !self.refresh,
+            failed: failed_for && !self.refresh && !retrying,
         }
     }
 
     /// A refresh: an answer newer than any kept is owed, so the ask out
-    /// is dropped (its reply fails step 1) and the look asks again.
+    /// and any scheduled backoff retry are dropped (an in-flight reply
+    /// fails step 1) and the look asks again immediately with a fresh retry
+    /// budget.
     pub(crate) fn refreshed(&mut self) {
         self.refresh = true;
         self.out = None;
         self.out_for = None;
+        self.clear_retry();
     }
 
     /// A reply lands for `asked`, the arguments its ask was made with: the

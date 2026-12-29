@@ -208,6 +208,7 @@ fn emit_code_line(
 
     // 5. Render canonical single-line form, wrapping long bracketed constructs
     //    (`(...)`, `[...]`) over `options.max_width` deterministically.
+    let tokens = canonicalize_resource_retry_tokens(&tokens, ctx);
     let eq_mode = line_equals_mode(&tokens, ctx);
     let single = render_tokens(&tokens, eq_mode, ctx);
 
@@ -460,6 +461,125 @@ fn try_format_use_line(tokens: &[RawToken]) -> Option<String> {
     out.push_str(" from ");
     out.push_str(&path_tok.text);
     Some(out)
+}
+
+/// Canonicalizes `retry=backoff(<N>, max=<max>, base=<base>)` to
+/// `retry=backoff(<N>, base=<base>, max=<max>)` on `resource` declarations so
+/// named backoff arguments always format in canonical order.
+fn canonicalize_resource_retry_tokens(tokens: &[RawToken], ctx: BlockContext) -> Vec<RawToken> {
+    if ctx != BlockContext::Component
+        || !tokens
+            .first()
+            .is_some_and(|t| t.kind == TokKind::Name && t.text == "resource")
+    {
+        return tokens.to_vec();
+    }
+    let mut depth = 0usize;
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let Some(tok) = tokens.get(idx) else { break };
+        if tok.kind == TokKind::Mark {
+            match tok.text.as_str() {
+                "(" | "[" | "{" => depth = depth.saturating_add(1),
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        // Match top-level `retry = backoff ( ... )`.
+        if depth == 0
+            && tok.kind == TokKind::Name
+            && tok.text == "retry"
+            && tokens
+                .get(idx.saturating_add(1))
+                .is_some_and(|t| t.kind == TokKind::Mark && t.text == "=")
+            && tokens
+                .get(idx.saturating_add(2))
+                .is_some_and(|t| t.kind == TokKind::Name && t.text == "backoff")
+            && tokens
+                .get(idx.saturating_add(3))
+                .is_some_and(|t| t.kind == TokKind::Mark && t.text == "(")
+        {
+            let open_idx = idx.saturating_add(3);
+            let mut inner_depth = 1usize;
+            let mut close_idx = None;
+            for (j, t) in tokens.iter().enumerate().skip(open_idx.saturating_add(1)) {
+                if t.kind == TokKind::Mark {
+                    match t.text.as_str() {
+                        "(" | "[" | "{" => inner_depth = inner_depth.saturating_add(1),
+                        ")" | "]" | "}" => {
+                            inner_depth = inner_depth.saturating_sub(1);
+                            if inner_depth == 0 {
+                                close_idx = Some(j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(close) = close_idx {
+                let inner = tokens.get(open_idx.saturating_add(1)..close).unwrap_or_default();
+                let mut args: Vec<&[RawToken]> = Vec::new();
+                let mut start = 0usize;
+                let mut arg_depth = 0usize;
+                for (k, t) in inner.iter().enumerate() {
+                    if t.kind == TokKind::Mark {
+                        match t.text.as_str() {
+                            "(" | "[" | "{" => arg_depth = arg_depth.saturating_add(1),
+                            ")" | "]" | "}" => arg_depth = arg_depth.saturating_sub(1),
+                            "," if arg_depth == 0 => {
+                                if let Some(slice) = inner.get(start..k)
+                                    && !slice.is_empty()
+                                {
+                                    args.push(slice);
+                                }
+                                start = k.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(tail) = inner.get(start..)
+                    && !tail.is_empty()
+                {
+                    args.push(tail);
+                }
+                if args.len() == 3 {
+                    let is_named = |slice: &[RawToken], name: &str| {
+                        slice
+                            .first()
+                            .is_some_and(|t| t.kind == TokKind::Name && t.text == name)
+                            && slice
+                                .get(1)
+                                .is_some_and(|t| t.kind == TokKind::Mark && t.text == "=")
+                    };
+                    if let (Some(&a0), Some(&a1), Some(&a2)) = (args.first(), args.get(1), args.get(2))
+                        && is_named(a1, "max")
+                        && is_named(a2, "base")
+                    {
+                        let comma = RawToken {
+                            kind: TokKind::Mark,
+                            text: ",".to_owned(),
+                            had_space_before: false,
+                        };
+                        let mut out = Vec::with_capacity(tokens.len());
+                        out.extend_from_slice(tokens.get(..=open_idx).unwrap_or_default());
+                        out.extend_from_slice(a0);
+                        out.push(comma.clone());
+                        out.extend_from_slice(a2);
+                        out.push(comma);
+                        out.extend_from_slice(a1);
+                        out.extend_from_slice(tokens.get(close..).unwrap_or_default());
+                        return out;
+                    }
+                }
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    tokens.to_vec()
 }
 
 /// How top-level (depth-0) `=` tokens on a line should be spaced.

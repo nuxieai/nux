@@ -1671,10 +1671,17 @@ fn emit_derives_and_reads(tables: &Tables, ctx: &mut EmitCtx, out: &mut String) 
                 Some(w) => format!(", when: () => Boolean({})", emit_expr(tables, w, BodyScope::RootExpr, ctx)),
                 None => String::new(),
             };
+            let retry_prop = match read.retry {
+                Some(retry) => format!(
+                    ", retry: {{ maxAttempts: {}, baseMs: {}, maxMs: {} }}",
+                    retry.max_attempts, retry.base_ms, retry.max_ms
+                ),
+                None => String::new(),
+            };
             let res_sym = ctx.use_rt("res");
             let _ = writeln!(
                 out,
-                "  reads[{next_read}] = {res_sym}({{ name: {rn}, source: {sn}, library: {lib_lit}, side: {side_lit}, args: () => ({args_expr}){when_prop}, prepared: host.preparedReads && Object.prototype.hasOwnProperty.call(host.preparedReads, {rn}) ? host.preparedReads[{rn}] : undefined, onAsk: host.onRead }});",
+                "  reads[{next_read}] = {res_sym}({{ name: {rn}, source: {sn}, library: {lib_lit}, side: {side_lit}, args: () => ({args_expr}){when_prop}{retry_prop}, prepared: host.preparedReads && Object.prototype.hasOwnProperty.call(host.preparedReads, {rn}) ? host.preparedReads[{rn}] : undefined, onAsk: host.onRead }});",
                 rn = js_string(rname),
                 sn = js_string(src_name),
             );
