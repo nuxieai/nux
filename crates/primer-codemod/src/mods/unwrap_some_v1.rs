@@ -174,13 +174,16 @@ pub fn unwrap_some_folder(
     let before_checked = check_with_options(&before_handed, opts, root)
         .map_err(|r| UnwrapSomeError::BeforeCompileRefused(Box::new(r)))?;
 
-    // Converge compiler-checked edits across bounded passes so newly exposed
-    // nested optional wrappers (such as `some([some("a"), none])` or
-    // `some(map(xs, x => some(x)))`) are unwrapped in the same migration run.
-    const MAX_CONVERGENCE_PASSES: usize = 8;
+    // Converge compiler-checked edits while wrapper removals make strict
+    // byte-length progress (capped past the compiler's max nesting depth of
+    // 128) so arbitrarily deep valid nested optional collections (such as
+    // `some([some([…])])` or `some(map(xs, x => some(x)))`) converge in a
+    // single migration run.
+    const MAX_CONVERGENCE_PASSES: usize = 256;
     let mut current_files: Vec<(String, String)> = files.to_vec();
     let mut edits_per_file: BTreeMap<usize, usize> = BTreeMap::new();
     let files_scanned = files.iter().filter(|(p, _)| p.ends_with(".pr")).count();
+    let mut prev_total_bytes: usize = current_files.iter().map(|(_, s)| s.len()).sum();
 
     for pass in 0..MAX_CONVERGENCE_PASSES {
         let pass_checked;
@@ -232,9 +235,11 @@ pub fn unwrap_some_folder(
                 *entry = entry.saturating_add(items.len());
             }
         }
-        if !any_changed {
+        let next_total_bytes: usize = current_files.iter().map(|(_, s)| s.len()).sum();
+        if !any_changed || next_total_bytes >= prev_total_bytes {
             break;
         }
+        prev_total_bytes = next_total_bytes;
     }
 
     let mut after_files = current_files;
@@ -595,5 +600,30 @@ component App
         )
         .expect("idempotent second pass");
         assert!(report2.files.is_empty(), "{report2:?}");
+
+        // Deep nesting (10 levels of `option<…[]>`) also converges cleanly in a single run.
+        let mut ty = "option<string>".to_owned();
+        let mut val = "some(\"a\")".to_owned();
+        let mut expected_val = "\"a\"".to_owned();
+        for _ in 0..9 {
+            ty = format!("option<{ty}[]>");
+            val = format!("some([{val}])");
+            expected_val = format!("[{expected_val}]");
+        }
+        let deep_src = format!("component App\n  state deep: {ty} = {val}\n");
+        let deep_report = unwrap_some_folder(
+            &[("main.pr".to_owned(), deep_src)],
+            "main",
+            CheckOptions::default(),
+            true,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("deep nested optional convergence failed: {e}"));
+        assert_eq!(deep_report.files.len(), 1);
+        assert!(
+            deep_report.files[0].after.contains(&format!("state deep: {ty} = {expected_val}")),
+            "{}",
+            deep_report.files[0].after
+        );
     }
 }
