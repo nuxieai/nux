@@ -2697,14 +2697,10 @@ impl<'a> Extractor<'a> {
             }
             ViewNode::Match { arm, cases, .. } => {
                 let reachable = Self::reachable_has_slot_arms(arm, cases.len(), &prop_env.filled_slots, depth.saturating_add(1));
-                if reachable.pruned() {
-                    cases
-                        .iter()
-                        .enumerate()
-                        .any(|(i, c)| reachable.contains(i) && Self::node_survives_slots(&c.shows, prop_env, slot_env, depth.saturating_add(1)))
-                } else {
-                    true
-                }
+                cases
+                    .iter()
+                    .enumerate()
+                    .any(|(i, c)| reachable.contains(i) && Self::node_survives_slots(&c.shows, prop_env, slot_env, depth.saturating_add(1)))
             }
             _ => true,
         }

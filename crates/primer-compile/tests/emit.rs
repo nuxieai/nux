@@ -9717,5 +9717,91 @@ component Home
         }
     }
     assert!(found_eq && found_mix && found_noelse_guarded);
+
+    // Codex R3 regressions:
+    // (1) Unpruned runtime `if n == 0 { children a } else if n == 1 { children b }`
+    //     with both slots omitted drops cleanly so receiver renders fallback.
+    // (2) Dead-branch `has_slot` in `(true ? "no" : (has_slot(a) ? "no" : "yes")) == "yes"`
+    //     does NOT participate in folding equality, so receiver treats the fill as active.
+    let r3_main = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component ReceiverUnpruned
+  slot badge
+  view
+    box id="unpruned-box"
+      text (has_slot(badge) ? "FilledUnpruned" : "FallbackUnpruned")
+
+component FwdUnpruned
+  slot a
+  slot b
+  state n = 0
+  view
+    ReceiverUnpruned
+      slot badge
+        if n == 0
+          children a
+        else if n == 1
+          children b
+
+component ReceiverDeadEq
+  slot badge
+  view
+    box id="deadeq-box"
+      text (has_slot(badge) ? "FilledDeadEq" : "FallbackDeadEq")
+
+component FwdDeadEq
+  slot a
+  view
+    ReceiverDeadEq
+      slot badge
+        if (true ? "no" : (has_slot(a) ? "no" : "yes")) == "yes"
+          text "Never"
+
+component Home
+  view
+    column
+      FwdUnpruned
+      FwdDeadEq
+"##;
+    let r3_test = r##"test "R3 unpruned empty match and dead-branch equality"
+  event started
+  expect text "unpruned-box" == "FallbackUnpruned"
+  expect text "deadeq-box" == "FilledDeadEq"
+"##;
+    let r3_files = [("main.pr", r3_main), ("main.test.pr", r3_test)];
+    let r3_checked = primer_compile::check(&r3_files, "main")
+        .unwrap_or_else(|e| panic!("R3 check failed: {}", e.text(&r3_files)));
+    let r3_host = primer_compile::emit_for_host(&r3_checked, &r3_files, &Header { app: "app", experience: "exp", version: 1 })
+        .unwrap_or_else(|e| panic!("R3 emit failed: {}", e.text(&r3_files)));
+    let mut found_unpruned = false;
+    let mut found_deadeq = false;
+    for step in &r3_host.tests[0].steps {
+        if let primer_compile::Act::ExpectText { element, words } = &step.act {
+            match element.id.as_str() {
+                "unpruned-box" => {
+                    assert!(matches!(&element.on[0].lines[0].words, primer_compile::Words::Written(w) if w == words));
+                    found_unpruned = true;
+                }
+                "deadeq-box" => {
+                    assert!(matches!(&element.on[0].lines[0].words, primer_compile::Words::Written(w) if w == words));
+                    found_deadeq = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(found_unpruned && found_deadeq);
 }
 
