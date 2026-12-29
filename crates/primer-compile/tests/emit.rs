@@ -9577,4 +9577,60 @@ component Home
         !override_diff.is_empty() && override_diff_text.contains("fb_btn"),
         "overriding a slot with text-only content must report removal of the fallback button `fb_btn`:\n{override_diff_text}"
     );
+
+    // 12. Round 3 P2 #3: forwarding empty sibling `children a` + `children b`
+    //     keeps `Card`'s fallback button active until `a` is supplied.
+    let diff_fwd_empty = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Card
+  props
+    on_fb: action
+  slot leading
+  view
+    children leading
+      button id="fwd_fb_btn" press=on_fb
+        text "FallbackTap"
+
+component Wrap
+  props
+    on_fb: action
+  slot a
+  slot b
+  view
+    Card(on_fb=on_fb)
+      slot leading
+        children a
+        children b
+
+component Home
+  state x = 0
+  action inc
+    x = x + 1
+  view
+    Wrap(on_fb=inc)
+"##;
+    let diff_fwd_filled = diff_fwd_empty.replace(
+        "    Wrap(on_fb=inc)\n",
+        "    Wrap(on_fb=inc)\n      slot a\n        text \"FilledA\"\n",
+    );
+    let c_fwd_empty = primer_compile::check(&[("main.pr", diff_fwd_empty)], "main").expect("diff_fwd_empty check");
+    let c_fwd_filled = primer_compile::check(&[("main.pr", &diff_fwd_filled)], "main").expect("diff_fwd_filled check");
+    let fwd_diff = primer_compile::diff::diff_programs(&c_fwd_empty, &c_fwd_filled);
+    let fwd_diff_text = fwd_diff.text();
+    assert!(
+        !fwd_diff.is_empty() && fwd_diff_text.contains("fwd_fb_btn"),
+        "supplying `slot a` through multi-placeholder forwarding must report removal of `fwd_fb_btn`:\n{fwd_diff_text}"
+    );
 }

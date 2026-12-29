@@ -1557,35 +1557,34 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    fn slot_fill_is_active(nodes: &[ViewNode], caller_filled: &BTreeSet<Option<String>>) -> bool {
-        if nodes.is_empty() {
-            return false;
-        }
-        if nodes.len() == 1 {
-            match &nodes[0] {
-                ViewNode::Children { slot, fallback, .. } if fallback.is_empty() => {
-                    return caller_filled.contains(&slot.as_ref().map(|n| n.text.clone()));
-                }
-                ViewNode::If {
-                    condition,
-                    then,
-                    otherwise,
-                    ..
-                } => {
-                    if let Some(val) = Self::eval_has_slot_const(condition, caller_filled) {
-                        return if val {
-                            Self::slot_fill_is_active(core::slice::from_ref(then.as_ref()), caller_filled)
-                        } else {
-                            otherwise.as_ref().is_some_and(|o| {
-                                Self::slot_fill_is_active(core::slice::from_ref(o.as_ref()), caller_filled)
-                            })
-                        };
-                    }
-                }
-                _ => {}
+    fn node_survives_slots(node: &ViewNode, caller_filled: &BTreeSet<Option<String>>) -> bool {
+        match node {
+            ViewNode::Children { slot, fallback, .. } => {
+                caller_filled.contains(&slot.as_ref().map(|n| n.text.clone()))
+                    || Self::slot_fill_is_active(fallback, caller_filled)
+            }
+            ViewNode::If {
+                condition,
+                then,
+                otherwise,
+                ..
+            } => match Self::eval_has_slot_const(condition, caller_filled) {
+                Some(true) => Self::node_survives_slots(then, caller_filled),
+                Some(false) => otherwise
+                    .as_ref()
+                    .is_some_and(|o| Self::node_survives_slots(o, caller_filled)),
+                None => true,
+            },
+            ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::Match { .. } | ViewNode::For(_) => {
+                true
             }
         }
-        true
+    }
+
+    fn slot_fill_is_active(nodes: &[ViewNode], caller_filled: &BTreeSet<Option<String>>) -> bool {
+        nodes
+            .iter()
+            .any(|node| Self::node_survives_slots(node, caller_filled))
     }
 
     #[allow(clippy::too_many_arguments)]

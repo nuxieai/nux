@@ -109,25 +109,73 @@ struct ButtonSlotReq {
     sources: Vec<crate::emit::semantics::SlotNameSource>,
 }
 
-fn extract_has_slot_guard(expr: &crate::checked::Expr) -> Option<(Option<String>, bool)> {
+enum SlotFillPresence {
+    AlwaysPresent,
+    IfAnySlot(Vec<Option<String>>),
+}
+
+fn extract_has_slot_guards(
+    meter: &Meter,
+    expr: &crate::checked::Expr,
+    want: bool,
+    out: &mut Vec<(Option<String>, bool)>,
+) {
+    if !meter.charge(1) {
+        return;
+    }
     match &expr.kind {
-        crate::checked::ExprKind::Call(crate::checked::Call::HasSlot(slot)) => Some((slot.clone(), true)),
-        crate::checked::ExprKind::Not(operand) => {
-            extract_has_slot_guard(operand).map(|(slot, expect)| (slot, !expect))
+        crate::checked::ExprKind::Call(crate::checked::Call::HasSlot(slot)) => {
+            out.push((slot.clone(), want));
         }
-        _ => None,
+        crate::checked::ExprKind::Not(operand) => {
+            extract_has_slot_guards(meter, operand, !want, out);
+        }
+        crate::checked::ExprKind::Binary {
+            operator: syn::Operator::And,
+            left,
+            right,
+        } if want => {
+            extract_has_slot_guards(meter, left, true, out);
+            extract_has_slot_guards(meter, right, true, out);
+        }
+        crate::checked::ExprKind::Binary {
+            operator: syn::Operator::Or,
+            left,
+            right,
+        } if !want => {
+            extract_has_slot_guards(meter, left, false, out);
+            extract_has_slot_guards(meter, right, false, out);
+        }
+        _ => {}
     }
 }
 
-fn bare_forwarded_slot(nodes: &[ViewNode]) -> Option<Option<String>> {
-    if nodes.len() == 1
-        && let Some(ViewNode::Children { slot, fallback, .. }) = nodes.first()
-        && fallback.is_empty()
-    {
-        Some(slot.as_ref().map(|n| n.text.clone()))
-    } else {
-        None
+fn attach_receiver_fallback(
+    meter: &Meter,
+    sources: Vec<crate::emit::semantics::SlotNameSource>,
+    receiver_fb: &[crate::emit::semantics::SlotNameSource],
+    depth: usize,
+) -> Vec<crate::emit::semantics::SlotNameSource> {
+    use crate::emit::semantics::SlotNameSource;
+    if receiver_fb.is_empty() || depth > 16 || meter.out() {
+        return sources;
     }
+    let mut out = Vec::new();
+    for src in meter.each(sources) {
+        match src {
+            SlotNameSource::Own => out.push(SlotNameSource::Own),
+            SlotNameSource::Slot { slot, fallback } => {
+                let next_fb = if fallback.is_empty() {
+                    meter.charge(receiver_fb.len());
+                    receiver_fb.to_vec()
+                } else {
+                    attach_receiver_fallback(meter, fallback, receiver_fb, depth.saturating_add(1))
+                };
+                out.push(SlotNameSource::Slot { slot, fallback: next_fb });
+            }
+        }
+    }
+    out
 }
 
 impl<'a> Checker<'a> {
@@ -1190,7 +1238,7 @@ impl<'a> Checker<'a> {
                         };
                         let substituted = self.substitute_name_sources(&req.sources, used, &renders, 0);
                         let has_own = self.meter.each(&substituted).any(|s| matches!(s, crate::emit::semantics::SlotNameSource::Own));
-                        if !has_own && !substituted.is_empty() {
+                        if !has_own && (!substituted.is_empty() || !new_guards.is_empty()) {
                             propagated.push(ButtonSlotReq { guards: new_guards, sources: substituted });
                         }
                     }
@@ -1225,10 +1273,56 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn slot_fill_presence(&self, nodes: &[ViewNode]) -> SlotFillPresence {
+        let mut slots = Vec::new();
+        if self.collect_slot_fill_presence(nodes, &mut slots) {
+            SlotFillPresence::AlwaysPresent
+        } else {
+            SlotFillPresence::IfAnySlot(slots)
+        }
+    }
+
+    /// Returns `true` if `nodes` unconditionally produces at least one node,
+    /// otherwise collects every caller slot whose presence can make `nodes`
+    /// non-empty into `slots`.
+    fn collect_slot_fill_presence(&self, nodes: &[ViewNode], slots: &mut Vec<Option<String>>) -> bool {
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Children { slot, fallback, .. } => {
+                    let key = slot.as_ref().map(|n| n.text.clone());
+                    if !self.meter.each(slots.iter()).any(|s| s == &key) {
+                        slots.push(key);
+                    }
+                    if self.collect_slot_fill_presence(fallback, slots) {
+                        return true;
+                    }
+                }
+                ViewNode::If { condition, then: _, otherwise, .. } => {
+                    let mut then_guards = Vec::new();
+                    extract_has_slot_guards(self.meter, condition, true, &mut then_guards);
+                    let guarded_positive = self.meter.each(&then_guards).any(|(_, expect)| *expect);
+                    if otherwise.is_none() && guarded_positive {
+                        for (g_slot, expect) in self.meter.each(then_guards) {
+                            if expect && !self.meter.each(slots.iter()).any(|s| s == &g_slot) {
+                                slots.push(g_slot);
+                            }
+                        }
+                    } else {
+                        return true;
+                    }
+                }
+                ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::Match { .. } | ViewNode::For(_) => {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Evaluates `inner_guards` against `used`, returning `None` if any guard
     /// is statically falsified (meaning the guarded button is dead code at
-    /// `used`), or `Some(combined_guards)` with any bare-forwarded guards
-    /// translated to the caller's slots.
+    /// `used`), or `Some(combined_guards)` with any conditionally forwarded
+    /// guards translated to the caller's slots.
     fn translate_button_guards(
         &self,
         outer_guards: &[(Option<String>, bool)],
@@ -1244,26 +1338,62 @@ impl<'a> Checker<'a> {
                         return None;
                     }
                 }
-                Some(nodes) => {
-                    if let Some(outer_slot) = bare_forwarded_slot(nodes) {
-                        let conflict = self
-                            .meter
-                            .each(&combined)
-                            .any(|(existing_slot, existing_expect)| existing_slot == &outer_slot && existing_expect != expect);
-                        if conflict {
+                Some(nodes) => match self.slot_fill_presence(nodes) {
+                    SlotFillPresence::AlwaysPresent => {
+                        if !*expect {
                             return None;
                         }
-                        if !self
-                            .meter
-                            .each(&combined)
-                            .any(|(existing_slot, existing_expect)| existing_slot == &outer_slot && existing_expect == expect)
-                        {
-                            combined.push((outer_slot, *expect));
-                        }
-                    } else if !*expect {
-                        return None;
                     }
-                }
+                    SlotFillPresence::IfAnySlot(outer_slots) => {
+                        if outer_slots.is_empty() {
+                            if *expect {
+                                return None;
+                            }
+                        } else if !*expect {
+                            for outer_slot in self.meter.each(outer_slots) {
+                                let conflict = self
+                                    .meter
+                                    .each(&combined)
+                                    .any(|(existing_slot, existing_expect)| existing_slot == &outer_slot && *existing_expect);
+                                if conflict {
+                                    return None;
+                                }
+                                if !self
+                                    .meter
+                                    .each(&combined)
+                                    .any(|(existing_slot, existing_expect)| existing_slot == &outer_slot && !*existing_expect)
+                                {
+                                    combined.push((outer_slot, false));
+                                }
+                            }
+                        } else if outer_slots.len() == 1 {
+                            let outer_slot = outer_slots.into_iter().next().unwrap(); // unmetered: len == 1
+                            let conflict = self
+                                .meter
+                                .each(&combined)
+                                .any(|(existing_slot, existing_expect)| existing_slot == &outer_slot && !*existing_expect);
+                            if conflict {
+                                return None;
+                            }
+                            if !self
+                                .meter
+                                .each(&combined)
+                                .any(|(existing_slot, existing_expect)| existing_slot == &outer_slot && *existing_expect)
+                            {
+                                combined.push((outer_slot, true));
+                            }
+                        } else {
+                            let all_known_absent = self.meter.each(&outer_slots).all(|outer_slot| {
+                                self.meter
+                                    .each(&combined)
+                                    .any(|(existing_slot, existing_expect)| existing_slot == outer_slot && !*existing_expect)
+                            });
+                            if all_known_absent {
+                                return None;
+                            }
+                        }
+                    }
+                },
             }
         }
         Some(combined)
@@ -1297,24 +1427,27 @@ impl<'a> Checker<'a> {
                         }
                     }
                     Some(nodes) => {
-                        if let Some(outer_slot) = bare_forwarded_slot(nodes) {
-                            // Bare forwarding drops empty fills at lowering time, so
-                            // the receiver's fallback still applies when `outer_slot`
-                            // is omitted.
-                            let sub_fb = self.substitute_name_sources(fallback, used, renders, depth.saturating_add(1));
-                            let item = SlotNameSource::Slot { slot: outer_slot, fallback: sub_fb };
+                        let extracted = crate::emit::semantics::extract_name_sources(self.meter, nodes, renders);
+                        let items = match self.slot_fill_presence(nodes) {
+                            SlotFillPresence::AlwaysPresent => extracted,
+                            SlotFillPresence::IfAnySlot(_) => {
+                                // When the forwarded fragment resolves to zero nodes,
+                                // lowering drops the empty fill and renders the
+                                // receiver's own fallback.
+                                let sub_fb = self.substitute_name_sources(fallback, used, renders, depth.saturating_add(1));
+                                if extracted.is_empty() {
+                                    sub_fb
+                                } else {
+                                    attach_receiver_fallback(self.meter, extracted, &sub_fb, 0)
+                                }
+                            }
+                        };
+                        for item in self.meter.each(items) {
+                            if matches!(item, SlotNameSource::Own) {
+                                return vec![SlotNameSource::Own];
+                            }
                             if !self.meter.each(&out).any(|e| *e == item) {
                                 out.push(item);
-                            }
-                        } else {
-                            let extracted = crate::emit::semantics::extract_name_sources(self.meter, nodes, renders);
-                            for item in self.meter.each(extracted) {
-                                if matches!(item, SlotNameSource::Own) {
-                                    return vec![SlotNameSource::Own];
-                                }
-                                if !self.meter.each(&out).any(|e| *e == item) {
-                                    out.push(item);
-                                }
                             }
                         }
                     }
@@ -1342,20 +1475,18 @@ impl<'a> Checker<'a> {
                     self.scan_button_children(&el.children, renders, guards, direct, uses);
                 }
                 ViewNode::If { condition, then, otherwise, .. } => {
-                    if let Some((slot, expect)) = extract_has_slot_guard(condition) {
-                        guards.push((slot.clone(), expect));
-                        self.scan_button_children(core::slice::from_ref(then.as_ref()), renders, guards, direct, uses);
-                        guards.pop();
-                        if let Some(otherwise) = otherwise {
-                            guards.push((slot, !expect));
-                            self.scan_button_children(core::slice::from_ref(otherwise.as_ref()), renders, guards, direct, uses);
-                            guards.pop();
-                        }
-                    } else {
-                        self.scan_button_children(core::slice::from_ref(then.as_ref()), renders, guards, direct, uses);
-                        if let Some(otherwise) = otherwise {
-                            self.scan_button_children(core::slice::from_ref(otherwise.as_ref()), renders, guards, direct, uses);
-                        }
+                    let mut then_added = Vec::new();
+                    extract_has_slot_guards(self.meter, condition, true, &mut then_added);
+                    let base_len = guards.len();
+                    guards.extend(self.meter.each(then_added));
+                    self.scan_button_children(core::slice::from_ref(then.as_ref()), renders, guards, direct, uses);
+                    guards.truncate(base_len);
+                    if let Some(otherwise) = otherwise {
+                        let mut else_added = Vec::new();
+                        extract_has_slot_guards(self.meter, condition, false, &mut else_added);
+                        guards.extend(self.meter.each(else_added));
+                        self.scan_button_children(core::slice::from_ref(otherwise.as_ref()), renders, guards, direct, uses);
+                        guards.truncate(base_len);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
@@ -1383,8 +1514,11 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                ViewNode::Children { fallback, .. } => {
+                ViewNode::Children { slot, fallback, .. } => {
+                    // Fallback children only render when `slot` is absent.
+                    guards.push((slot.as_ref().map(|n| n.text.clone()), false));
                     self.scan_button_children(fallback, renders, guards, direct, uses);
+                    guards.pop();
                 }
             }
         }
@@ -1523,7 +1657,10 @@ impl<'a> Checker<'a> {
         };
         if let Some(reqs) = needs_name.get(used.component.0) {
             for req in self.meter.each(reqs) {
-                if self.translate_button_guards(&[], &req.guards, used).is_none() {
+                let Some(remaining_guards) = self.translate_button_guards(&[], &req.guards, used) else {
+                    continue;
+                };
+                if !remaining_guards.is_empty() {
                     continue;
                 }
                 let substituted = self.substitute_name_sources(&req.sources, used, &renders, 0);

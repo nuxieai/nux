@@ -2143,6 +2143,150 @@ component Home
     Outer"#,
     );
     refused_nth(&xfer_forward_enhanced, "transferable.slot", "Inner", 1);
+
+    // 16. Round 3 P2 #1: conditional forwarded fill (`if has_slot(a) { children a }`)
+    //     does NOT suppress negative `if not has_slot(caption)` button check when `a` is omitted.
+    let cond_fwd_unnamed = shell(
+        r#"component Inner
+  props
+    go: action
+  slot caption
+  slot alt
+  view
+    if not has_slot(caption)
+      button press=go
+        children alt
+
+component Wrap
+  props
+    go: action
+  slot a
+  view
+    Inner(go=go)
+      slot caption
+        if has_slot(a)
+          children a
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    Wrap(go=noop)"#,
+    );
+    refused(&cond_fwd_unnamed, "button.unnamed", "Wrap(go=noop)");
+
+    let cond_fwd_filled_ok = shell(
+        r#"component Inner
+  props
+    go: action
+  slot caption
+  slot alt
+  view
+    if not has_slot(caption)
+      button press=go
+        children alt
+
+component Wrap
+  props
+    go: action
+  slot a
+  view
+    Inner(go=go)
+      slot caption
+        if has_slot(a)
+          children a
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    Wrap(go=noop)
+      slot a
+        text "Filled""#,
+    );
+    clean(&[("main.pr", &cond_fwd_filled_ok)]);
+
+    // 17. Round 3 P2 #2: nested empty forwarding `children a { children b }`
+    //     preserves receiver's `text "Buy"` fallback when both `a` and `b` are omitted.
+    let nested_fwd_preserves_fb = shell(
+        r#"component Inner
+  props
+    go: action
+  slot caption
+  view
+    button press=go
+      children caption
+        text "Buy"
+
+component Wrap
+  props
+    go: action
+  slot a
+  slot b
+  view
+    Inner(go=go)
+      slot caption
+        children a
+          children b
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    Wrap(go=noop)"#,
+    );
+    clean(&[("main.pr", &nested_fwd_preserves_fb)]);
+
+    // 18. Round 3 P2 #4: button inside `children alt` fallback is skipped when caller supplies `alt`.
+    let button_in_overridden_fb_ok = shell(
+        r#"component Card
+  props
+    go: action
+  slot alt
+  slot caption
+  slot backup
+  view
+    children alt
+      button press=go
+        children caption
+          children backup
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    Card(go=noop)
+      slot alt
+        text "Replaced""#,
+    );
+    clean(&[("main.pr", &button_in_overridden_fb_ok)]);
+
+    // 19. Round 3 P2 #5: compound `if has_slot(caption) and enabled` skips button when `caption` omitted.
+    let compound_has_slot_guard_ok = shell(
+        r#"component Card
+  props
+    go: action
+    enabled: boolean = true
+  slot caption
+  slot backup
+  view
+    if has_slot(caption) and enabled
+      button press=go
+        children caption
+          children backup
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    Card(go=noop)"#,
+    );
+    clean(&[("main.pr", &compound_has_slot_guard_ok)]);
 }
 
 
