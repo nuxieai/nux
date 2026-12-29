@@ -9423,3 +9423,138 @@ component Home
         .expect("ExpectText wrap_box");
     assert_eq!(wrap_step.on[0].lines.len(), 1, "overridden CardFallback must be excluded: {:?}", wrap_step.on[0].lines);
 }
+
+#[test]
+fn has_slot_folding_emit_forwarding_matched_and_tests() {
+    // 1. `has_slot()` & `has_slot(name)` across `if`, `else if`, `not`, `and`, `or`,
+    //    `state`, `derive`, `action`, dynamic `text`, `Shown::Chosen` style,
+    //    view `match` (`case some(v)`) across sibling specializations,
+    //    forwarded slots, unplaced artboard component, and `.test.pr` assertions.
+    let main_src = r##"routes nav
+  home "/"
+
+event client started()
+send track(tag: string)  needs client
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action log_tag(tag: string)
+    track(tag)
+  view
+    for e in stack(nav) key=e.id
+      Home(on_tag=log_tag)
+
+component Card
+  props
+    on_tag: action(string)
+    note: option<string> = none
+  slot
+  slot badge
+  slot footer
+  derive has_any = has_slot() or has_slot(badge)
+  state initially_badged = has_slot(badge)
+  action fire_tag
+    if has_slot(badge) and not has_slot(footer)
+      on_tag("badge-only")
+    else
+      on_tag("other")
+  view
+    column background-color=(has_slot(badge) ? "#111111" : "#ffffff")
+      if has_slot(badge)
+        box id="badge-wrap"
+          children badge
+      else if has_slot(footer)
+        box id="footer-only-wrap"
+          children footer
+      else
+        box id="bare-wrap"
+          text "Bare"
+      match has_slot(badge) ? note : none
+        case some(v)
+          text v id="note-text"
+        case none
+          text "NoNote" id="no-note"
+      button id="status-btn" press=fire_tag
+        text (has_slot(badge) ? "WithBadge" : "NoBadge")
+      if has_slot()
+        children
+
+component Forwarder
+  props
+    on_tag: action(string)
+  slot a
+  view
+    column
+      Card(on_tag=on_tag)
+        slot badge
+          children a
+
+component UnusedArtboard
+  slot badge
+  view
+    column
+      if has_slot(badge)
+        children badge
+      else
+        text "ArtboardDefault"
+
+component Home
+  props
+    on_tag: action(string)
+  view
+    column
+      Card(on_tag=on_tag, note="HelloNote") id="c1"
+        slot badge
+          text "Pro"
+        text "Body"
+      Card(on_tag=on_tag, note="HiddenNote") id="c2"
+        slot footer
+          text "Foot"
+      Card(on_tag=on_tag) id="c3"
+      Forwarder(on_tag=on_tag) id="f_empty"
+      Forwarder(on_tag=on_tag) id="f_filled"
+        slot a
+          text "FwdBadge"
+"##;
+    let test_src = r##"test "has_slot folds views, text, and forwarded slots"
+  event started
+  expect has "badge-wrap" in "c1"
+  expect missing "bare-wrap" in "c1"
+  expect text "status-btn" in "c1" == "WithBadge"
+  expect has "note-text" in "c1"
+  expect has "footer-only-wrap" in "c2"
+  expect missing "badge-wrap" in "c2"
+  expect text "status-btn" in "c2" == "NoBadge"
+  expect has "no-note" in "c2"
+  expect has "bare-wrap" in "c3"
+  expect text "status-btn" in "c3" == "NoBadge"
+  expect missing "badge-wrap" in "f_empty"
+  expect has "badge-wrap" in "f_filled"
+"##;
+    let files = [("main.pr", main_src), ("main.test.pr", test_src)];
+    let checked = primer_compile::check(&files, "main").unwrap_or_else(|e| panic!("check failed: {}", e.text(&files)));
+    let for_host = primer_compile::emit_for_host(&checked, &files, &Header { app: "app", experience: "exp", version: 1 })
+        .unwrap_or_else(|e| panic!("emit_for_host failed: {}", e.text(&files)));
+
+    // Every `ExpectText` on `status-btn` should resolve its folded static text (`Words::Written`),
+    // NOT fail with a missing dynamic object.
+    let mut written_texts = Vec::new();
+    for step in &for_host.tests[0].steps {
+        if let primer_compile::Act::ExpectText { element, words } = &step.act {
+            assert_eq!(element.on.len(), 1, "expected 1 resolved element for {words}: {:?}", element.on);
+            assert_eq!(element.on[0].lines.len(), 1, "expected 1 folded text line for {words}: {:?}", element.on[0].lines);
+            match &element.on[0].lines[0].words {
+                primer_compile::Words::Written(w) => {
+                    assert_eq!(w, words);
+                    written_texts.push(w.clone());
+                }
+                other => panic!("expected Words::Written({words:?}), got {other:?}"),
+            }
+        }
+    }
+    assert_eq!(written_texts, vec!["WithBadge", "NoBadge", "NoBadge"]);
+}
+

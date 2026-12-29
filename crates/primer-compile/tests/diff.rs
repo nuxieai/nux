@@ -2183,3 +2183,94 @@ component Home
     );
 }
 
+#[test]
+fn diff_folds_has_slot_in_views_actions_and_dead_branches() {
+    let base = r#"routes nav
+  home "/"
+
+event client started()
+send ping_a()  needs client
+send ping_b()  needs client
+send ping_c()  needs client
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action do_a
+    ping_a()
+  action do_b
+    ping_b()
+  action do_c
+    ping_c()
+  view
+    for e in stack(nav) key=e.id
+      Home(a=do_a, b=do_b, c=do_c)
+
+component Card
+  props
+    a: action
+    b: action
+    c: action
+  slot badge
+  slot footer
+  action go
+    if has_slot(badge)
+      a()
+    else
+      b()
+  view
+    column
+      if has_slot(badge)
+        button id="act-badge" press=go
+          text "Badged"
+      else if has_slot(footer)
+        button id="act-footer" press=go
+          text "Footer"
+      else
+        button id="act-plain" press=go
+          text "Plain"
+
+component Home
+  props
+    a: action
+    b: action
+    c: action
+  view
+    Card(a=a, b=b, c=c)
+"#;
+
+    // 1. Adding `slot badge` changes active view & action sends (`ping_b` -> `ping_a`).
+    let with_badge = base.replace(
+        "component Home\n  props\n    a: action\n    b: action\n    c: action\n  view\n    Card(a=a, b=b, c=c)\n",
+        "component Home\n  props\n    a: action\n    b: action\n    c: action\n  view\n    Card(a=a, b=b, c=c)\n      slot badge\n        text \"Pro\"\n",
+    );
+    let c_base = check_ok(&[("main.pr", base)]);
+    let c_badge = check_ok(&[("main.pr", &with_badge)]);
+    assert!(
+        !diff_programs(&c_base, &c_badge).is_empty(),
+        "supplying `slot badge` to a component using `has_slot(badge)` must surface in semantic diff"
+    );
+
+    // 2. Editing a DEAD `if has_slot(badge)` action branch when `slot badge` is NOT supplied
+    //    must NOT produce a spurious semantic diff!
+    let edit_dead_branch = base.replace("      a()\n", "      c()\n");
+    let c_dead = check_ok(&[("main.pr", &edit_dead_branch)]);
+    assert!(
+        diff_programs(&c_base, &c_dead).is_empty(),
+        "editing dead `if has_slot(badge)` branch when `slot badge` is omitted should produce empty diff, got: {:?}",
+        diff_programs(&c_base, &c_dead)
+    );
+
+    // 3. Editing the LIVE `if has_slot(badge)` action branch when `slot badge` IS supplied
+    //    MUST surface in semantic diff.
+    let edit_live_branch = with_badge.replace("      a()\n", "      c()\n");
+    let c_live = check_ok(&[("main.pr", &edit_live_branch)]);
+    assert!(
+        !diff_programs(&c_badge, &c_live).is_empty(),
+        "editing live `if has_slot(badge)` branch when `slot badge` is supplied must surface in semantic diff"
+    );
+}
+
+

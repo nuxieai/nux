@@ -176,7 +176,7 @@ fn walk<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
                 .for_each(|field| walk(field, out));
         }
         ExprKind::Call(
-            Call::Env(_) | Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_),
+            Call::Env(_) | Call::HasSlot(_) | Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_),
         ) => {}
         ExprKind::Call(
             Call::Since(of)

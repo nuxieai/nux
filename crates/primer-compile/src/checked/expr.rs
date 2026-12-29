@@ -419,7 +419,8 @@ impl Expr {
                 | Call::ReadFailed(_)
                 | Call::ReadFailure(_)
                 | Call::Current(_)
-                | Call::Env(_) => {}
+                | Call::Env(_)
+                | Call::HasSlot(_) => {}
             },
         }
     }
@@ -524,6 +525,9 @@ pub enum Call {
     Router(RouterCall),
     /// `env(width)`, `env(height)`, `env(locale)`, `env(platform)`.
     Env(EnvField),
+    /// `has_slot()` / `has_slot(<name>)`: compile-time boolean folded during
+    /// call-site slot specialization (`emit/slots.rs`).
+    HasSlot(Option<String>),
     /// `length(xs)` (`profile = "app"`): list length via `Builtin::Length`.
     BuiltinLength(Box<Expr>),
     /// `abs(x)` (`profile = "app"`): numeric absolute value via `Builtin::Abs`.

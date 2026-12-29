@@ -1763,4 +1763,68 @@ component App
     refused(&guarded_deep_fwd_stack, "for.in_stack", "for item");
 }
 
+#[test]
+fn has_slot_refusals_and_concrete_checks() {
+    let shell = |body: &str| {
+        format!(
+            "routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  on started\n    begin\n  action begin\n    nav = push(nav, path(\"home\"))\n  view\n    for e in stack(nav) key=e.id\n      Home\n\n{body}\n"
+        )
+    };
+
+    // 1. `has_slot()` on component without unnamed default `slot` -> view.slot_unknown
+    let unknown_default = shell("component Card\n  slot lead\n  view\n    if has_slot()\n      text \"Bad\"\n    else\n      children lead\ncomponent Home\n  view\n    Card");
+    refused(&unknown_default, "view.slot_unknown", "has_slot()");
+
+    // 2. `has_slot(missing)` on component without `slot missing` -> view.slot_unknown
+    let unknown_named = shell("component Card\n  slot lead\n  view\n    if has_slot(missing)\n      text \"Bad\"\n    else\n      children lead\ncomponent Home\n  view\n    Card");
+    refused(&unknown_named, "view.slot_unknown", "missing");
+
+    // 3. `has_slot` outside a component -> syntax.expected
+    let outside_comp = shell("fn bad(): boolean = has_slot()\ncomponent Home\n  view\n    text \"Hi\"");
+    refused(&outside_comp, "syntax.expected", "has_slot()");
+
+    // 4. `has_slot("lead")` string literal instead of identifier -> syntax.expected
+    let bad_arg = shell("component Card\n  slot lead\n  view\n    if has_slot(\"lead\")\n      children lead\n    else\n      text \"None\"\ncomponent Home\n  view\n    Card");
+    refused(&bad_arg, "syntax.expected", "has_slot(\"lead\")");
+
+    // 5. `has_slot` on a `transferable` component -> transferable.slot
+    let transferable_has_slot = shell("component Card transferable\n  slot\n  view\n    column\n      if has_slot()\n        children\ncomponent Home\n  view\n    Card\n      text \"Hi\"");
+    refused(&transferable_has_slot, "transferable.slot", "has_slot()");
+
+    // 6. `transferable` wrapper forwarding `children` into a receiver using `has_slot()` -> transferable.slot
+    let transferable_fwd_has_slot = shell("component Outer transferable\n  slot\n  view\n    Inner\n      children\ncomponent Inner\n  slot\n  view\n    column\n      if has_slot()\n        children\ncomponent Home\n  view\n    Outer\n      text \"Hi\"");
+    refused(&transferable_fwd_has_slot, "transferable.slot", "Inner");
+
+    // 7. `button.unnamed`: `if has_slot(icon)` pruning fallback text branch catches unnamed icon-only button,
+    //    while omitting `slot icon` keeps fallback text and passes.
+    let btn_pruned_unnamed = shell("component ActionBtn\n  props\n    go: action\n  slot icon\n  view\n    button press=go\n      if has_slot(icon)\n        children icon\n      else\n        text \"Fallback\"\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionBtn(go=noop)\n      slot icon\n        box");
+    refused(&btn_pruned_unnamed, "button.unnamed", "ActionBtn(go=noop)");
+
+    let btn_pruned_no_children_placeholder = shell("component ActionBtn\n  props\n    go: action\n  slot icon\n  view\n    button press=go\n      if has_slot(icon)\n        box\n      else\n        text \"Fallback\"\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionBtn(go=noop)\n      slot icon\n        text \"Not rendered in button\"");
+    refused(&btn_pruned_no_children_placeholder, "button.unnamed", "ActionBtn(go=noop)");
+
+    let btn_fallback_named_ok = shell("component ActionBtn\n  props\n    go: action\n  slot icon\n  view\n    button press=go\n      if has_slot(icon)\n        children icon\n      else\n        text \"Fallback\"\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionBtn(go=noop)");
+    let ok_files = [("main.pr", btn_fallback_named_ok.as_str())];
+    assert!(
+        primer_compile::check(&ok_files, "main").is_ok(),
+        "button named by surviving else branch of `if has_slot(icon)` must pass"
+    );
+
+    // 8. `for.in_stack`: dead `if has_slot(a)` branch containing `children body` with `for` is allowed;
+    //    live `if has_slot(a)` branch is refused with `for.in_stack`.
+    let stack_dead_has_slot_ok = shell("component Wrapper\n  slot a\n  slot body\n  view\n    if has_slot(a)\n      children body\n    else\n      text \"Static\"\ncomponent Home\n  state items: string[] = [\"x\"]\n  view\n    stack\n      Wrapper\n        slot body\n          for item in items key=item\n            text item");
+    let ok_stack = [("main.pr", stack_dead_has_slot_ok.as_str())];
+    if let Err(err) = primer_compile::check(&ok_stack, "main") {
+        panic!("dead `if has_slot(a)` branch containing `for` inside stack must pass:\n{}", err.text(&ok_stack));
+    }
+
+    let stack_live_has_slot_bad = shell("component Wrapper\n  slot a\n  slot body\n  view\n    if has_slot(a)\n      children body\n    else\n      text \"Static\"\ncomponent Home\n  state items: string[] = [\"x\"]\n  view\n    stack\n      Wrapper\n        slot a\n          text \"Trigger\"\n        slot body\n          for item in items key=item\n            text item");
+    refused(&stack_live_has_slot_bad, "for.in_stack", "for item");
+
+    // 9. `exit-animation.place`: compile-time-only `if has_slot(badge)` inside a container cannot exit at runtime.
+    let exit_in_has_slot = shell("keyframes fade_out\n  0% opacity=1\n  100% opacity=0\ncomponent Card\n  slot badge\n  view\n    column\n      if has_slot(badge)\n        box -primer-exit-animation=\"fade_out 300ms ease-out\"\n          children badge\ncomponent Home\n  view\n    Card\n      slot badge\n        text \"Pro\"");
+    refused(&exit_in_has_slot, "exit-animation.place", "\"fade_out 300ms ease-out\"");
+}
+
+
 

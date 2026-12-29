@@ -365,6 +365,9 @@ pub struct ComponentDecl {
     /// All slots declared by this component (unnamed default slot and named
     /// `slot <name>` declarations), in declaration order.
     pub slots: Vec<SlotDecl>,
+    /// Whether any expression in this component calls `has_slot()` or
+    /// `has_slot(<name>)`, requiring call-site specialization in `emit/slots.rs`.
+    pub uses_has_slot: bool,
     /// Present when this component was synthesized as a slot fill during slot
     /// lowering (`emit/slots.rs`):
     /// - `Some(Some(receiver))`: mounted via `RegionKind::Children` in `receiver`

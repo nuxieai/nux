@@ -8,7 +8,7 @@ pub(crate) const ORDER: u32 = 525;
 pub const TRANSFERABLE_SLOT: Kind = Kind {
     id: "transferable.slot",
     unit: Unit::Place,
-    rule: "A `transferable` component stays one live instance across pages, so it can't specialize per call site for named slots or `children` fallbacks.",
+    rule: "A `transferable` component stays one live instance across pages, so it can't specialize per call site for named slots, `children` fallbacks, or `has_slot`.",
     fix: "Remove `transferable` from the component, or use only the unnamed `slot` with bare `children`.",
     wrong: wrong(main!("\
 routes nav

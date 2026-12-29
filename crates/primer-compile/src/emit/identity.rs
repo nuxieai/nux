@@ -123,6 +123,7 @@ mod tag {
     pub(super) const IS_VARIANT: u8 = 86;
     pub(super) const TAGGED_VARIANT: u8 = 87;
     pub(super) const CASE_TAGGED_VARIANT: u8 = 88;
+    pub(super) const HAS_SLOT: u8 = 89;
 }
 
 fn put(out: &mut Vec<u8>, tag: u8) {
@@ -428,6 +429,16 @@ impl<'p> Emit<'p> {
                 Call::Env(field) => {
                     put(out, tag::ENV);
                     id(out, field.index());
+                }
+                Call::HasSlot(slot) => {
+                    put(out, tag::HAS_SLOT);
+                    match slot {
+                        None => put(out, tag::ABSENT),
+                        Some(name) => {
+                            put(out, tag::PRESENT);
+                            text(out, name);
+                        }
+                    }
                 }
                 Call::BuiltinLength(of) => {
                     put(out, tag::BUILTIN_LENGTH);

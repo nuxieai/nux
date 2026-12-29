@@ -138,6 +138,7 @@ impl<'a> Checker<'a> {
                 ExprKind::Call(call) => match call {
                     Call::Since(_)
                     | Call::Env(_)
+                    | Call::HasSlot(_)
                     | Call::Pending(_)
                     | Call::Failed(_)
                     | Call::Failure(_)
@@ -205,6 +206,7 @@ impl<'a> Checker<'a> {
                 ExprKind::Call(call) => match call {
                     Call::Since(_)
                     | Call::Env(_)
+                    | Call::HasSlot(_)
                     | Call::Pending(_)
                     | Call::Failed(_)
                     | Call::Failure(_)

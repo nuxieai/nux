@@ -865,6 +865,7 @@ impl<'p> Emit<'p> {
                 // What a host is asked never holds the router or app builtins.
                 Call::Router(_)
                 | Call::Env(_)
+                | Call::HasSlot(_)
                 | Call::BuiltinLength(_)
                 | Call::BuiltinAbs(_)
                 | Call::BuiltinMap { .. }

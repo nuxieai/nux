@@ -5065,6 +5065,7 @@ fn covered(program: &Checked) {
             transferable: _, // the pairs a `move` row carries (`moves::carry`)
             slot: _,         // checked when a use passes children (`check::view`)
             slots: _,        // declared default and named slots + fallback metadata (`check::view`, `emit::slots`)
+            uses_has_slot: _, // triggers call-site specialization (`emit::slots`)
             slot_fill: _,    // lowered synthetic slot component (`emit::slots`)
             slot_uses: _,    // specialized receiver slot-use spans (`emit::slots`, `emit::test`)
             props,

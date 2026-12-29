@@ -575,6 +575,7 @@ impl Walk<'_> {
             recording: _,
             slot: _,
             slots: _,
+            uses_has_slot: _,
             slot_fill: _,
             slot_uses: _,
         } = component;
@@ -1391,7 +1392,7 @@ impl Walk<'_> {
                     }
                 }
             }
-            Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_) | Call::Env(_) => {}
+            Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_) | Call::Env(_) | Call::HasSlot(_) => {}
             Call::BuiltinLength(of)
             | Call::BuiltinAbs(of)
             | Call::BuiltinParseInt(of)
@@ -1629,7 +1630,8 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
                 | Call::ReadFailed(_)
                 | Call::ReadFailure(_)
                 | Call::Current(_)
-                | Call::Env(_) => {}
+                | Call::Env(_)
+                | Call::HasSlot(_) => {}
             },
         }
     }
@@ -1934,6 +1936,10 @@ impl Shower<'_> {
             ExprKind::Call(Call::ReadFailure(read)) => format!("failure(read:{})", self.component.reads[*read].name.text),
             ExprKind::Call(Call::Current(read)) => format!("current(read:{})", self.component.reads[*read].name.text),
             ExprKind::Call(Call::Env(field)) => format!("env({field:?})"),
+            ExprKind::Call(Call::HasSlot(slot)) => match slot {
+                Some(name) => format!("has_slot({name})"),
+                None => "has_slot()".to_owned(),
+            },
             ExprKind::Call(Call::BuiltinLength(of)) => format!("length({})", self.expr(of)),
             ExprKind::Call(Call::BuiltinAbs(of)) => format!("abs({})", self.expr(of)),
             ExprKind::Call(Call::BuiltinParseDigits { text, width }) => format!("parse_digits({}, {})", self.expr(text), self.expr(width)),

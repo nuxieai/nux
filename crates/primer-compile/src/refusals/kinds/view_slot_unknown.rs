@@ -8,7 +8,7 @@ pub(crate) const ORDER: u32 = 522;
 pub const VIEW_SLOT_UNKNOWN: Kind = Kind {
     id: "view.slot_unknown",
     unit: Unit::Place,
-    rule: "A `slot <name>` block must name a slot declared by that component.",
+    rule: "A `slot <name>` block or `has_slot(<name>)` call must name a slot declared by that component.",
     fix: "Declare `slot <name>` on the component, or spell an existing slot name.",
     wrong: wrong(main!("\
 routes nav

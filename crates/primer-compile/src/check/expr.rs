@@ -2159,6 +2159,7 @@ impl<'a> Checker<'a> {
                 self.refused_with(cx, span, ids::COLOR_LIGHT_DARK, message, ids::COLOR_LIGHT_DARK.remedy())
             }
             Found::Nothing if text == words::ENV => self.env_expr(cx, span, arguments),
+            Found::Nothing if text == words::HAS_SLOT => self.has_slot_call(cx, span, arguments),
             Found::Nothing
                 if matches!(
                     text,
@@ -3126,6 +3127,73 @@ impl<'a> Checker<'a> {
         self.refused_with(cx, span, ids::ENV_IN_LOGIC, message, ids::ENV_IN_LOGIC.remedy())
     }
 
+    /// `has_slot()` / `has_slot(<name>)`: compile-time boolean folded during
+    /// call-site slot specialization.
+    fn has_slot_call(&mut self, cx: &mut Cx<'a>, span: Span, arguments: &'a [syn::Argument]) -> Expr {
+        if self.refuse_spread_arguments(cx.file(), arguments, &format!("`{}`", words::HAS_SLOT)) {
+            return super::poisoned(span);
+        }
+        let Some(component) = cx.component() else {
+            let message = format!("`{}` can only be used inside a component", words::HAS_SLOT);
+            return self.refused_with(cx, span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
+        };
+        let slot_arg: Option<(&'a str, Span)> = match arguments {
+            [] => None,
+            [syn::Argument { name: None, value: syn::Expr { kind: syn::ExprKind::Name(slot_name), span: arg_span, .. }, .. }] => {
+                Some((slot_name.as_str(), *arg_span))
+            }
+            _ => {
+                let message = format!(
+                    "`{}` takes no arguments for the default slot or one slot name: `{}()` or `{}(name)`",
+                    words::HAS_SLOT,
+                    words::HAS_SLOT,
+                    words::HAS_SLOT
+                );
+                return self.refused_with(cx, span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
+            }
+        };
+        let incomplete = self.incomplete_component(component);
+        let declared = self.components.get(component).is_some_and(|info| match slot_arg {
+            None => info.slot.is_some(),
+            Some((name, _)) => info.named_slots.contains_key(name),
+        });
+        if !declared && !incomplete {
+            let comp_name = self.components.get(component).map_or("", |info| info.syntax.name.text.as_str());
+            let (at, message) = match slot_arg {
+                None => (
+                    span,
+                    format!(
+                        "`{}()` checks the unnamed `{}`, and `{comp_name}` declares none",
+                        words::HAS_SLOT,
+                        words::SLOT
+                    ),
+                ),
+                Some((name, arg_span)) => (
+                    arg_span,
+                    format!("`{comp_name}` declares no `{} {name}`", words::SLOT),
+                ),
+            };
+            return self.refused_with(cx, at, ids::VIEW_SLOT_UNKNOWN, message, ids::VIEW_SLOT_UNKNOWN.remedy());
+        }
+        if self.components.get(component).is_some_and(|info| info.syntax.transferable.is_some()) {
+            let comp_name = self.components.get(component).map_or("", |info| info.syntax.name.text.as_str());
+            let message = format!(
+                "`{comp_name}` is `{}`, so it can't call `{}`",
+                words::TRANSFERABLE,
+                words::HAS_SLOT
+            );
+            return self.refused_with(cx, span, ids::TRANSFERABLE_SLOT, message, ids::TRANSFERABLE_SLOT.remedy());
+        }
+        if let Some(info) = self.components.get_mut(component) {
+            info.uses_has_slot = true;
+        }
+        Expr {
+            span,
+            ty: Ty::Boolean,
+            kind: ExprKind::Call(Call::HasSlot(slot_arg.map(|(n, _)| n.to_owned()))),
+        }
+    }
+
     /// The fix of `since.argument` when `since` is handed the name a
     /// `case some(v)` gives, written `written`, and its `match` matched
     /// `some` of a fact: the name holds the value the fact had when it was
@@ -3437,6 +3505,7 @@ impl<'a> Checker<'a> {
                         work.push((&argument.value, outer_span));
                     }
                 }
+                ExprKind::Call(Call::HasSlot(_)) if props => {}
                 ExprKind::Call(
                     Call::Pending(_)
                     | Call::Failed(_)
@@ -3446,7 +3515,8 @@ impl<'a> Checker<'a> {
                     | Call::ReadFailure(_)
                     | Call::Current(_)
                     | Call::Since(_)
-                    | Call::Env(_),
+                    | Call::Env(_)
+                    | Call::HasSlot(_),
                 ) => return report(),
                 // The router's start is fixed; what it holds changes.
                 ExprKind::Call(Call::Router(out::RouterCall::New)) => {}
@@ -4387,6 +4457,7 @@ impl<'a> Checker<'a> {
                             | words::PARSE_NUMBER
                             | words::LIGHT_DARK
                             | words::ENV
+                            | words::HAS_SLOT
                             | words::CALC
                             | words::app::BUILTIN_LENGTH
                             | words::app::BUILTIN_ABS
@@ -7553,6 +7624,7 @@ pub(super) fn origin(kind: &ExprKind) -> Origin {
             Call::Current(_) => Origin::Never,
             Call::Since(_) => Origin::Never,
             Call::Env(_) => Origin::Never,
+            Call::HasSlot(_) => Origin::Never,
             // Worked out from the value's rules: a true or false, or a problem's name.
             Call::Valid { shape: _, of: _ } => Origin::Never,
             Call::Problem { shape: _, field: _, of: _ } => Origin::Never,

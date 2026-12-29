@@ -1964,6 +1964,7 @@ impl<'a> Checker<'a> {
                     | Call::ReadFailure(_)
                     | Call::Current(_)
                     | Call::Env(_)
+                    | Call::HasSlot(_)
                     | Call::Router(_),
                 ) => return None,
             }
@@ -2991,6 +2992,68 @@ impl<'a> Checker<'a> {
         cur_filled
     }
 
+    fn eval_has_slot_filled(
+        &self,
+        expr: &Expr,
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
+        depth: usize,
+    ) -> Option<bool> {
+        if depth > 16 || !self.meter.charge(1) {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Boolean(b) => Some(*b),
+            ExprKind::Call(Call::HasSlot(slot)) => Some(filled_slots.contains(slot)),
+            ExprKind::Not(inner) => self.eval_has_slot_filled(inner, filled_slots, depth.saturating_add(1)).map(|b| !b),
+            ExprKind::Binary { operator: syn::Operator::And, left, right } => match (
+                self.eval_has_slot_filled(left, filled_slots, depth.saturating_add(1)),
+                self.eval_has_slot_filled(right, filled_slots, depth.saturating_add(1)),
+            ) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            ExprKind::Binary { operator: syn::Operator::Or, left, right } => match (
+                self.eval_has_slot_filled(left, filled_slots, depth.saturating_add(1)),
+                self.eval_has_slot_filled(right, filled_slots, depth.saturating_add(1)),
+            ) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            ExprKind::Binary { operator: syn::Operator::Equal, left, right } => {
+                Some(self.eval_has_slot_filled(left, filled_slots, depth.saturating_add(1))? == self.eval_has_slot_filled(right, filled_slots, depth.saturating_add(1))?)
+            }
+            ExprKind::Binary { operator: syn::Operator::NotEqual, left, right } => {
+                Some(self.eval_has_slot_filled(left, filled_slots, depth.saturating_add(1))? != self.eval_has_slot_filled(right, filled_slots, depth.saturating_add(1))?)
+            }
+            ExprKind::If { condition, then, otherwise } => match self.eval_has_slot_filled(condition, filled_slots, depth.saturating_add(1))? {
+                true => self.eval_has_slot_filled(then, filled_slots, depth.saturating_add(1)),
+                false => self.eval_has_slot_filled(otherwise, filled_slots, depth.saturating_add(1)),
+            },
+            _ => None,
+        }
+    }
+
+    fn eval_has_slot_arm_filled(
+        &self,
+        expr: &Expr,
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
+        depth: usize,
+    ) -> Option<usize> {
+        if depth > 16 || !self.meter.charge(1) {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as usize),
+            ExprKind::If { condition, then, otherwise } => match self.eval_has_slot_filled(condition, filled_slots, depth.saturating_add(1))? {
+                true => self.eval_has_slot_arm_filled(then, filled_slots, depth.saturating_add(1)),
+                false => self.eval_has_slot_arm_filled(otherwise, filled_slots, depth.saturating_add(1)),
+            },
+            _ => None,
+        }
+    }
+
     fn test_nodes_survive_filled(
         &self,
         nodes: &[ViewNode],
@@ -3010,16 +3073,35 @@ impl<'a> Checker<'a> {
                         return true;
                     }
                 }
-                ViewNode::If { then, otherwise, .. } => {
-                    if self.test_nodes_survive_filled(core::slice::from_ref(then.as_ref()), filled_slots, depth.saturating_add(1))
-                        || otherwise
+                ViewNode::If { condition, then, otherwise, .. } => {
+                    let alive = match self.eval_has_slot_filled(condition, filled_slots, depth.saturating_add(1)) {
+                        Some(true) => self.test_nodes_survive_filled(core::slice::from_ref(then.as_ref()), filled_slots, depth.saturating_add(1)),
+                        Some(false) => otherwise
                             .as_deref()
-                            .is_some_and(|o| self.test_nodes_survive_filled(core::slice::from_ref(o), filled_slots, depth.saturating_add(1)))
-                    {
+                            .is_some_and(|o| self.test_nodes_survive_filled(core::slice::from_ref(o), filled_slots, depth.saturating_add(1))),
+                        None => {
+                            self.test_nodes_survive_filled(core::slice::from_ref(then.as_ref()), filled_slots, depth.saturating_add(1))
+                                || otherwise
+                                    .as_deref()
+                                    .is_some_and(|o| self.test_nodes_survive_filled(core::slice::from_ref(o), filled_slots, depth.saturating_add(1)))
+                        }
+                    };
+                    if alive {
                         return true;
                     }
                 }
-                ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::Match { .. } | ViewNode::For(_) => return true,
+                ViewNode::Match { arm, cases, .. } => {
+                    let alive = match self.eval_has_slot_arm_filled(arm, filled_slots, depth.saturating_add(1)) {
+                        Some(idx) => cases
+                            .get(idx)
+                            .is_some_and(|c| self.test_nodes_survive_filled(core::slice::from_ref(&c.shows), filled_slots, depth.saturating_add(1))),
+                        None => true,
+                    };
+                    if alive {
+                        return true;
+                    }
+                }
+                ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::For(_) => return true,
             }
         }
         false
@@ -3376,15 +3458,33 @@ impl<'a> Checker<'a> {
                 ViewNode::Element(el) => {
                     self.scan_receiver_slot_placements(file, target_slot, filled_slots, &el.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                 }
-                ViewNode::If { then, otherwise, .. } => {
-                    self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(then.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
-                    if let Some(otherwise) = otherwise {
-                        self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(otherwise.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                ViewNode::If { condition, then, otherwise, .. } => {
+                    match self.eval_has_slot_filled(condition, filled_slots, 0) {
+                        Some(true) => {
+                            self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(then.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                        }
+                        Some(false) => {
+                            if let Some(otherwise) = otherwise {
+                                self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(otherwise.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                            }
+                        }
+                        None => {
+                            self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(then.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                            if let Some(otherwise) = otherwise {
+                                self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(otherwise.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                            }
+                        }
                     }
                 }
-                ViewNode::Match { cases, .. } => {
-                    for case in self.meter.each(cases) {
-                        self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(&case.shows), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                ViewNode::Match { arm, cases, .. } => {
+                    if let Some(idx) = self.eval_has_slot_arm_filled(arm, filled_slots, 0) {
+                        if let Some(case) = cases.get(idx) {
+                            self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(&case.shows), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                        }
+                    } else {
+                        for case in self.meter.each(cases) {
+                            self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(&case.shows), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                        }
                     }
                 }
                 ViewNode::Use(used) => {
@@ -4120,7 +4220,8 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
-            ViewNode::If { span, written, then, otherwise, .. } => {
+            ViewNode::If { span, condition, written, then, otherwise, .. } => {
+                let const_cond = self.eval_has_slot_filled(condition, filled_slots, 0);
                 let depth = steps.len();
                 under.push((depth, comp, Under { span: *span, arm: 0, condition: written.clone(), case: None, chain: Vec::new() }));
                 self.collect_candidate_node(
@@ -4129,7 +4230,7 @@ impl<'a> Checker<'a> {
                     then,
                     id,
                     filled_slots,
-                    pruned,
+                    pruned || const_cond == Some(false),
                     active_comps,
                     steps,
                     scopes,
@@ -4151,7 +4252,7 @@ impl<'a> Checker<'a> {
                         otherwise,
                         id,
                         filled_slots,
-                        pruned,
+                        pruned || const_cond == Some(true),
                         active_comps,
                         steps,
                         scopes,
@@ -4167,17 +4268,18 @@ impl<'a> Checker<'a> {
                     under.pop();
                 }
             }
-            ViewNode::Match { span, chosen, cases, .. } => {
+            ViewNode::Match { span, arm, chosen, cases } => {
+                let const_arm = self.eval_has_slot_arm_filled(arm, filled_slots, 0);
                 let depth = steps.len();
-                for (arm, case) in self.meter.each(cases.iter().enumerate()) {
-                    under.push((depth, comp, self.under_case(*span, chosen, cases, arm, case)));
+                for (arm_idx, case) in self.meter.each(cases.iter().enumerate()) {
+                    under.push((depth, comp, self.under_case(*span, chosen, cases, arm_idx, case)));
                     self.collect_candidate_node(
                         screen,
                         comp,
                         &case.shows,
                         id,
                         filled_slots,
-                        pruned,
+                        pruned || const_arm.is_some_and(|kept| kept != arm_idx),
                         active_comps,
                         steps,
                         scopes,
@@ -4412,21 +4514,39 @@ impl<'a> Checker<'a> {
                     self.lines_inside(fallback, filled_slots, under, lines);
                 }
             }
-            ViewNode::If { span, written, then, otherwise, .. } => {
-                under.push(Under { span: *span, arm: 0, condition: written.clone(), case: None, chain: Vec::new() });
-                self.lines_of(then, filled_slots, under, lines);
-                under.pop();
-                if let Some(otherwise) = otherwise {
-                    under.push(Under { span: *span, arm: 1, condition: written.clone(), case: None, chain: Vec::new() });
-                    self.lines_of(otherwise, filled_slots, under, lines);
-                    under.pop();
+            ViewNode::If { span, condition, written, then, otherwise, .. } => {
+                match self.eval_has_slot_filled(condition, filled_slots, 0) {
+                    Some(true) => {
+                        self.lines_of(then, filled_slots, under, lines);
+                    }
+                    Some(false) => {
+                        if let Some(otherwise) = otherwise {
+                            self.lines_of(otherwise, filled_slots, under, lines);
+                        }
+                    }
+                    None => {
+                        under.push(Under { span: *span, arm: 0, condition: written.clone(), case: None, chain: Vec::new() });
+                        self.lines_of(then, filled_slots, under, lines);
+                        under.pop();
+                        if let Some(otherwise) = otherwise {
+                            under.push(Under { span: *span, arm: 1, condition: written.clone(), case: None, chain: Vec::new() });
+                            self.lines_of(otherwise, filled_slots, under, lines);
+                            under.pop();
+                        }
+                    }
                 }
             }
-            ViewNode::Match { span, chosen, cases, .. } => {
-                for (arm, case) in self.meter.each(cases.iter().enumerate()) {
-                    under.push(self.under_case(*span, chosen, cases, arm, case));
-                    self.lines_of(&case.shows, filled_slots, under, lines);
-                    under.pop();
+            ViewNode::Match { span, arm, chosen, cases } => {
+                if let Some(idx) = self.eval_has_slot_arm_filled(arm, filled_slots, 0) {
+                    if let Some(case) = cases.get(idx) {
+                        self.lines_of(&case.shows, filled_slots, under, lines);
+                    }
+                } else {
+                    for (arm_idx, case) in self.meter.each(cases.iter().enumerate()) {
+                        under.push(self.under_case(*span, chosen, cases, arm_idx, case));
+                        self.lines_of(&case.shows, filled_slots, under, lines);
+                        under.pop();
+                    }
                 }
             }
         }

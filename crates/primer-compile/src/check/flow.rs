@@ -2876,6 +2876,7 @@ impl<'a> Checker<'a> {
                     | out::Call::ReadFailure(_)
                     | out::Call::Current(_)
                     | out::Call::Env(_)
+                    | out::Call::HasSlot(_)
                     | out::Call::Router(_) => return false,
                     out::Call::Shape { spread, fields, .. } => {
                         if let Some(base) = spread.as_deref() {
@@ -4167,7 +4168,7 @@ impl<'a> Checker<'a> {
             }
             out::ExprKind::Call(call) => match call {
                 out::Call::Since(_) => Clock(true),
-                out::Call::Env(_) => Clock(false),
+                out::Call::Env(_) | out::Call::HasSlot(_) => Clock(false),
                 out::Call::Valid { of, .. }
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
@@ -4457,7 +4458,7 @@ impl<'a> Checker<'a> {
                 out::Call::ReadPending(index) | out::Call::ReadFailed(index) | out::Call::ReadFailure(index) | out::Call::Current(index) => {
                     found.add(Open::Read(*index), max_calls_for_budget(self.budget), &self.meter);
                 }
-                out::Call::Env(_) => {}
+                out::Call::Env(_) | out::Call::HasSlot(_) => {}
                 // A router is a value handed on: the calls a call on one
                 // reads are those its router, its location and a path's
                 // values read.

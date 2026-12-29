@@ -1438,3 +1438,44 @@ component Home
     assert!(formatted.contains("      children leading\n        text \"Fallback\"\n"));
     assert!(formatted.contains("      slot leading\n        text \"Lead\"\n"));
 }
+
+#[test]
+fn formats_has_slot_calls_idempotently() {
+    let src = "routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Card
+  slot
+  slot badge
+  view
+    column
+      if has_slot(badge)
+        children badge
+      else
+        text \"None\"
+      if has_slot()
+        children
+
+component Home
+  view
+    Card
+      slot badge
+        text \"Pro\"
+      text \"Body\"
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(formatted.contains("if has_slot(badge)"));
+    assert!(formatted.contains("if has_slot()"));
+}
+

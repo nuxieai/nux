@@ -989,6 +989,7 @@ struct PropEnv {
     actions: BTreeMap<usize, ResolvedAction>,
     values: BTreeMap<usize, String>,
     value_needs: BTreeMap<usize, BTreeSet<String>>,
+    filled_slots: BTreeSet<Option<String>>,
 }
 
 struct DiffSlotEnv<'s, 'a> {
@@ -1535,7 +1536,8 @@ fn rename_route_name_comparisons_in_expr(expr: &mut Expr, old_name: &str, new_na
             | Call::ReadFailed(_)
             | Call::ReadFailure(_)
             | Call::Current(_)
-            | Call::Env(_) => {}
+            | Call::Env(_)
+            | Call::HasSlot(_) => {}
         },
         ExprKind::Number(_)
         | ExprKind::Boolean(_)
@@ -2649,7 +2651,64 @@ impl<'a> Extractor<'a> {
         visited.remove(&comp_id);
     }
 
-    fn node_survives_slots(node: &ViewNode, slot_env: Option<&DiffSlotEnv<'_, '_>>, depth: usize) -> bool {
+    fn eval_has_slot_const(expr: &Expr, filled_slots: &BTreeSet<Option<String>>, depth: usize) -> Option<bool> {
+        if depth > 16 {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Boolean(b) => Some(*b),
+            ExprKind::Call(Call::HasSlot(slot)) => Some(filled_slots.contains(slot)),
+            ExprKind::Not(inner) => Self::eval_has_slot_const(inner, filled_slots, depth.saturating_add(1)).map(|b| !b),
+            ExprKind::Binary { operator: crate::syntax::Operator::And, left, right } => match (
+                Self::eval_has_slot_const(left, filled_slots, depth.saturating_add(1)),
+                Self::eval_has_slot_const(right, filled_slots, depth.saturating_add(1)),
+            ) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            ExprKind::Binary { operator: crate::syntax::Operator::Or, left, right } => match (
+                Self::eval_has_slot_const(left, filled_slots, depth.saturating_add(1)),
+                Self::eval_has_slot_const(right, filled_slots, depth.saturating_add(1)),
+            ) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            ExprKind::Binary { operator: crate::syntax::Operator::Equal, left, right } => {
+                Some(Self::eval_has_slot_const(left, filled_slots, depth.saturating_add(1))? == Self::eval_has_slot_const(right, filled_slots, depth.saturating_add(1))?)
+            }
+            ExprKind::Binary { operator: crate::syntax::Operator::NotEqual, left, right } => {
+                Some(Self::eval_has_slot_const(left, filled_slots, depth.saturating_add(1))? != Self::eval_has_slot_const(right, filled_slots, depth.saturating_add(1))?)
+            }
+            ExprKind::If { condition, then, otherwise } => match Self::eval_has_slot_const(condition, filled_slots, depth.saturating_add(1))? {
+                true => Self::eval_has_slot_const(then, filled_slots, depth.saturating_add(1)),
+                false => Self::eval_has_slot_const(otherwise, filled_slots, depth.saturating_add(1)),
+            },
+            _ => None,
+        }
+    }
+
+    fn eval_has_slot_arm_const(expr: &Expr, filled_slots: &BTreeSet<Option<String>>, depth: usize) -> Option<usize> {
+        if depth > 16 {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as usize),
+            ExprKind::If { condition, then, otherwise } => match Self::eval_has_slot_const(condition, filled_slots, depth.saturating_add(1))? {
+                true => Self::eval_has_slot_arm_const(then, filled_slots, depth.saturating_add(1)),
+                false => Self::eval_has_slot_arm_const(otherwise, filled_slots, depth.saturating_add(1)),
+            },
+            _ => None,
+        }
+    }
+
+    fn node_survives_slots(
+        node: &ViewNode,
+        prop_env: &PropEnv,
+        slot_env: Option<&DiffSlotEnv<'_, '_>>,
+        depth: usize,
+    ) -> bool {
         if depth > 16 {
             return true;
         }
@@ -2657,22 +2716,43 @@ impl<'a> Extractor<'a> {
             ViewNode::Children { slot, fallback, .. } => {
                 let key = slot.as_ref().map(|n| n.text.clone());
                 slot_env.is_some_and(|env| env.fills.contains_key(&key))
-                    || Self::slot_fill_is_active(fallback, slot_env, depth.saturating_add(1))
+                    || Self::slot_fill_is_active(fallback, prop_env, slot_env, depth.saturating_add(1))
             }
-            ViewNode::If { then, otherwise, .. } => {
-                Self::node_survives_slots(then, slot_env, depth.saturating_add(1))
-                    || otherwise
+            ViewNode::If { condition, then, otherwise, .. } => {
+                match Self::eval_has_slot_const(condition, &prop_env.filled_slots, depth.saturating_add(1)) {
+                    Some(true) => Self::node_survives_slots(then, prop_env, slot_env, depth.saturating_add(1)),
+                    Some(false) => otherwise
                         .as_deref()
-                        .is_some_and(|o| Self::node_survives_slots(o, slot_env, depth.saturating_add(1)))
+                        .is_some_and(|o| Self::node_survives_slots(o, prop_env, slot_env, depth.saturating_add(1))),
+                    None => {
+                        Self::node_survives_slots(then, prop_env, slot_env, depth.saturating_add(1))
+                            || otherwise
+                                .as_deref()
+                                .is_some_and(|o| Self::node_survives_slots(o, prop_env, slot_env, depth.saturating_add(1)))
+                    }
+                }
+            }
+            ViewNode::Match { arm, cases, .. } => {
+                match Self::eval_has_slot_arm_const(arm, &prop_env.filled_slots, depth.saturating_add(1)) {
+                    Some(idx) => cases
+                        .get(idx)
+                        .is_some_and(|c| Self::node_survives_slots(&c.shows, prop_env, slot_env, depth.saturating_add(1))),
+                    None => true,
+                }
             }
             _ => true,
         }
     }
 
-    fn slot_fill_is_active(nodes: &[ViewNode], slot_env: Option<&DiffSlotEnv<'_, '_>>, depth: usize) -> bool {
+    fn slot_fill_is_active(
+        nodes: &[ViewNode],
+        prop_env: &PropEnv,
+        slot_env: Option<&DiffSlotEnv<'_, '_>>,
+        depth: usize,
+    ) -> bool {
         nodes
             .iter()
-            .any(|node| Self::node_survives_slots(node, slot_env, depth))
+            .any(|node| Self::node_survives_slots(node, prop_env, slot_env, depth))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2728,6 +2808,38 @@ impl<'a> Extractor<'a> {
                     otherwise,
                     ..
                 } => {
+                    if let Some(const_val) = Self::eval_has_slot_const(condition, &prop_env.filled_slots, 0) {
+                        if const_val {
+                            self.walk_nodes(
+                                route_name,
+                                use_site_path,
+                                comp_id,
+                                prop_env,
+                                slot_env,
+                                core::slice::from_ref(then.as_ref()),
+                                view_guards,
+                                tag_counts,
+                                use_counts,
+                                for_count,
+                                visited,
+                            );
+                        } else if let Some(other) = otherwise {
+                            self.walk_nodes(
+                                route_name,
+                                use_site_path,
+                                comp_id,
+                                prop_env,
+                                slot_env,
+                                core::slice::from_ref(other.as_ref()),
+                                view_guards,
+                                tag_counts,
+                                use_counts,
+                                for_count,
+                                visited,
+                            );
+                        }
+                        continue;
+                    }
                     let cond_fp = self.norm_expr(comp_id, prop_env, condition);
                     let mut then_guards = view_guards.clone();
                     then_guards.insert(format!("view_if({cond_fp})"));
@@ -2763,6 +2875,24 @@ impl<'a> Extractor<'a> {
                     }
                 }
                 ViewNode::Match { arm, cases, .. } => {
+                    if let Some(idx) = Self::eval_has_slot_arm_const(arm, &prop_env.filled_slots, 0) {
+                        if let Some(case) = cases.get(idx) {
+                            self.walk_nodes(
+                                route_name,
+                                use_site_path,
+                                comp_id,
+                                prop_env,
+                                slot_env,
+                                core::slice::from_ref(case.shows.as_ref()),
+                                view_guards,
+                                tag_counts,
+                                use_counts,
+                                for_count,
+                                visited,
+                            );
+                        }
+                        continue;
+                    }
                     let arm_fp = self.norm_expr(comp_id, prop_env, arm);
                     for (case_idx, case) in cases.iter().enumerate() {
                         let mut case_guards = view_guards.clone();
@@ -2901,16 +3031,17 @@ impl<'a> Extractor<'a> {
         };
         let mut child_path = use_site_path.to_vec();
         child_path.push(segment);
-        let child_env = self.build_prop_env(comp_id, prop_env, &used.fills);
+        let mut child_env = self.build_prop_env(comp_id, prop_env, &used.fills);
         let mut fills: BTreeMap<Option<String>, &'a [ViewNode]> = BTreeMap::new();
-        if Self::slot_fill_is_active(&used.children, slot_env, 0) {
+        if Self::slot_fill_is_active(&used.children, prop_env, slot_env, 0) {
             fills.insert(None, used.children.as_slice());
         }
         for slot_fill in &used.named_slots {
-            if Self::slot_fill_is_active(&slot_fill.nodes, slot_env, 0) {
+            if Self::slot_fill_is_active(&slot_fill.nodes, prop_env, slot_env, 0) {
                 fills.insert(Some(slot_fill.name.text.clone()), slot_fill.nodes.as_slice());
             }
         }
+        child_env.filled_slots = fills.keys().cloned().collect();
         let child_slot_env = DiffSlotEnv {
             caller_comp: comp_id,
             caller_prop_env: prop_env,
@@ -3453,6 +3584,40 @@ impl<'a> Extractor<'a> {
                     otherwise,
                     ..
                 } => {
+                    if let Some(const_val) = Self::eval_has_slot_const(condition, &prop_env.filled_slots, 0) {
+                        if const_val {
+                            let mut then_locals = locals.clone();
+                            self.walk_steps(
+                                comp_id,
+                                action,
+                                prop_env,
+                                bound_params,
+                                &mut then_locals,
+                                then,
+                                witness,
+                                branch_path,
+                                visited_actions,
+                                visited_steps,
+                                acc,
+                            );
+                        } else if let Some(else_steps) = otherwise {
+                            let mut else_locals = locals.clone();
+                            self.walk_steps(
+                                comp_id,
+                                action,
+                                prop_env,
+                                bound_params,
+                                &mut else_locals,
+                                else_steps,
+                                witness,
+                                branch_path,
+                                visited_actions,
+                                visited_steps,
+                                acc,
+                            );
+                        }
+                        continue;
+                    }
                     let fp = self.norm_action_expr(
                         comp_id,
                         prop_env,
@@ -5770,6 +5935,13 @@ impl<'a> Extractor<'a> {
                 ),
             },
             Call::Env(field) => format!("env({field:?})"),
+            Call::HasSlot(slot) => {
+                if prop_env.filled_slots.contains(slot) {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                }
+            }
             Call::BuiltinLength(e) => format!(
                 "length({})",
                 self.norm_expr_inner(comp_id, prop_env, bound_params, locals, e, depth, visited)
@@ -6033,7 +6205,8 @@ impl<'a> Extractor<'a> {
                 | Call::ReadFailed(_)
                 | Call::ReadFailure(_)
                 | Call::Current(_)
-                | Call::Env(_) => {}
+                | Call::Env(_)
+                | Call::HasSlot(_) => {}
             },
         }
     }
@@ -6689,6 +6862,14 @@ impl<'a> Extractor<'a> {
                     }
                 },
                 Call::Env(field) => mix_str(hash, b"ENV:", &format!("{field:?}")),
+                Call::HasSlot(slot) => mix(
+                    hash,
+                    if prop_env.filled_slots.contains(slot) {
+                        b"BOOL:1"
+                    } else {
+                        b"BOOL:0"
+                    },
+                ),
                 Call::BuiltinLength(e) => {
                     mix(hash, b"LEN:");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, e, visited, hash);
