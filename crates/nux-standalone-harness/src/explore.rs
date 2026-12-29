@@ -5340,11 +5340,13 @@ impl<'a> StoryExplorer<'a> {
                     let now = branch.clock();
                     let delta_ms = due.0.saturating_sub(now.0);
                     let Some((step_ms, duration_lit)) = format_clock_delta(delta_ms) else {
+                        self.mark_truncated("retry_clock_limit");
                         retry_unrepresentable = true;
                         break;
                     };
                     let prev_retry_fired = snapshot_task_fired(&branch);
                     if branch.clock_by(&mut branch_times, step_ms).is_err() {
+                        self.mark_truncated("retry_clock_limit");
                         retry_unrepresentable = true;
                         break;
                     }
@@ -5564,13 +5566,20 @@ impl<'a> StoryExplorer<'a> {
 
         // Explore follow-up calls dispatched by `else` handlers or post-exhaustion
         // `when failed(...)` reads up to `max_depth`, preserving the complete
-        // retry clock/failure history and advanced timing state.
+        // retry clock/failure history and advanced timing state. Identify
+        // follow-up calls relative to `last_dispatched` (the final retry
+        // dispatch) so unrelated timer calls started during backoff are not
+        // misattributed as recovery calls.
         for (code_idx, _, fail_steps, last_dispatched, branch, branch_times) in &settled_failures {
+            let branch_before_ids: BTreeSet<u64> = collect_pending_calls(last_dispatched)
+                .into_iter()
+                .map(|c| c.id.counter)
+                .collect();
             self.explore_followup_calls(
                 last_dispatched,
                 branch,
                 branch_times,
-                &before_ids,
+                &branch_before_ids,
                 depth,
                 step_idx,
                 step_line,
