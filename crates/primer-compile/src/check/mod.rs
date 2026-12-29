@@ -1094,6 +1094,7 @@ fn empty_starter_checked(
         transferable: None,
         slot: None,
         slots: Vec::new(),
+        uses_has_slot: false,
         slot_fill: None,
         slot_uses: Vec::new(),
         props: Vec::new(),
@@ -2677,6 +2678,8 @@ struct ComponentInfo<'a> {
     slots: Vec<out::SlotDecl>,
     /// Named slots declared on this component (`name -> declaration span`).
     named_slots: HashMap<&'a str, Span>,
+    /// Whether any expression in this component calls `has_slot(...)`.
+    uses_has_slot: bool,
     state_syntax: Vec<&'a syn::State>,
     /// What each state was written with, when it was: `state x: T = …`.
     state_declared: Vec<Option<Ty>>,
@@ -5045,6 +5048,7 @@ impl<'a> Checker<'a> {
             slot: None,
             slots: Vec::new(),
             named_slots: HashMap::new(),
+            uses_has_slot: false,
             state_syntax: Vec::new(),
             state_declared: Vec::new(),
             state_types: Vec::new(),
@@ -8060,6 +8064,7 @@ impl<'a> Checker<'a> {
                 | out::Call::Current(_)
                 | out::Call::Since(_)
                 | out::Call::Env(_) => true,
+                out::Call::HasSlot(_) => false,
                 out::Call::Router(out::RouterCall::Path { values, .. }) => self.any_reads_device(component, self.meter.each(values.iter()), walk),
                 // `top` and `depth` read the router, a state of the root.
                 out::Call::Router(_) => true,
@@ -8454,7 +8459,8 @@ impl<'a> Checker<'a> {
                 | out::Call::ReadFailed(_)
                 | out::Call::ReadFailure(_)
                 | out::Call::Current(_)
-                | out::Call::Env(_) => V::of(false),
+                | out::Call::Env(_)
+                | out::Call::HasSlot(_) => V::of(false),
                 // A router is a value handed on: what a call on one reads
                 // is what its router, its location and a path's values
                 // read.
@@ -8651,7 +8657,8 @@ impl<'a> Checker<'a> {
                 | out::Call::ReadFailed(_)
                 | out::Call::ReadFailure(_)
                 | out::Call::Current(_)
-                | out::Call::Env(_) => None,
+                | out::Call::Env(_)
+                | out::Call::HasSlot(_) => None,
                 // A router is a value handed on: what a call on one reads
                 // is what its router, its location and a path's values
                 // read, each part the one function that knows them names.
@@ -11227,6 +11234,7 @@ fn assemble_component(meter: &Meter, info: ComponentInfo<'_>) -> out::ComponentD
         transferable: info.syntax.transferable,
         slot: info.slot,
         slots: info.slots,
+        uses_has_slot: info.uses_has_slot,
         slot_fill: None,
         slot_uses: Vec::new(),
         props: info.props,

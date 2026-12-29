@@ -6,14 +6,14 @@
 //! allocation and zero overhead.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::check::meter::Meter;
 use crate::checked::{
     AttributeDecl, Call, Checked, ComponentDecl, ComponentId, Content, ElementDecl, Environed, Expr, ExprKind, FaceDecl, FieldDecl, Fill,
-    ForDecl, Part, Press, Read, RouterCall, Scheme, Shown, Step as ActionStep, Ty, UseDecl, ViewNode,
+    ForDecl, MatchedExtract, Part, Pattern, Press, Read, RouterCall, Scheme, Shown, Step as ActionStep, Ty, UseDecl, ViewNode,
 };
-use crate::syntax::{Name, Pos, Span};
+use crate::syntax::{Name, Operator, Pos, Span};
 use crate::words;
 
 /// Metadata recorded during slot lowering for test path resolution in
@@ -22,12 +22,19 @@ use crate::words;
 pub(super) struct LoweredInfo {
     /// Checked component ids (in the lowered program) that underwent
     /// enhanced-slot specialization or finalization, where fallback
-    /// replacement may prune elements/uses.
+    /// replacement or `has_slot` folding may prune elements/uses.
     pub(super) specialized: HashSet<ComponentId>,
+    /// `(lowered_checked_comp, if_span) -> taken_arm` for every `ViewNode::If`
+    /// or constant `ViewNode::Match` eliminated at compile time by `has_slot`
+    /// folding (`Some(arm)` = taken arm, `None` = all arms dropped).
+    pub(super) folded_ifs: HashMap<(ComponentId, Span), Option<u32>>,
     /// `(lowered_checked_comp, if_span)` for every `ViewNode::If` whose empty
     /// `then` branch was dropped and `else` branch promoted to arm `0` under a
     /// negated condition.
     pub(super) flipped_ifs: HashSet<(ComponentId, Span)>,
+    /// `(lowered_checked_comp, element_span) -> literal` for elements whose
+    /// text/input content folded to a static string literal via `has_slot`.
+    pub(super) folded_text: HashMap<(ComponentId, Span), String>,
     /// `owner_checked_comp -> Vec<(fb_use_span, fb_checked_comp)>` for packed
     /// synthetic fallback components (`$fb_K`) introduced in place of multi-node
     /// or control-flow fallback arms.
@@ -36,12 +43,14 @@ pub(super) struct LoweredInfo {
     fallback_components: HashSet<ComponentId>,
 }
 
-/// Specialization context propagated into synthetic `$slot_*` / `$for_*`
+/// Specialization context propagated into synthetic `$slot_*` / `$for_*` / `$fb_*`
 /// components created while lowering a specialized component's view.
 #[derive(Clone, Copy)]
 struct SpecContext<'a> {
     specialized: bool,
+    folded: &'a HashMap<Span, Option<u32>>,
     flipped: &'a HashSet<Span>,
+    folded_text: &'a HashMap<Span, String>,
 }
 
 fn record_owned_flipped_ifs(
@@ -77,6 +86,60 @@ fn record_owned_flipped_ifs(
     }
 }
 
+fn record_owned_folded_text(
+    meter: &Meter,
+    comp_id: ComponentId,
+    nodes: &[ViewNode],
+    folded_text: &HashMap<Span, String>,
+    out: &mut HashMap<(ComponentId, Span), String>,
+) {
+    if folded_text.is_empty() {
+        return;
+    }
+    for node in meter.each(nodes) {
+        match node {
+            ViewNode::Element(el) => {
+                if let Some(text) = folded_text.get(&el.span) {
+                    meter.charge(text.len().saturating_add(1));
+                    out.insert((comp_id, el.span), text.clone());
+                }
+                record_owned_folded_text(meter, comp_id, &el.children, folded_text, out);
+            }
+            ViewNode::If { then, otherwise, .. } => {
+                record_owned_folded_text(meter, comp_id, core::slice::from_ref(then.as_ref()), folded_text, out);
+                if let Some(side) = otherwise {
+                    record_owned_folded_text(meter, comp_id, core::slice::from_ref(side.as_ref()), folded_text, out);
+                }
+            }
+            ViewNode::Match { cases, .. } => {
+                for case in meter.each(cases) {
+                    record_owned_folded_text(meter, comp_id, core::slice::from_ref(&case.shows), folded_text, out);
+                }
+            }
+            ViewNode::Children { fallback, .. } => record_owned_folded_text(meter, comp_id, fallback, folded_text, out),
+            ViewNode::Use(_) | ViewNode::For(_) => {}
+        }
+    }
+}
+
+fn record_spec_info(
+    meter: &Meter,
+    comp_id: ComponentId,
+    view: &[ViewNode],
+    ctx: SpecContext<'_>,
+    info: &mut LoweredInfo,
+) {
+    if !ctx.specialized {
+        return;
+    }
+    info.specialized.insert(comp_id);
+    for (&span, &arm) in meter.each(ctx.folded.iter()) {
+        info.folded_ifs.insert((comp_id, span), arm);
+    }
+    record_owned_flipped_ifs(meter, comp_id, view, ctx.flipped, &mut info.flipped_ifs);
+    record_owned_folded_text(meter, comp_id, view, ctx.folded_text, &mut info.folded_text);
+}
+
 /// Lower all non-empty `UseDecl::children` and named slots in `program` into
 /// synthetic wholly-made `ComponentDecl`s attached via `UseDecl::slot_fill`
 /// (or via a specialized receiver clone when needed).
@@ -92,8 +155,15 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
     let mut info = LoweredInfo::default();
     let original_count = program.components.len();
     let mut extra: Vec<ComponentDecl> = Vec::new();
+    let empty_folded: HashMap<Span, Option<u32>> = HashMap::new();
     let empty_flipped: HashSet<Span> = HashSet::new();
-    let plain_ctx = SpecContext { specialized: false, flipped: &empty_flipped };
+    let empty_folded_text: HashMap<Span, String> = HashMap::new();
+    let plain_ctx = SpecContext {
+        specialized: false,
+        folded: &empty_folded,
+        flipped: &empty_flipped,
+        folded_text: &empty_folded_text,
+    };
     for comp_idx in meter.each(0..original_count) {
         if receiver_uses_enhanced_slots(program, meter, comp_idx) {
             continue;
@@ -110,6 +180,7 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
             original_count,
             &mut extra,
             &mut out.matched,
+            &mut out.matched_extract,
             &mut info,
             plain_ctx,
             &mut view,
@@ -152,11 +223,24 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
         let Some(comp) = out.components.get_mut(comp_idx) else {
             continue;
         };
+        let empty_filled: BTreeSet<Option<String>> = BTreeSet::new();
+        let folded_text_map = if comp.uses_has_slot {
+            fold_has_slot_in_component(
+                comp,
+                &empty_filled,
+                &mut out.matched,
+                &mut out.matched_extract,
+                meter,
+            )
+        } else {
+            HashMap::new()
+        };
         let mut view = core::mem::take(&mut comp.view);
         comp.slots = Vec::new();
         let empty_slots: BTreeMap<Option<String>, SlotSpec> = BTreeMap::new();
         let mut direct_uses = Vec::new();
         let mut fwd_spans = Vec::new();
+        let mut folded = Vec::new();
         let mut flipped = Vec::new();
         specialize_slots_in_nodes(
             program,
@@ -166,17 +250,26 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
             original_count,
             &mut extra,
             &mut out.matched,
+            &mut out.matched_extract,
             &mut info,
+            &folded_text_map,
             &mut view,
             false,
             0,
             0,
             &mut direct_uses,
             &mut fwd_spans,
+            &mut folded,
             &mut flipped,
         );
+        let folded_map: HashMap<Span, Option<u32>> = meter.each(folded).collect();
         let flipped_set: HashSet<Span> = meter.each(flipped).collect();
-        let spec_ctx = SpecContext { specialized: true, flipped: &flipped_set };
+        let spec_ctx = SpecContext {
+            specialized: true,
+            folded: &folded_map,
+            flipped: &flipped_set,
+            folded_text: &folded_text_map,
+        };
         lower_nodes(
             program,
             meter,
@@ -184,6 +277,7 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
             original_count,
             &mut extra,
             &mut out.matched,
+            &mut out.matched_extract,
             &mut info,
             spec_ctx,
             &mut view,
@@ -192,8 +286,7 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
         );
         comp.view = view;
         let cid = ComponentId(comp_idx);
-        info.specialized.insert(cid);
-        record_owned_flipped_ifs(meter, cid, &comp.view, &flipped_set, &mut info.flipped_ifs);
+        record_spec_info(meter, cid, &comp.view, spec_ctx, &mut info);
     }
     out.components.append(&mut extra);
     if !info.fallback_components.is_empty() {
@@ -211,7 +304,7 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
 }
 
 fn component_uses_enhanced_slots(comp: &ComponentDecl) -> bool {
-    comp.slots.iter().any(|s| s.name.is_some() || s.has_fallback)
+    comp.uses_has_slot || comp.slots.iter().any(|s| s.name.is_some() || s.has_fallback)
 }
 
 fn receiver_uses_enhanced_slots(program: &Checked, meter: &Meter, comp_idx: usize) -> bool {
@@ -397,7 +490,8 @@ fn lower_nodes(
     caller: &ComponentDecl,
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
-    matched_exprs: &mut [Option<Expr>],
+    matched_exprs: &mut Vec<Option<Expr>>,
+    matched_extract: &mut Vec<Option<MatchedExtract>>,
     info: &mut LoweredInfo,
     spec_ctx: SpecContext<'_>,
     nodes: &mut [ViewNode],
@@ -410,10 +504,10 @@ fn lower_nodes(
     for node in meter.each(nodes.iter_mut()) {
         match node {
             ViewNode::Element(el) => {
-                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx, &mut el.children, in_for, spec_depth);
+                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, matched_extract, info, spec_ctx, &mut el.children, in_for, spec_depth);
             }
             ViewNode::Use(used) => {
-                lower_use(program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx, used, in_for, spec_depth);
+                lower_use(program, meter, caller, base_components, extra, matched_exprs, matched_extract, info, spec_ctx, used, in_for, spec_depth);
             }
             ViewNode::For(row) => {
                 lower_for(
@@ -423,6 +517,7 @@ fn lower_nodes(
                     base_components,
                     extra,
                     matched_exprs,
+                    matched_extract,
                     info,
                     spec_ctx,
                     row,
@@ -438,6 +533,7 @@ fn lower_nodes(
                     base_components,
                     extra,
                     matched_exprs,
+                    matched_extract,
                     info,
                     spec_ctx,
                     core::slice::from_mut(then.as_mut()),
@@ -452,6 +548,7 @@ fn lower_nodes(
                         base_components,
                         extra,
                         matched_exprs,
+                        matched_extract,
                         info,
                         spec_ctx,
                         core::slice::from_mut(otherwise.as_mut()),
@@ -469,6 +566,7 @@ fn lower_nodes(
                         base_components,
                         extra,
                         matched_exprs,
+                        matched_extract,
                         info,
                         spec_ctx,
                         core::slice::from_mut(case.shows.as_mut()),
@@ -478,7 +576,7 @@ fn lower_nodes(
                 }
             }
             ViewNode::Children { fallback, .. } => {
-                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx, fallback, in_for, spec_depth);
+                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, matched_extract, info, spec_ctx, fallback, in_for, spec_depth);
             }
         }
     }
@@ -491,7 +589,8 @@ fn lower_for(
     caller: &ComponentDecl,
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
-    matched_exprs: &mut [Option<Expr>],
+    matched_exprs: &mut Vec<Option<Expr>>,
+    matched_extract: &mut Vec<Option<MatchedExtract>>,
     info: &mut LoweredInfo,
     spec_ctx: SpecContext<'_>,
     rows: &mut ForDecl,
@@ -506,6 +605,7 @@ fn lower_for(
             base_components,
             extra,
             matched_exprs,
+            matched_extract,
             info,
             spec_ctx,
             &mut rows.row,
@@ -543,6 +643,7 @@ fn lower_for(
         transferable: None,
         slot: cap.has_children.then_some(rows.span),
         slots: Vec::new(),
+        uses_has_slot: false,
         slot_fill: None,
         slot_uses: Vec::new(),
         props: cap.props,
@@ -568,6 +669,7 @@ fn lower_for(
         base_components,
         extra,
         matched_exprs,
+        matched_extract,
         info,
         spec_ctx,
         &mut body,
@@ -583,10 +685,7 @@ fn lower_for(
     synth.slot_uses = forwarded_uses;
     synth.view = body;
     let synth_cid = ComponentId(synth_index);
-    if spec_ctx.specialized {
-        info.specialized.insert(synth_cid);
-        record_owned_flipped_ifs(meter, synth_cid, &synth.view, spec_ctx.flipped, &mut info.flipped_ifs);
-    }
+    record_spec_info(meter, synth_cid, &synth.view, spec_ctx, info);
     extra.push(synth);
 
     rows.row = UseDecl {
@@ -622,6 +721,7 @@ fn lower_for(
             base_components,
             extra,
             matched_exprs,
+            matched_extract,
             info,
             spec_ctx,
             &mut rows.row,
@@ -648,7 +748,8 @@ fn build_slot_fill_component(
     caller: &ComponentDecl,
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
-    matched_exprs: &mut [Option<Expr>],
+    matched_exprs: &mut Vec<Option<Expr>>,
+    matched_extract: &mut Vec<Option<MatchedExtract>>,
     info: &mut LoweredInfo,
     spec_ctx: SpecContext<'_>,
     slot_span: Span,
@@ -693,6 +794,7 @@ fn build_slot_fill_component(
         transferable: None,
         slot: cap.has_children.then_some(slot_span),
         slots: Vec::new(),
+        uses_has_slot: false,
         slot_fill: Some(slot_fill_owner),
         slot_uses: Vec::new(),
         props: cap.props,
@@ -711,7 +813,7 @@ fn build_slot_fill_component(
         tests: Vec::new(),
         animator: None,
     };
-    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, info, spec_ctx, &mut body, 0, spec_depth);
+    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, matched_extract, info, spec_ctx, &mut body, 0, spec_depth);
     let mut forwarded_uses = Vec::new();
     collect_slot_target_uses(meter, base_components, extra, &body, &mut forwarded_uses);
 
@@ -739,10 +841,7 @@ fn build_slot_fill_component(
     synth.slot_uses = forwarded_uses;
     synth.view = body;
     let synth_cid = ComponentId(synth_index);
-    if spec_ctx.specialized {
-        info.specialized.insert(synth_cid);
-        record_owned_flipped_ifs(meter, synth_cid, &synth.view, spec_ctx.flipped, &mut info.flipped_ifs);
-    }
+    record_spec_info(meter, synth_cid, &synth.view, spec_ctx, info);
     let local_synth_idx = extra.len();
     extra.push(synth);
     if needs_carrier
@@ -800,6 +899,7 @@ fn push_passthrough_forward_fill(
         transferable: None,
         slot: Some(used.span),
         slots: Vec::new(),
+        uses_has_slot: false,
         slot_fill: Some(Some(spec_id)),
         slot_uses: Vec::new(),
         props: Vec::new(),
@@ -828,7 +928,8 @@ fn lower_use(
     caller: &ComponentDecl,
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
-    matched_exprs: &mut [Option<Expr>],
+    matched_exprs: &mut Vec<Option<Expr>>,
+    matched_extract: &mut Vec<Option<MatchedExtract>>,
     info: &mut LoweredInfo,
     spec_ctx: SpecContext<'_>,
     used: &mut UseDecl,
@@ -844,7 +945,7 @@ fn lower_use(
         return;
     }
     if enhanced {
-        lower_enhanced_use(program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx, used, in_for, spec_depth);
+        lower_enhanced_use(program, meter, caller, base_components, extra, matched_exprs, matched_extract, info, spec_ctx, used, in_for, spec_depth);
         return;
     }
     let children = core::mem::take(&mut used.children);
@@ -864,6 +965,7 @@ fn lower_use(
         base_components,
         extra,
         matched_exprs,
+        matched_extract,
         info,
         spec_ctx,
         used.span,
@@ -906,8 +1008,15 @@ fn lower_use(
     );
 
     let mut spec_view = core::mem::take(&mut spec_comp.view);
+    let empty_folded: HashMap<Span, Option<u32>> = HashMap::new();
     let empty_flipped: HashSet<Span> = HashSet::new();
-    let receiver_ctx = SpecContext { specialized: false, flipped: &empty_flipped };
+    let empty_folded_text: HashMap<Span, String> = HashMap::new();
+    let receiver_ctx = SpecContext {
+        specialized: false,
+        folded: &empty_folded,
+        flipped: &empty_flipped,
+        folded_text: &empty_folded_text,
+    };
     lower_nodes(
         program,
         meter,
@@ -915,6 +1024,7 @@ fn lower_use(
         base_components,
         extra,
         matched_exprs,
+        matched_extract,
         info,
         receiver_ctx,
         &mut spec_view,
@@ -984,7 +1094,8 @@ fn lower_enhanced_use(
     caller: &ComponentDecl,
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
-    matched_exprs: &mut [Option<Expr>],
+    matched_exprs: &mut Vec<Option<Expr>>,
+    matched_extract: &mut Vec<Option<MatchedExtract>>,
     info: &mut LoweredInfo,
     spec_ctx: SpecContext<'_>,
     used: &mut UseDecl,
@@ -1013,7 +1124,7 @@ fn lower_enhanced_use(
     let default_children = core::mem::take(&mut used.children);
     if !default_children.is_empty() {
         let built = build_slot_fill_component(
-            program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx,
+            program, meter, caller, base_components, extra, matched_exprs, matched_extract, info, spec_ctx,
             used.span, used.name.span, default_children, None, true, in_for, spec_depth,
         );
         let forward_fills = append_forwarded_slot_props(meter, &mut spec_comp, built.props);
@@ -1034,7 +1145,7 @@ fn lower_enhanced_use(
         }
         let slot_name = named.name.text.clone();
         let built = build_slot_fill_component(
-            program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx,
+            program, meter, caller, base_components, extra, matched_exprs, matched_extract, info, spec_ctx,
             named.span, used.name.span, named.nodes, None, true, in_for, spec_depth,
         );
         let forward_fills = append_forwarded_slot_props(meter, &mut spec_comp, built.props);
@@ -1049,12 +1160,26 @@ fn lower_enhanced_use(
         });
     }
 
+    let filled_keys: BTreeSet<Option<String>> = meter.each(slot_specs.keys()).cloned().collect();
+    let folded_text_map = if spec_comp.uses_has_slot {
+        fold_has_slot_in_component(
+            &mut spec_comp,
+            &filled_keys,
+            matched_exprs,
+            matched_extract,
+            meter,
+        )
+    } else {
+        HashMap::new()
+    };
+
     spec_comp.slot = any_has_children.then_some(used.span);
     spec_comp.slots = Vec::new();
 
     let mut spec_view = core::mem::take(&mut spec_comp.view);
     let mut direct_slot_uses: Vec<(Span, ComponentId)> = Vec::new();
     let mut forward_use_spans: Vec<Span> = Vec::new();
+    let mut folded: Vec<(Span, Option<u32>)> = Vec::new();
     let mut flipped: Vec<Span> = Vec::new();
     specialize_slots_in_nodes(
         program,
@@ -1064,17 +1189,26 @@ fn lower_enhanced_use(
         base_components,
         extra,
         matched_exprs,
+        matched_extract,
         info,
+        &folded_text_map,
         &mut spec_view,
         false,
         0,
         spec_depth.saturating_add(1),
         &mut direct_slot_uses,
         &mut forward_use_spans,
+        &mut folded,
         &mut flipped,
     );
+    let folded_map: HashMap<Span, Option<u32>> = meter.each(folded).collect();
     let flipped_set: HashSet<Span> = meter.each(flipped).collect();
-    let receiver_spec_ctx = SpecContext { specialized: true, flipped: &flipped_set };
+    let receiver_spec_ctx = SpecContext {
+        specialized: true,
+        folded: &folded_map,
+        flipped: &flipped_set,
+        folded_text: &folded_text_map,
+    };
     lower_nodes(
         program,
         meter,
@@ -1082,6 +1216,7 @@ fn lower_enhanced_use(
         base_components,
         extra,
         matched_exprs,
+        matched_extract,
         info,
         receiver_spec_ctx,
         &mut spec_view,
@@ -1099,8 +1234,7 @@ fn lower_enhanced_use(
     meter.charge(spec_name.len().saturating_add(1));
     spec_comp.name.text = spec_name;
     let spec_cid = ComponentId(spec_index);
-    info.specialized.insert(spec_cid);
-    record_owned_flipped_ifs(meter, spec_cid, &spec_comp.view, &flipped_set, &mut info.flipped_ifs);
+    record_spec_info(meter, spec_cid, &spec_comp.view, receiver_spec_ctx, info);
     extra.push(spec_comp);
 
     used.component = spec_cid;
@@ -1120,14 +1254,17 @@ fn specialize_slots_in_nodes(
     slot_specs: &BTreeMap<Option<String>, SlotSpec>,
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
-    matched_exprs: &mut [Option<Expr>],
+    matched_exprs: &mut Vec<Option<Expr>>,
+    matched_extract: &mut Vec<Option<MatchedExtract>>,
     info: &mut LoweredInfo,
+    owner_folded_text: &HashMap<Span, String>,
     nodes: &mut Vec<ViewNode>,
     in_use_children: bool,
     in_for: u32,
     spec_depth: usize,
     direct_slot_uses: &mut Vec<(Span, ComponentId)>,
     forward_use_spans: &mut Vec<Span>,
+    folded_ifs: &mut Vec<(Span, Option<u32>)>,
     flipped_ifs: &mut Vec<Span>,
 ) -> bool {
     let mut replaced = false;
@@ -1169,8 +1306,8 @@ fn specialize_slots_in_nodes(
                     replaced = true;
                 } else if !fallback.is_empty() {
                     if specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
-                        &mut fallback, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        &mut fallback, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                     ) {
                         replaced = true;
                     }
@@ -1179,8 +1316,8 @@ fn specialize_slots_in_nodes(
             }
             ViewNode::Element(mut el) => {
                 if specialize_slots_in_nodes(
-                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
-                    &mut el.children, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                    &mut el.children, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                 ) {
                     replaced = true;
                 }
@@ -1188,14 +1325,14 @@ fn specialize_slots_in_nodes(
             }
             ViewNode::Use(mut used) => {
                 let mut had = specialize_slots_in_nodes(
-                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
-                    &mut used.children, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                    &mut used.children, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                 );
                 let mut kept_named = Vec::with_capacity(used.named_slots.len());
                 for mut sf in meter.each(core::mem::take(&mut used.named_slots)) {
                     if specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
-                        &mut sf.nodes, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        &mut sf.nodes, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                     ) {
                         had = true;
                     }
@@ -1215,19 +1352,19 @@ fn specialize_slots_in_nodes(
             ViewNode::For(mut row) => {
                 let had = if row.inline {
                     specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
-                        &mut row.body, true, in_for.saturating_add(1), spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        &mut row.body, true, in_for.saturating_add(1), spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                     )
                 } else {
                     let mut h = specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
-                        &mut row.row.children, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        &mut row.row.children, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                     );
                     let mut kept_named = Vec::with_capacity(row.row.named_slots.len());
                     for mut sf in meter.each(core::mem::take(&mut row.row.named_slots)) {
                         if specialize_slots_in_nodes(
-                            program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
-                            &mut sf.nodes, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                            program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                            &mut sf.nodes, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                         ) {
                             h = true;
                         }
@@ -1247,22 +1384,47 @@ fn specialize_slots_in_nodes(
                 out.push(ViewNode::For(row));
             }
             ViewNode::If { span, keep, condition, written, then, otherwise } => {
+                if let ExprKind::Boolean(const_cond) = condition.kind {
+                    if const_cond {
+                        let mut then_nodes = vec![*then];
+                        specialize_slots_in_nodes(
+                            program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                            &mut then_nodes, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
+                        );
+                        folded_ifs.push((span, Some(0)));
+                        out.extend(meter.each(then_nodes));
+                    } else if let Some(o) = otherwise {
+                        let mut else_nodes = vec![*o];
+                        specialize_slots_in_nodes(
+                            program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                            &mut else_nodes, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
+                        );
+                        folded_ifs.push((span, Some(1)));
+                        out.extend(meter.each(else_nodes));
+                    } else {
+                        folded_ifs.push((span, None));
+                    }
+                    replaced = true;
+                    continue;
+                }
                 let mut then_nodes = vec![*then];
                 let mut then_direct = Vec::new();
                 let mut then_fwd = Vec::new();
+                let mut then_folded = Vec::new();
                 let mut then_flipped = Vec::new();
                 let r1 = specialize_slots_in_nodes(
-                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
-                    &mut then_nodes, in_use_children, in_for, spec_depth, &mut then_direct, &mut then_fwd, &mut then_flipped,
+                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                    &mut then_nodes, in_use_children, in_for, spec_depth, &mut then_direct, &mut then_fwd, &mut then_folded, &mut then_flipped,
                 );
                 let mut else_nodes = otherwise.map(|o| vec![*o]);
                 let mut else_direct = Vec::new();
                 let mut else_fwd = Vec::new();
+                let mut else_folded = Vec::new();
                 let mut else_flipped = Vec::new();
                 let r2 = if let Some(en) = &mut else_nodes {
                     specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
-                        en, in_use_children, in_for, spec_depth, &mut else_direct, &mut else_fwd, &mut else_flipped,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        en, in_use_children, in_for, spec_depth, &mut else_direct, &mut else_fwd, &mut else_folded, &mut else_flipped,
                     )
                 } else {
                     false
@@ -1273,6 +1435,7 @@ fn specialize_slots_in_nodes(
                 let then_empty = then_nodes.is_empty();
                 let else_empty = else_nodes.as_ref().is_none_or(Vec::is_empty);
                 if then_empty && else_empty {
+                    folded_ifs.push((span, None));
                     continue;
                 }
                 if then_empty {
@@ -1282,9 +1445,9 @@ fn specialize_slots_in_nodes(
                             end: span.end,
                         };
                         let packed = pack_branch_node(
-                            program, meter, owner, else_span, base_components, extra, matched_exprs, info,
-                            en, in_use_children, in_for, spec_depth, else_direct, else_fwd, else_flipped,
-                            direct_slot_uses, forward_use_spans, flipped_ifs,
+                            program, meter, owner, else_span, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                            en, in_use_children, in_for, spec_depth, else_direct, else_fwd, else_folded, else_flipped,
+                            direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                         );
                         flipped_ifs.push(span);
                         let neg_cond = Expr {
@@ -1304,9 +1467,9 @@ fn specialize_slots_in_nodes(
                     continue;
                 }
                 let packed_then = pack_branch_node(
-                    program, meter, owner, span, base_components, extra, matched_exprs, info,
-                    then_nodes, in_use_children, in_for, spec_depth, then_direct, then_fwd, then_flipped,
-                    direct_slot_uses, forward_use_spans, flipped_ifs,
+                    program, meter, owner, span, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                    then_nodes, in_use_children, in_for, spec_depth, then_direct, then_fwd, then_folded, then_flipped,
+                    direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                 );
                 let packed_else = else_nodes.filter(|en| !en.is_empty()).map(|en| {
                     let else_span = Span {
@@ -1314,9 +1477,9 @@ fn specialize_slots_in_nodes(
                         end: span.end,
                     };
                     Box::new(pack_branch_node(
-                        program, meter, owner, else_span, base_components, extra, matched_exprs, info,
-                        en, in_use_children, in_for, spec_depth, else_direct, else_fwd, else_flipped,
-                        direct_slot_uses, forward_use_spans, flipped_ifs,
+                        program, meter, owner, else_span, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        en, in_use_children, in_for, spec_depth, else_direct, else_fwd, else_folded, else_flipped,
+                        direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                     ))
                 });
                 out.push(ViewNode::If {
@@ -1329,6 +1492,29 @@ fn specialize_slots_in_nodes(
                 });
             }
             ViewNode::Match { span, arm, chosen, mut cases } => {
+                if let ExprKind::Number(n) = arm.kind
+                    && n.is_finite()
+                    && n >= 0.0
+                    && n.fract() == 0.0
+                {
+                    let idx = n as usize;
+                    if idx < cases.len() {
+                        meter.charge(idx);
+                        if let Some(chosen_case) = cases.into_iter().nth(idx) {
+                            let mut case_nodes = vec![*chosen_case.shows];
+                            specialize_slots_in_nodes(
+                                program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                                &mut case_nodes, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
+                            );
+                            folded_ifs.push((span, Some(u32::try_from(idx).unwrap_or(u32::MAX))));
+                            out.extend(meter.each(case_nodes));
+                        }
+                    } else {
+                        folded_ifs.push((span, None));
+                    }
+                    replaced = true;
+                    continue;
+                }
                 for case in meter.each(cases.iter_mut()) {
                     let mut case_nodes = vec![core::mem::replace(
                         case.shows.as_mut(),
@@ -1336,17 +1522,18 @@ fn specialize_slots_in_nodes(
                     )];
                     let mut case_direct = Vec::new();
                     let mut case_fwd = Vec::new();
+                    let mut case_folded = Vec::new();
                     let mut case_flipped = Vec::new();
                     if specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
-                        &mut case_nodes, in_use_children, in_for, spec_depth, &mut case_direct, &mut case_fwd, &mut case_flipped,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        &mut case_nodes, in_use_children, in_for, spec_depth, &mut case_direct, &mut case_fwd, &mut case_folded, &mut case_flipped,
                     ) {
                         replaced = true;
                     }
                     *case.shows = pack_branch_node(
-                        program, meter, owner, case.span, base_components, extra, matched_exprs, info,
-                        case_nodes, in_use_children, in_for, spec_depth, case_direct, case_fwd, case_flipped,
-                        direct_slot_uses, forward_use_spans, flipped_ifs,
+                        program, meter, owner, case.span, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        case_nodes, in_use_children, in_for, spec_depth, case_direct, case_fwd, case_folded, case_flipped,
+                        direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                     );
                 }
                 out.push(ViewNode::Match { span, arm, chosen, cases });
@@ -1365,17 +1552,21 @@ fn pack_branch_node(
     span: Span,
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
-    matched_exprs: &mut [Option<Expr>],
+    matched_exprs: &mut Vec<Option<Expr>>,
+    matched_extract: &mut Vec<Option<MatchedExtract>>,
     info: &mut LoweredInfo,
+    owner_folded_text: &HashMap<Span, String>,
     mut nodes: Vec<ViewNode>,
     in_use_children: bool,
     in_for: u32,
     spec_depth: usize,
     sub_direct: Vec<(Span, ComponentId)>,
     sub_fwd: Vec<Span>,
+    sub_folded: Vec<(Span, Option<u32>)>,
     sub_flipped: Vec<Span>,
     direct_slot_uses: &mut Vec<(Span, ComponentId)>,
     forward_use_spans: &mut Vec<Span>,
+    folded_ifs: &mut Vec<(Span, Option<u32>)>,
     flipped_ifs: &mut Vec<Span>,
 ) -> ViewNode {
     if nodes.len() == 1
@@ -1387,6 +1578,7 @@ fn pack_branch_node(
     {
         direct_slot_uses.extend(meter.each(sub_direct));
         forward_use_spans.extend(meter.each(sub_fwd));
+        folded_ifs.extend(meter.each(sub_folded));
         flipped_ifs.extend(meter.each(sub_flipped));
         return single;
     }
@@ -1417,6 +1609,7 @@ fn pack_branch_node(
         transferable: None,
         slot: cap.has_children.then_some(span),
         slots: Vec::new(),
+        uses_has_slot: false,
         slot_fill: None,
         slot_uses: Vec::new(),
         props: cap.props,
@@ -1435,9 +1628,15 @@ fn pack_branch_node(
         tests: Vec::new(),
         animator: None,
     };
+    let sub_folded_map: HashMap<Span, Option<u32>> = meter.each(sub_folded).collect();
     let sub_flipped_set: HashSet<Span> = meter.each(sub_flipped).collect();
-    let fb_spec_ctx = SpecContext { specialized: true, flipped: &sub_flipped_set };
-    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, info, fb_spec_ctx, &mut nodes, 0, spec_depth);
+    let fb_spec_ctx = SpecContext {
+        specialized: true,
+        folded: &sub_folded_map,
+        flipped: &sub_flipped_set,
+        folded_text: owner_folded_text,
+    };
+    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, matched_extract, info, fb_spec_ctx, &mut nodes, 0, spec_depth);
     let mut slot_uses = sub_direct;
     if !sub_fwd.is_empty() {
         collect_forwarded_slot_uses(meter, &nodes, &sub_fwd, &mut slot_uses);
@@ -1450,9 +1649,8 @@ fn pack_branch_node(
     synth.view = nodes;
     let has_slot_uses = !synth.slot_uses.is_empty();
     let fb_id = ComponentId(synth_index);
-    info.specialized.insert(fb_id);
     info.fallback_components.insert(fb_id);
-    record_owned_flipped_ifs(meter, fb_id, &synth.view, &sub_flipped_set, &mut info.flipped_ifs);
+    record_spec_info(meter, fb_id, &synth.view, fb_spec_ctx, info);
     extra.push(synth);
     if !in_use_children && has_slot_uses {
         direct_slot_uses.push((span, fb_id));
@@ -1512,6 +1710,7 @@ fn wrap_transferable_children(
         transferable: None,
         slot: Some(span),
         slots: Vec::new(),
+        uses_has_slot: false,
         slot_fill: Some(None),
         slot_uses: Vec::new(),
         props: Vec::new(),
@@ -1578,6 +1777,7 @@ fn wrap_transferable_nodes(
                     transferable: None,
                     slot: Some(span),
                     slots: Vec::new(),
+                    uses_has_slot: false,
                     slot_fill: None,
                     slot_uses: Vec::new(),
                     props: Vec::new(),
@@ -1859,7 +2059,8 @@ fn charge_expr_clone(meter: &Meter, root: &Expr) -> bool {
                 | Call::ReadFailed(_)
                 | Call::ReadFailure(_)
                 | Call::Current(_)
-                | Call::Env(_) => {}
+                | Call::Env(_)
+                | Call::HasSlot(_) => {}
             },
             ExprKind::Number(_)
             | ExprKind::Boolean(_)
@@ -2940,6 +3141,857 @@ fn collect_forwarded_slot_uses(meter: &Meter, nodes: &[ViewNode], spans: &[Span]
     }
 }
 
+trait ExprMutVisitor {
+    fn visit_expr(&mut self, expr: &mut Expr) -> bool;
+    fn visit_element_content(&mut self, _el_span: Span, content: &mut Content) {
+        self.visit_content(content);
+    }
+    fn visit_content(&mut self, content: &mut Content);
+    fn visit_shown(&mut self, shown: &mut Shown);
+    fn visit_attribute(&mut self, attr: &mut AttributeDecl) {
+        self.visit_shown(&mut attr.value);
+        if let Some(disabled) = &mut attr.disabled {
+            self.visit_shown(disabled);
+        }
+    }
+    fn visit_press(&mut self, press: &mut Press);
+    fn visit_fill(&mut self, fill: &mut Fill);
+}
+
+fn walk_element_fields_mut(meter: &Meter, el: &mut ElementDecl, v: &mut impl ExprMutVisitor) {
+    if let Some(content) = &mut el.content {
+        v.visit_element_content(el.span, content);
+    }
+    for attr in meter.each(el.attributes.iter_mut()) {
+        v.visit_attribute(attr);
+    }
+    if let FaceDecl::Running { slant: Some(slant), .. } = &mut el.face {
+        v.visit_attribute(slant);
+    }
+    for attr in meter.each(el.face_from.iter_mut()) {
+        v.visit_attribute(attr);
+    }
+    if let Some(disabled) = &mut el.disabled {
+        v.visit_shown(disabled);
+    }
+    if let Some(shared) = &mut el.shared_element {
+        v.visit_shown(shared);
+    }
+    for press in [
+        &mut el.press,
+        &mut el.swiperight,
+        &mut el.swipeleft,
+        &mut el.swipeup,
+        &mut el.swipedown,
+        &mut el.animationend,
+        &mut el.animationcue,
+        &mut el.transitionend,
+        &mut el.blur,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        v.visit_press(press);
+    }
+    if let Some(focus) = &mut el.focus {
+        v.visit_content(focus);
+    }
+    if let Some(overlay) = &mut el.overlay
+        && let Some(dismiss) = &mut overlay.dismiss
+    {
+        v.visit_press(dismiss);
+    }
+    if let Some(input) = &mut el.input {
+        v.visit_element_content(el.span, &mut input.value);
+        if let Some(placeholder) = &mut input.placeholder {
+            v.visit_content(placeholder);
+        }
+        if let Some(change) = &mut input.change {
+            v.visit_press(change);
+        }
+        if let Some(submit) = &mut input.submit {
+            v.visit_press(submit);
+        }
+    }
+    if let Some(scroll) = &mut el.scroll {
+        if let Some(index) = &mut scroll.index {
+            v.visit_content(index);
+        }
+        if let Some(scroll_to) = &mut scroll.scroll_to {
+            v.visit_content(scroll_to);
+        }
+        if let Some(change) = &mut scroll.change {
+            v.visit_press(change);
+        }
+    }
+    if let Some(toggle) = &mut el.toggle {
+        v.visit_content(&mut toggle.checked);
+        if let Some(change) = &mut toggle.change {
+            v.visit_press(change);
+        }
+    }
+    if let Some(slider) = &mut el.slider {
+        v.visit_content(&mut slider.value);
+        v.visit_content(&mut slider.min);
+        v.visit_content(&mut slider.max);
+        if let Some(step) = &mut slider.step {
+            v.visit_content(step);
+        }
+        if let Some(change) = &mut slider.change {
+            v.visit_press(change);
+        }
+    }
+    if let Some(progress) = &mut el.progress {
+        v.visit_content(&mut progress.value);
+        v.visit_content(&mut progress.max);
+    }
+    if let Some(select) = &mut el.select {
+        v.visit_content(&mut select.value);
+        if let Some(placeholder) = &mut select.placeholder {
+            v.visit_content(placeholder);
+        }
+        if let Some(change) = &mut select.change {
+            v.visit_press(change);
+        }
+    }
+    if let Some(option) = &mut el.option {
+        v.visit_content(&mut option.value);
+        v.visit_content(&mut option.label);
+    }
+    if let Some(choices) = &mut el.picture_choices {
+        v.visit_expr(&mut choices.expr);
+    }
+    if let Some(runtime) = &mut el.runtime_picture {
+        v.visit_expr(&mut runtime.expr);
+    }
+    if let Some(video) = &mut el.video {
+        match &mut video.source {
+            crate::checked::VideoSource::Choices(expr, _) | crate::checked::VideoSource::Runtime(expr) => {
+                v.visit_expr(expr);
+            }
+            crate::checked::VideoSource::One(_) | crate::checked::VideoSource::Empty => {}
+        }
+        if let Some(crate::checked::VideoPoster::Choices(expr, _) | crate::checked::VideoPoster::Runtime(expr)) = &mut video.poster {
+            v.visit_expr(expr);
+        }
+        for shown in [
+            &mut video.paused,
+            &mut video.muted,
+            &mut video.looping,
+            &mut video.volume,
+            &mut video.playback_rate,
+            &mut video.current_time,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            v.visit_shown(shown);
+        }
+        for press in [
+            &mut video.ended,
+            &mut video.pause,
+            &mut video.playing,
+            &mut video.timeupdate,
+            &mut video.durationchange,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            v.visit_press(press);
+        }
+    }
+    if let Some(canvas) = &mut el.canvas {
+        for input in meter.each(canvas.inputs.iter_mut()) {
+            if let crate::checked::CanvasInputValue::Value(shown) = &mut input.value {
+                v.visit_shown(shown);
+            }
+        }
+        for ev in meter.each(canvas.events.iter_mut()) {
+            if let Some(action) = &mut ev.action {
+                v.visit_press(action);
+            }
+        }
+    }
+    if let Some(shader) = &mut el.shader {
+        for shown in [&mut shader.paused, &mut shader.time_scale, &mut shader.resolution_scale, &mut shader.depth]
+            .into_iter()
+            .flatten()
+        {
+            v.visit_shown(shown);
+        }
+        for input in meter.each(shader.inputs.iter_mut()) {
+            match &mut input.value {
+                crate::checked::ShaderInputValue::Value(shown) => v.visit_shown(shown),
+                crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                    v.visit_expr(expr);
+                }
+                crate::checked::ShaderInputValue::Vec(_)
+                | crate::checked::ShaderInputValue::Image(_)
+                | crate::checked::ShaderInputValue::Video(_) => {}
+            }
+        }
+    }
+    for effect in meter.each(el.shader_effects.iter_mut()) {
+        for shown in [
+            &mut effect.enabled,
+            &mut effect.max_sample_offset,
+            &mut effect.paused,
+            &mut effect.time_scale,
+            &mut effect.resolution_scale,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            v.visit_shown(shown);
+        }
+        for input in meter.each(effect.inputs.iter_mut()) {
+            match &mut input.value {
+                crate::checked::ShaderInputValue::Value(shown) => v.visit_shown(shown),
+                crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                    v.visit_expr(expr);
+                }
+                crate::checked::ShaderInputValue::Vec(_)
+                | crate::checked::ShaderInputValue::Image(_)
+                | crate::checked::ShaderInputValue::Video(_) => {}
+            }
+        }
+    }
+    if let Some(paint) = &mut el.shader_paint {
+        for shown in [&mut paint.opacity, &mut paint.paused, &mut paint.time_scale].into_iter().flatten() {
+            v.visit_shown(shown);
+        }
+        for input in meter.each(paint.inputs.iter_mut()) {
+            match &mut input.value {
+                crate::checked::ShaderInputValue::Value(shown) => v.visit_shown(shown),
+                crate::checked::ShaderInputValue::ImageChoices(expr, _)
+                | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
+                    v.visit_expr(expr);
+                }
+                crate::checked::ShaderInputValue::Vec(_)
+                | crate::checked::ShaderInputValue::Image(_)
+                | crate::checked::ShaderInputValue::Video(_) => {}
+            }
+        }
+    }
+    if let Some(model) = &mut el.model3d {
+        for shown in [
+            &mut model.yaw,
+            &mut model.pitch,
+            &mut model.distance,
+            &mut model.fov,
+            &mut model.orbit,
+            &mut model.auto_rotate,
+            &mut model.exposure,
+            &mut model.clip,
+            &mut model.clip_time,
+            &mut model.paused,
+            &mut model.shadow,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            v.visit_shown(shown);
+        }
+    }
+    if let Some(scene3d) = &mut el.scene3d {
+        for shown in [
+            &mut scene3d.paused,
+            &mut scene3d.time_scale,
+            &mut scene3d.exposure,
+            &mut scene3d.resolution_scale,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            v.visit_shown(shown);
+        }
+        if let Some(crate::checked::Scene3dEnvironment::Bound(expr)) = &mut scene3d.environment {
+            v.visit_expr(expr);
+        }
+        for input in meter.each(scene3d.inputs.iter_mut()) {
+            if let crate::checked::Scene3dInputValue::Value(shown) = &mut input.value {
+                v.visit_shown(shown);
+            }
+        }
+        for ev in meter.each(scene3d.events.iter_mut()) {
+            if let Some(action) = &mut ev.action {
+                v.visit_press(action);
+            }
+        }
+    }
+    if let Some(app) = &mut el.app {
+        for attr in meter.each(app.data_attrs.iter_mut()) {
+            v.visit_shown(&mut attr.value);
+        }
+        for ev in meter.each(app.events.iter_mut()) {
+            v.visit_press(&mut ev.press);
+        }
+    }
+    if let Some(svg) = &mut el.svg {
+        for part in meter.each(svg.parts.iter_mut()) {
+            walk_element_fields_mut(meter, part, v);
+        }
+    }
+    if let Some(drawn) = &mut el.part {
+        for part in meter.each(drawn.parts.iter_mut()) {
+            walk_element_fields_mut(meter, part, v);
+        }
+    }
+}
+
+fn fold_has_slot_in_component(
+    comp: &mut ComponentDecl,
+    filled: &BTreeSet<Option<String>>,
+    matched_exprs: &mut Vec<Option<Expr>>,
+    matched_extract: &mut Vec<Option<MatchedExtract>>,
+    meter: &Meter,
+) -> HashMap<Span, String> {
+    let mut folder = HasSlotFolder {
+        meter,
+        filled,
+        matched_exprs,
+        matched_extract,
+        matched_remap: HashMap::new(),
+        folded_text: HashMap::new(),
+    };
+    for state in meter.each(comp.states.iter_mut()) {
+        folder.visit_expr(&mut state.value);
+    }
+    for derive in meter.each(comp.derives.iter_mut()) {
+        folder.visit_expr(&mut derive.value);
+    }
+    for action in meter.each(comp.actions.iter_mut()) {
+        folder.fold_steps(&mut action.steps);
+    }
+    for read in meter.each(comp.reads.iter_mut()) {
+        for arg in meter.each(read.arguments.iter_mut()) {
+            folder.visit_expr(&mut arg.value);
+        }
+        if let Some(when) = &mut read.when {
+            folder.visit_expr(when);
+        }
+    }
+    for task in meter.each(comp.tasks.iter_mut()) {
+        folder.visit_expr(&mut task.when);
+        if let Some(key) = &mut task.key {
+            folder.visit_expr(key);
+        }
+        folder.visit_expr(&mut task.waits);
+        folder.visit_expr(&mut task.open);
+    }
+    folder.fold_nodes(&mut comp.view);
+    comp.uses_has_slot = false;
+    folder.folded_text
+}
+
+struct HasSlotFolder<'a> {
+    meter: &'a Meter,
+    filled: &'a BTreeSet<Option<String>>,
+    matched_exprs: &'a mut Vec<Option<Expr>>,
+    matched_extract: &'a mut Vec<Option<MatchedExtract>>,
+    matched_remap: HashMap<usize, usize>,
+    folded_text: HashMap<Span, String>,
+}
+
+impl<'a> HasSlotFolder<'a> {
+    fn fold_nodes(&mut self, nodes: &mut [ViewNode]) {
+        for node in self.meter.each(nodes.iter_mut()) {
+            match node {
+                ViewNode::Element(el) => {
+                    walk_element_fields_mut(self.meter, el, self);
+                    self.fold_nodes(&mut el.children);
+                }
+                ViewNode::Use(used) => self.fold_use(used),
+                ViewNode::For(row) => {
+                    self.visit_expr(&mut row.list);
+                    self.visit_expr(&mut row.key);
+                    if row.inline {
+                        self.fold_nodes(&mut row.body);
+                    } else {
+                        self.fold_use(&mut row.row);
+                    }
+                }
+                ViewNode::If { condition, then, otherwise, .. } => {
+                    self.visit_expr(condition);
+                    self.fold_nodes(core::slice::from_mut(then.as_mut()));
+                    if let Some(other) = otherwise {
+                        self.fold_nodes(core::slice::from_mut(other.as_mut()));
+                    }
+                }
+                ViewNode::Match { arm, cases, .. } => {
+                    self.visit_expr(arm);
+                    if let ExprKind::Match { cases: arm_cases, .. } = &mut arm.kind {
+                        for arm_case in self.meter.each(arm_cases.iter_mut()) {
+                            if let Some(id) = &mut arm_case.declares {
+                                self.remap_matched_id(id);
+                            }
+                            for (id, _) in self.meter.each(arm_case.bindings.iter_mut()) {
+                                self.remap_matched_id(id);
+                            }
+                        }
+                    }
+                    for case in self.meter.each(cases.iter_mut()) {
+                        self.fold_nodes(core::slice::from_mut(case.shows.as_mut()));
+                    }
+                }
+                ViewNode::Children { fallback, .. } => {
+                    self.fold_nodes(fallback);
+                }
+            }
+        }
+    }
+
+    fn fold_use(&mut self, used: &mut UseDecl) {
+        for fill in self.meter.each(used.fills.iter_mut()) {
+            self.visit_fill(fill);
+        }
+        if let Some((_, slot_fills)) = &mut used.slot_fill {
+            for fill in self.meter.each(slot_fills.iter_mut()) {
+                self.visit_fill(fill);
+            }
+        }
+        for attr in self.meter.each(used.attributes.iter_mut()) {
+            self.visit_attribute(attr);
+        }
+        if let Some(shared) = &mut used.shared_element {
+            self.visit_shown(shared);
+        }
+        self.fold_nodes(&mut used.children);
+        for sf in self.meter.each(used.named_slots.iter_mut()) {
+            self.fold_nodes(&mut sf.nodes);
+        }
+    }
+
+    fn fold_steps(&mut self, steps: &mut Vec<ActionStep>) {
+        let input = core::mem::take(steps);
+        let mut out = Vec::with_capacity(input.len());
+        for mut step in self.meter.each(input) {
+            match &mut step {
+                ActionStep::Assign { value, .. } | ActionStep::Let { value, .. } => {
+                    self.visit_expr(value);
+                }
+                ActionStep::If { condition, then, otherwise, .. } => {
+                    self.visit_expr(condition);
+                    self.fold_steps(then);
+                    if let Some(other) = otherwise {
+                        self.fold_steps(other);
+                    }
+                    if let ExprKind::Boolean(b) = condition.kind {
+                        if b {
+                            out.extend(self.meter.each(core::mem::take(then)));
+                        } else if let Some(other) = otherwise.take() {
+                            out.extend(self.meter.each(other));
+                        }
+                        continue;
+                    }
+                }
+                ActionStep::Match { subject, cases, .. } => {
+                    self.visit_expr(subject);
+                    for case in self.meter.each(cases.iter_mut()) {
+                        self.fold_steps(&mut case.steps);
+                    }
+                }
+                ActionStep::SendInto { arguments, .. } | ActionStep::Send { arguments, .. } => {
+                    for arg in self.meter.each(arguments.iter_mut()) {
+                        self.visit_expr(&mut arg.value);
+                    }
+                }
+                ActionStep::Action { arguments, .. } | ActionStep::Prop { arguments, .. } => {
+                    for arg in self.meter.each(arguments.iter_mut()) {
+                        self.visit_expr(arg);
+                    }
+                }
+                ActionStep::Haptic { preset, intensity, .. } => {
+                    self.visit_expr(preset);
+                    if let Some(intensity) = intensity {
+                        self.visit_expr(intensity);
+                    }
+                }
+                ActionStep::Request { .. } | ActionStep::Clear { .. } | ActionStep::Refresh { .. } | ActionStep::Fire { .. } => {}
+            }
+            out.push(step);
+        }
+        *steps = out;
+    }
+
+    fn remap_matched_id(&mut self, id: &mut usize) -> bool {
+        let old = *id;
+        if let Some(&mapped) = self.matched_remap.get(&old) {
+            *id = mapped;
+            return mapped != old;
+        }
+        let Some(Some(subj)) = self.matched_exprs.get(old) else {
+            return false;
+        };
+        let mut cloned = subj.clone();
+        if !charge_expr_clone(self.meter, &cloned) {
+            return false;
+        }
+        let new_id = self.matched_exprs.len();
+        self.matched_exprs.push(None);
+        if self.matched_extract.len() < new_id {
+            self.meter.charge(new_id.saturating_sub(self.matched_extract.len()));
+            self.matched_extract.resize(new_id, None);
+        }
+        let extract = self.matched_extract.get(old).cloned().flatten();
+        self.matched_extract.push(extract);
+        self.matched_remap.insert(old, new_id);
+        self.visit_expr(&mut cloned);
+        if let Some(slot) = self.matched_exprs.get_mut(new_id) {
+            *slot = Some(cloned);
+        }
+        *id = new_id;
+        true
+    }
+}
+
+impl ExprMutVisitor for HasSlotFolder<'_> {
+    fn visit_element_content(&mut self, el_span: Span, content: &mut Content) {
+        let changed = match content {
+            Content::Fixed(expr) | Content::Bound(expr) => self.visit_expr(expr),
+        };
+        if changed {
+            let expr = match content {
+                Content::Fixed(expr) | Content::Bound(expr) => expr,
+            };
+            if let ExprKind::Text(ref text) = expr.kind {
+                self.meter.charge(text.len().saturating_add(1));
+                self.folded_text.insert(el_span, text.clone());
+                if let Content::Bound(bound) = content {
+                    let moved = core::mem::replace(
+                        bound,
+                        Expr { span: bound.span, ty: Ty::Text, kind: ExprKind::None },
+                    );
+                    *content = Content::Fixed(moved);
+                }
+            }
+        }
+    }
+
+    fn visit_content(&mut self, content: &mut Content) {
+        match content {
+            Content::Fixed(expr) | Content::Bound(expr) => {
+                self.visit_expr(expr);
+            }
+        }
+    }
+
+    fn visit_shown(&mut self, shown: &mut Shown) {
+        match shown {
+            Shown::Fixed(expr) | Shown::Bound(expr) => {
+                self.visit_expr(expr);
+            }
+            Shown::Chosen { condition, then, otherwise } => {
+                self.visit_expr(condition);
+                self.visit_shown(then);
+                self.visit_shown(otherwise);
+                if let ExprKind::Boolean(b) = condition.kind {
+                    let chosen = if b {
+                        core::mem::replace(then.as_mut(), Shown::Keyword(String::new()))
+                    } else {
+                        core::mem::replace(otherwise.as_mut(), Shown::Keyword(String::new()))
+                    };
+                    *shown = chosen;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_press(&mut self, press: &mut Press) {
+        match press {
+            Press::Action { arguments, .. } | Press::Prop { arguments, .. } => {
+                for arg in self.meter.each(arguments.iter_mut()) {
+                    self.visit_expr(arg);
+                }
+            }
+        }
+    }
+
+    fn visit_fill(&mut self, fill: &mut Fill) {
+        match fill {
+            Fill::Value(expr) => {
+                self.visit_expr(expr);
+            }
+            Fill::Action { leading, .. } | Fill::Prop { leading, .. } => {
+                for arg in self.meter.each(leading.iter_mut()) {
+                    self.visit_expr(arg);
+                }
+            }
+            Fill::Request { .. } => {}
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &mut Expr) -> bool {
+        if !self.meter.charge(1) {
+            return false;
+        }
+        let mut changed = false;
+        match &mut expr.kind {
+            ExprKind::Call(Call::HasSlot(slot)) => {
+                expr.kind = ExprKind::Boolean(self.filled.contains(slot));
+                return true;
+            }
+            ExprKind::Read(Read::Matched(id)) => {
+                return self.remap_matched_id(id);
+            }
+            ExprKind::Number(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Text(_)
+            | ExprKind::None
+            | ExprKind::Duration(_)
+            | ExprKind::Read(_)
+            | ExprKind::Refused => return false,
+            ExprKind::Template(parts) => {
+                for part in self.meter.each(parts.iter_mut()) {
+                    if let Part::Value(v) = part {
+                        changed |= self.visit_expr(v);
+                    }
+                }
+            }
+            ExprKind::List(items) => {
+                for item in self.meter.each(items.iter_mut()) {
+                    changed |= self.visit_expr(item);
+                }
+            }
+            ExprKind::Field { of, .. }
+            | ExprKind::Unwrap(of)
+            | ExprKind::Not(of)
+            | ExprKind::Negative(of)
+            | ExprKind::IsVariant { value: of, .. }
+            | ExprKind::Given { value: of, .. }
+            | ExprKind::As(of) => {
+                changed |= self.visit_expr(of);
+            }
+            ExprKind::Index { of, index } => {
+                changed |= self.visit_expr(of);
+                changed |= self.visit_expr(index);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                changed |= self.visit_expr(left);
+                changed |= self.visit_expr(right);
+            }
+            ExprKind::If { condition, then, otherwise } => {
+                changed |= self.visit_expr(condition);
+                changed |= self.visit_expr(then);
+                changed |= self.visit_expr(otherwise);
+            }
+            ExprKind::Match { value, cases } => {
+                changed |= self.visit_expr(value);
+                for case in self.meter.each(cases.iter_mut()) {
+                    changed |= self.visit_expr(&mut case.value);
+                }
+            }
+            ExprKind::Call(call) => match call {
+                Call::Function { arguments, .. } => {
+                    for arg in self.meter.each(arguments.iter_mut()) {
+                        changed |= self.visit_expr(&mut arg.value);
+                    }
+                }
+                Call::Shape { spread, fields, .. } => {
+                    if let Some(base) = spread.as_deref_mut() {
+                        changed |= self.visit_expr(base);
+                    }
+                    for field in self.meter.each(fields.iter_mut()) {
+                        if let crate::checked::ShapeField::Explicit(e) = field {
+                            changed |= self.visit_expr(e);
+                        }
+                    }
+                }
+                Call::TaggedVariant { arguments, .. } => {
+                    for arg in self.meter.each(arguments.iter_mut()) {
+                        changed |= self.visit_expr(arg);
+                    }
+                }
+                Call::Since(of)
+                | Call::Valid { of, .. }
+                | Call::Problem { of, .. }
+                | Call::BuiltinLength(of)
+                | Call::BuiltinAbs(of)
+                | Call::BuiltinParseInt(of)
+                | Call::BuiltinParseNumber(of)
+                | Call::BuiltinRound { value: of, .. }
+                | Call::BuiltinSum { list: of, .. }
+                | Call::BuiltinSortBy { list: of, .. } => {
+                    changed |= self.visit_expr(of);
+                }
+                Call::BuiltinParseDigits { text, width } => {
+                    changed |= self.visit_expr(text);
+                    changed |= self.visit_expr(width);
+                }
+                Call::BuiltinMap { list, body, .. }
+                | Call::BuiltinFilter { list, body, .. }
+                | Call::BuiltinFind { list, body, .. }
+                | Call::BuiltinAny { list, body, .. }
+                | Call::BuiltinAll { list, body, .. }
+                | Call::BuiltinCount { list, body, .. } => {
+                    changed |= self.visit_expr(list);
+                    changed |= self.visit_expr(body);
+                }
+                Call::BuiltinContains { list, value }
+                | Call::BuiltinRemove { list, value }
+                | Call::BuiltinAppend { list, value }
+                | Call::BuiltinToggle { list, value } => {
+                    changed |= self.visit_expr(list);
+                    changed |= self.visit_expr(value);
+                }
+                Call::Router(router) => match router {
+                    RouterCall::New => {}
+                    RouterCall::Path { values, .. } => {
+                        for v in self.meter.each(values.iter_mut()) {
+                            changed |= self.visit_expr(v);
+                        }
+                    }
+                    RouterCall::Change { router, place, .. } => {
+                        changed |= self.visit_expr(router);
+                        if let Some(place) = place {
+                            changed |= self.visit_expr(place);
+                        }
+                    }
+                    RouterCall::Top { router } | RouterCall::Depth { router } => {
+                        changed |= self.visit_expr(router);
+                    }
+                    RouterCall::Query { entry, .. } => {
+                        changed |= self.visit_expr(entry);
+                    }
+                },
+                Call::Pending(_)
+                | Call::Failed(_)
+                | Call::Failure(_)
+                | Call::ReadPending(_)
+                | Call::ReadFailed(_)
+                | Call::ReadFailure(_)
+                | Call::Current(_)
+                | Call::Env(_)
+                | Call::HasSlot(_) => {}
+            },
+        }
+        if !changed {
+            return false;
+        }
+        // Constant-fold boolean, conditional, template, and match expressions
+        // simplified by `has_slot(...)`.
+        match &mut expr.kind {
+            ExprKind::Not(inner) => {
+                if let ExprKind::Boolean(b) = inner.kind {
+                    expr.kind = ExprKind::Boolean(!b);
+                }
+            }
+            ExprKind::Binary { operator, left, right } => match operator {
+                Operator::And => match (&left.kind, &right.kind) {
+                    (ExprKind::Boolean(false), _) | (_, ExprKind::Boolean(false)) => {
+                        expr.kind = ExprKind::Boolean(false);
+                    }
+                    (ExprKind::Boolean(true), _) => {
+                        let r = core::mem::replace(right.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None });
+                        *expr = r;
+                    }
+                    (_, ExprKind::Boolean(true)) => {
+                        let l = core::mem::replace(left.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None });
+                        *expr = l;
+                    }
+                    _ => {}
+                },
+                Operator::Or => match (&left.kind, &right.kind) {
+                    (ExprKind::Boolean(true), _) | (_, ExprKind::Boolean(true)) => {
+                        expr.kind = ExprKind::Boolean(true);
+                    }
+                    (ExprKind::Boolean(false), _) => {
+                        let r = core::mem::replace(right.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None });
+                        *expr = r;
+                    }
+                    (_, ExprKind::Boolean(false)) => {
+                        let l = core::mem::replace(left.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None });
+                        *expr = l;
+                    }
+                    _ => {}
+                },
+                Operator::Equal => {
+                    if let (ExprKind::Boolean(a), ExprKind::Boolean(b)) = (&left.kind, &right.kind) {
+                        expr.kind = ExprKind::Boolean(*a == *b);
+                    }
+                }
+                Operator::NotEqual => {
+                    if let (ExprKind::Boolean(a), ExprKind::Boolean(b)) = (&left.kind, &right.kind) {
+                        expr.kind = ExprKind::Boolean(*a != *b);
+                    }
+                }
+                _ => {}
+            },
+            ExprKind::If { condition, then, otherwise } => {
+                if let ExprKind::Boolean(b) = condition.kind {
+                    let chosen = if b {
+                        core::mem::replace(then.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None })
+                    } else {
+                        core::mem::replace(otherwise.as_mut(), Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None })
+                    };
+                    *expr = chosen;
+                }
+            }
+            ExprKind::Template(parts) => {
+                let all_text = self.meter.each(parts.iter()).all(|p| {
+                    matches!(p, Part::Text(_) | Part::Value(Expr { kind: ExprKind::Text(_), .. }))
+                });
+                if all_text {
+                    let mut joined = String::new();
+                    for part in self.meter.each(parts.iter()) {
+                        match part {
+                            Part::Text(s) | Part::Value(Expr { kind: ExprKind::Text(s), .. }) => {
+                                self.meter.charge(s.len());
+                                joined.push_str(s);
+                            }
+                            Part::Value(_) => {}
+                        }
+                    }
+                    expr.kind = ExprKind::Text(joined);
+                }
+            }
+            ExprKind::Match { value, cases } => {
+                let matched_idx = match &value.kind {
+                    ExprKind::None => self
+                        .meter
+                        .each(cases.iter().enumerate())
+                        .find_map(|(i, c)| matches!(c.pattern, Pattern::None | Pattern::NotGiven).then_some(i)),
+                    ExprKind::Text(s) => self.meter.each(cases.iter().enumerate()).find_map(|(i, c)| match &c.pattern {
+                        Pattern::Text(vs) if self.meter.each(vs).any(|v| v == s) => Some(i),
+                        Pattern::Else => Some(i),
+                        _ => None,
+                    }),
+                    ExprKind::Number(n) => {
+                        let cn = if *n == 0.0 { 0.0 } else { *n };
+                        self.meter.each(cases.iter().enumerate()).find_map(|(i, c)| match &c.pattern {
+                            Pattern::Number(vs) if self.meter.each(vs).any(|&v| v == cn) => Some(i),
+                            Pattern::Else => Some(i),
+                            _ => None,
+                        })
+                    }
+                    ExprKind::Read(Read::Value { of, value: v }) => self.meter.each(cases.iter().enumerate()).find_map(|(i, c)| match &c.pattern {
+                        Pattern::Enum { of: pat_of, values } if pat_of == of && self.meter.each(values).any(|m| m == v) => Some(i),
+                        Pattern::Else => Some(i),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                if let Some(idx) = matched_idx
+                    && let Some(case) = cases.get_mut(idx)
+                    && case.declares.is_none()
+                    && case.bindings.is_empty()
+                {
+                    let chosen = core::mem::replace(
+                        &mut case.value,
+                        Expr { span: expr.span, ty: expr.ty.clone(), kind: ExprKind::None },
+                    );
+                    *expr = chosen;
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ValueKey {
     Prop(usize),
@@ -3084,6 +4136,13 @@ impl<'a> Capture<'a> {
                                 self.bound_matched.insert(id);
                                 declared.push(id);
                             }
+                            for &(id, _) in self.meter.each(&case.bindings) {
+                                if let Some(Some(subject)) = matched_exprs.get_mut(id) {
+                                    self.rewrite_expr(subject);
+                                }
+                                self.bound_matched.insert(id);
+                                declared.push(id);
+                            }
                         }
                     }
                     for case in self.meter.each(cases.iter_mut()) {
@@ -3102,288 +4161,24 @@ impl<'a> Capture<'a> {
     }
 
     fn rewrite_element(&mut self, el: &mut ElementDecl, matched_exprs: &mut [Option<Expr>]) {
-        if let Some(content) = &mut el.content {
-            self.rewrite_content(content);
-        }
-        for attr in self.meter.each(el.attributes.iter_mut()) {
-            self.rewrite_attribute(attr);
-        }
-        if let FaceDecl::Running { slant: Some(slant), .. } = &mut el.face {
-            self.rewrite_attribute(slant);
-        }
-        for attr in self.meter.each(el.face_from.iter_mut()) {
-            self.rewrite_attribute(attr);
-        }
-        if let Some(disabled) = &mut el.disabled {
-            self.rewrite_shown(disabled);
-        }
-        if let Some(shared) = &mut el.shared_element {
-            self.rewrite_shown(shared);
-        }
-        for press in [&mut el.press, &mut el.swiperight, &mut el.swipeleft, &mut el.swipeup, &mut el.swipedown, &mut el.animationend, &mut el.animationcue, &mut el.transitionend, &mut el.blur] {
-            if let Some(press) = press {
-                self.rewrite_press(press);
-            }
-        }
-        if let Some(focus) = &mut el.focus {
-            self.rewrite_content(focus);
-        }
-        if let Some(overlay) = &mut el.overlay
-            && let Some(dismiss) = &mut overlay.dismiss
-        {
-            self.rewrite_press(dismiss);
-        }
-        if let Some(input) = &mut el.input {
-            self.rewrite_content(&mut input.value);
-            if let Some(placeholder) = &mut input.placeholder {
-                self.rewrite_content(placeholder);
-            }
-            if let Some(change) = &mut input.change {
-                self.rewrite_press(change);
-            }
-            if let Some(submit) = &mut input.submit {
-                self.rewrite_press(submit);
-            }
-        }
-        if let Some(scroll) = &mut el.scroll {
-            if let Some(index) = &mut scroll.index {
-                self.rewrite_content(index);
-            }
-            if let Some(scroll_to) = &mut scroll.scroll_to {
-                self.rewrite_content(scroll_to);
-            }
-            if let Some(change) = &mut scroll.change {
-                self.rewrite_press(change);
-            }
-        }
-        if let Some(toggle) = &mut el.toggle {
-            self.rewrite_content(&mut toggle.checked);
-            if let Some(change) = &mut toggle.change {
-                self.rewrite_press(change);
-            }
-        }
-        if let Some(slider) = &mut el.slider {
-            self.rewrite_content(&mut slider.value);
-            self.rewrite_content(&mut slider.min);
-            self.rewrite_content(&mut slider.max);
-            if let Some(step) = &mut slider.step {
-                self.rewrite_content(step);
-            }
-            if let Some(change) = &mut slider.change {
-                self.rewrite_press(change);
-            }
-        }
-        if let Some(progress) = &mut el.progress {
-            self.rewrite_content(&mut progress.value);
-            self.rewrite_content(&mut progress.max);
-        }
-        if let Some(select) = &mut el.select {
-            self.rewrite_content(&mut select.value);
-            if let Some(placeholder) = &mut select.placeholder {
-                self.rewrite_content(placeholder);
-            }
-            if let Some(change) = &mut select.change {
-                self.rewrite_press(change);
-            }
-        }
-        if let Some(option) = &mut el.option {
-            self.rewrite_content(&mut option.value);
-            self.rewrite_content(&mut option.label);
-        }
-        if let Some(choices) = &mut el.picture_choices {
-            self.rewrite_expr(&mut choices.expr);
-        }
-        if let Some(runtime) = &mut el.runtime_picture {
-            self.rewrite_expr(&mut runtime.expr);
-        }
-        if let Some(video) = &mut el.video {
-            match &mut video.source {
-                crate::checked::VideoSource::Choices(expr, _) | crate::checked::VideoSource::Runtime(expr) => {
-                    self.rewrite_expr(expr);
-                }
-                crate::checked::VideoSource::One(_) | crate::checked::VideoSource::Empty => {}
-            }
-            if let Some(crate::checked::VideoPoster::Choices(expr, _) | crate::checked::VideoPoster::Runtime(expr)) = &mut video.poster {
-                self.rewrite_expr(expr);
-            }
-            for shown in [
-                &mut video.paused,
-                &mut video.muted,
-                &mut video.looping,
-                &mut video.volume,
-                &mut video.playback_rate,
-                &mut video.current_time,
-            ] {
-                if let Some(shown) = shown {
-                    self.rewrite_shown(shown);
-                }
-            }
-            for press in [
-                &mut video.ended,
-                &mut video.pause,
-                &mut video.playing,
-                &mut video.timeupdate,
-                &mut video.durationchange,
-            ] {
-                if let Some(press) = press {
-                    self.rewrite_press(press);
-                }
-            }
-        }
-        if let Some(canvas) = &mut el.canvas {
-            for input in self.meter.each(canvas.inputs.iter_mut()) {
-                if let crate::checked::CanvasInputValue::Value(shown) = &mut input.value {
-                    self.rewrite_shown(shown);
-                }
-            }
-            for ev in self.meter.each(canvas.events.iter_mut()) {
-                if let Some(action) = &mut ev.action {
-                    self.rewrite_press(action);
-                }
-            }
-        }
-        if let Some(shader) = &mut el.shader {
-            for opt in [&mut shader.paused, &mut shader.time_scale, &mut shader.resolution_scale, &mut shader.depth] {
-                if let Some(shown) = opt {
-                    self.rewrite_shown(shown);
-                }
-            }
-            for input in self.meter.each(shader.inputs.iter_mut()) {
-                match &mut input.value {
-                    crate::checked::ShaderInputValue::Value(shown) => self.rewrite_shown(shown),
-                    crate::checked::ShaderInputValue::ImageChoices(expr, _)
-                    | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
-                        self.rewrite_expr(expr);
-                    }
-                    crate::checked::ShaderInputValue::Vec(_)
-                    | crate::checked::ShaderInputValue::Image(_)
-                    | crate::checked::ShaderInputValue::Video(_) => {}
-                }
-            }
-        }
-        for effect in self.meter.each(el.shader_effects.iter_mut()) {
-            for opt in [
-                &mut effect.enabled,
-                &mut effect.max_sample_offset,
-                &mut effect.paused,
-                &mut effect.time_scale,
-                &mut effect.resolution_scale,
-            ] {
-                if let Some(shown) = opt {
-                    self.rewrite_shown(shown);
-                }
-            }
-            for input in self.meter.each(effect.inputs.iter_mut()) {
-                match &mut input.value {
-                    crate::checked::ShaderInputValue::Value(shown) => self.rewrite_shown(shown),
-                    crate::checked::ShaderInputValue::ImageChoices(expr, _)
-                    | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
-                        self.rewrite_expr(expr);
-                    }
-                    crate::checked::ShaderInputValue::Vec(_)
-                    | crate::checked::ShaderInputValue::Image(_)
-                    | crate::checked::ShaderInputValue::Video(_) => {}
-                }
-            }
-        }
-        if let Some(paint) = &mut el.shader_paint {
-            for opt in [&mut paint.opacity, &mut paint.paused, &mut paint.time_scale] {
-                if let Some(shown) = opt {
-                    self.rewrite_shown(shown);
-                }
-            }
-            for input in self.meter.each(paint.inputs.iter_mut()) {
-                match &mut input.value {
-                    crate::checked::ShaderInputValue::Value(shown) => self.rewrite_shown(shown),
-                    crate::checked::ShaderInputValue::ImageChoices(expr, _)
-                    | crate::checked::ShaderInputValue::VideoChoices(expr, _) => {
-                        self.rewrite_expr(expr);
-                    }
-                    crate::checked::ShaderInputValue::Vec(_)
-                    | crate::checked::ShaderInputValue::Image(_)
-                    | crate::checked::ShaderInputValue::Video(_) => {}
-                }
-            }
-        }
-        if let Some(model) = &mut el.model3d {
-            for opt in [
-                &mut model.yaw,
-                &mut model.pitch,
-                &mut model.distance,
-                &mut model.fov,
-                &mut model.orbit,
-                &mut model.auto_rotate,
-                &mut model.exposure,
-                &mut model.clip,
-                &mut model.clip_time,
-                &mut model.paused,
-                &mut model.shadow,
-            ] {
-                if let Some(shown) = opt {
-                    self.rewrite_shown(shown);
-                }
-            }
-        }
-        if let Some(scene3d) = &mut el.scene3d {
-            for opt in [
-                &mut scene3d.paused,
-                &mut scene3d.time_scale,
-                &mut scene3d.exposure,
-                &mut scene3d.resolution_scale,
-            ] {
-                if let Some(shown) = opt {
-                    self.rewrite_shown(shown);
-                }
-            }
-            if let Some(crate::checked::Scene3dEnvironment::Bound(expr)) = &mut scene3d.environment {
-                self.rewrite_expr(expr);
-            }
-            for input in self.meter.each(scene3d.inputs.iter_mut()) {
-                if let crate::checked::Scene3dInputValue::Value(shown) = &mut input.value {
-                    self.rewrite_shown(shown);
-                }
-            }
-            for ev in self.meter.each(scene3d.events.iter_mut()) {
-                if let Some(action) = &mut ev.action {
-                    self.rewrite_press(action);
-                }
-            }
-        }
-        if let Some(app) = &mut el.app {
-            for attr in self.meter.each(app.data_attrs.iter_mut()) {
-                self.rewrite_shown(&mut attr.value);
-            }
-            for ev in self.meter.each(app.events.iter_mut()) {
-                self.rewrite_press(&mut ev.press);
-            }
-        }
-        if let Some(svg) = &mut el.svg {
-            for part in self.meter.each(svg.parts.iter_mut()) {
-                self.rewrite_element(part, matched_exprs);
-            }
-        }
-        if let Some(drawn) = &mut el.part {
-            for part in self.meter.each(drawn.parts.iter_mut()) {
-                self.rewrite_element(part, matched_exprs);
-            }
-        }
+        walk_element_fields_mut(self.meter, el, self);
         self.rewrite_nodes(&mut el.children, matched_exprs);
     }
 
     fn rewrite_use(&mut self, used: &mut UseDecl, matched_exprs: &mut [Option<Expr>]) {
         for fill in self.meter.each(used.fills.iter_mut()) {
-            self.rewrite_fill(fill);
+            self.visit_fill(fill);
         }
         if let Some((_, slot_fills)) = &mut used.slot_fill {
             for fill in self.meter.each(slot_fills.iter_mut()) {
-                self.rewrite_fill(fill);
+                self.visit_fill(fill);
             }
         }
         for attr in self.meter.each(used.attributes.iter_mut()) {
-            self.rewrite_attribute(attr);
+            self.visit_attribute(attr);
         }
         if let Some(shared) = &mut used.shared_element {
-            self.rewrite_shown(shared);
+            self.visit_shown(shared);
         }
         self.rewrite_nodes(&mut used.children, matched_exprs);
         for sf in self.meter.each(used.named_slots.iter_mut()) {
@@ -3391,17 +4186,16 @@ impl<'a> Capture<'a> {
         }
     }
 
-    fn rewrite_attribute(&mut self, attr: &mut AttributeDecl) {
-        self.rewrite_shown(&mut attr.value);
-        if let Some(disabled) = &mut attr.disabled {
-            self.rewrite_shown(disabled);
-        }
+    fn rewrite_expr(&mut self, expr: &mut Expr) -> bool {
+        self.visit_expr(expr)
     }
+}
 
-    fn rewrite_content(&mut self, content: &mut Content) {
+impl ExprMutVisitor for Capture<'_> {
+    fn visit_content(&mut self, content: &mut Content) {
         match content {
             Content::Fixed(expr) => {
-                if self.rewrite_expr(expr) {
+                if self.visit_expr(expr) {
                     let moved = core::mem::replace(
                         expr,
                         Expr {
@@ -3414,15 +4208,15 @@ impl<'a> Capture<'a> {
                 }
             }
             Content::Bound(expr) => {
-                self.rewrite_expr(expr);
+                self.visit_expr(expr);
             }
         }
     }
 
-    fn rewrite_shown(&mut self, shown: &mut Shown) {
+    fn visit_shown(&mut self, shown: &mut Shown) {
         match shown {
             Shown::Fixed(expr) => {
-                if self.rewrite_expr(expr) {
+                if self.visit_expr(expr) {
                     let moved = core::mem::replace(
                         expr,
                         Expr {
@@ -3435,22 +4229,22 @@ impl<'a> Capture<'a> {
                 }
             }
             Shown::Bound(expr) => {
-                self.rewrite_expr(expr);
+                self.visit_expr(expr);
             }
             Shown::Chosen { condition, then, otherwise } => {
-                self.rewrite_expr(condition);
-                self.rewrite_shown(then);
-                self.rewrite_shown(otherwise);
+                self.visit_expr(condition);
+                self.visit_shown(then);
+                self.visit_shown(otherwise);
             }
             _ => {}
         }
     }
 
-    fn rewrite_press(&mut self, press: &mut Press) {
+    fn visit_press(&mut self, press: &mut Press) {
         match press {
             Press::Action { span, action, arguments } => {
                 for arg in self.meter.each(arguments.iter_mut()) {
-                    self.rewrite_expr(arg);
+                    self.visit_expr(arg);
                 }
                 let prop = self.capture_action(ActionKey::Action(*action), *span);
                 let args = core::mem::take(arguments);
@@ -3462,7 +4256,7 @@ impl<'a> Capture<'a> {
             }
             Press::Prop { span, prop, arguments } => {
                 for arg in self.meter.each(arguments.iter_mut()) {
-                    self.rewrite_expr(arg);
+                    self.visit_expr(arg);
                 }
                 let new_prop = self.capture_action(ActionKey::Prop(*prop), *span);
                 *prop = new_prop;
@@ -3470,14 +4264,14 @@ impl<'a> Capture<'a> {
         }
     }
 
-    fn rewrite_fill(&mut self, fill: &mut Fill) {
+    fn visit_fill(&mut self, fill: &mut Fill) {
         match fill {
             Fill::Value(expr) => {
-                self.rewrite_expr(expr);
+                self.visit_expr(expr);
             }
             Fill::Action { span, action, leading } => {
                 for arg in self.meter.each(leading.iter_mut()) {
-                    self.rewrite_expr(arg);
+                    self.visit_expr(arg);
                 }
                 let prop = self.capture_action(ActionKey::Action(*action), *span);
                 let args = core::mem::take(leading);
@@ -3489,7 +4283,7 @@ impl<'a> Capture<'a> {
             }
             Fill::Prop { span, prop, leading } => {
                 for arg in self.meter.each(leading.iter_mut()) {
-                    self.rewrite_expr(arg);
+                    self.visit_expr(arg);
                 }
                 let new_prop = self.capture_action(ActionKey::Prop(*prop), *span);
                 *prop = new_prop;
@@ -3499,7 +4293,7 @@ impl<'a> Capture<'a> {
     }
 
     /// Rewrites free reads in `expr`, returning `true` if any read was captured.
-    fn rewrite_expr(&mut self, expr: &mut Expr) -> bool {
+    fn visit_expr(&mut self, expr: &mut Expr) -> bool {
         self.meter.charge(1);
         let span = expr.span;
         let ty = &expr.ty;
@@ -3673,7 +4467,8 @@ impl<'a> Capture<'a> {
                 | Call::ReadFailed(_)
                 | Call::ReadFailure(_)
                 | Call::Current(_)
-                | Call::Env(_) => false,
+                | Call::Env(_)
+                | Call::HasSlot(_) => false,
             },
         }
     }

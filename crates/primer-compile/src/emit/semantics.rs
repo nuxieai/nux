@@ -508,8 +508,8 @@ impl<'e> Row<'e> {
 /// and of each use there, whose component `program` holds ([`Heard`]).
 pub(crate) fn heard<'e>(meter: &Meter, program: &'e Checked, view: &'e [ViewNode]) -> Heard<'e> {
     let mut roots = Vec::new();
-    pushed(meter, &mut roots, view, None, &Hidden::default(), &Hidden::default(), None);
-    walk(meter, Some(program), None, roots)
+    pushed(meter, &mut roots, view, None, &Hidden::default(), &Hidden::default(), None, None);
+    walk(meter, Some(program), None, None, roots)
 }
 
 /// Whether a record with a role may be drawn by `view`, in an element of
@@ -549,7 +549,7 @@ pub(crate) fn unnamed(meter: &Meter, element: &ElementDecl) -> bool {
     if element.label().is_some() {
         return false;
     }
-    let heard = walk(meter, None, None, vec![Pending::Element(element, None, Hidden::default(), Hidden::default())]);
+    let heard = walk(meter, None, None, None, vec![Pending::Element(element, None, Hidden::default(), Hidden::default())]);
     // Whether each row's records are out of the fold: under a record
     // that is always pressed, or always hidden.
     let mut out: Vec<bool> = Vec::with_capacity(heard.rows.len());
@@ -575,13 +575,23 @@ pub(crate) fn unnamed(meter: &Meter, element: &ElementDecl) -> bool {
     true
 }
 
+/// Optional compile-time branch evaluator (`if has_slot(...)` / `else if`)
+/// supplied by `check::view` so concrete slot-use checks ignore dead branches.
+pub(crate) struct BranchEval<'a> {
+    pub(crate) eval_if: &'a dyn Fn(&Expr) -> Option<bool>,
+    pub(crate) eval_arm: &'a dyn Fn(&Expr) -> Option<usize>,
+    pub(crate) pruned_any: core::cell::Cell<bool>,
+}
+
 /// If `element` is an unlabeled button (or pressable container) that has no own
 /// visible text or labeled image and relies on one or more visible `children`
-/// placeholders for its accessible name, returns each visible `(slot, fallback)`.
+/// placeholders (or had a naming branch pruned by `has_slot`) for its
+/// accessible name, returns each visible `(slot, fallback)`.
 pub(crate) fn button_direct_name_slots<'e>(
     meter: &Meter,
     element: &'e ElementDecl,
     renders_children: &dyn Fn(&UseDecl, Option<&str>) -> bool,
+    branch_eval: Option<&BranchEval<'_>>,
 ) -> Option<Vec<(Option<String>, &'e [ViewNode])>> {
     if !element.read_as_button() || element.label().is_some() {
         return None;
@@ -590,6 +600,7 @@ pub(crate) fn button_direct_name_slots<'e>(
         meter,
         None,
         Some(renders_children),
+        branch_eval,
         vec![Pending::Element(element, None, Hidden::default(), Hidden::default())],
     );
     let mut out: Vec<bool> = Vec::with_capacity(heard.rows.len());
@@ -613,7 +624,8 @@ pub(crate) fn button_direct_name_slots<'e>(
             slots.push((slot_name.clone(), *fallback));
         }
     }
-    if slots.is_empty() { None } else { Some(slots) }
+    let pruned = branch_eval.is_some_and(|ev| ev.pruned_any.get());
+    if slots.is_empty() && !pruned { None } else { Some(slots) }
 }
 
 /// Inspects `nodes` outside nested buttons and hidden subtrees: returns
@@ -623,13 +635,14 @@ pub(crate) fn nodes_direct_name_info<'e>(
     meter: &Meter,
     nodes: &'e [ViewNode],
     renders_children: &dyn Fn(&UseDecl, Option<&str>) -> bool,
+    branch_eval: Option<&BranchEval<'_>>,
 ) -> (bool, Vec<(Option<String>, &'e [ViewNode])>) {
     if nodes.is_empty() {
         return (false, Vec::new());
     }
     let mut pending = Vec::new();
-    pushed(meter, &mut pending, nodes, None, &Hidden::default(), &Hidden::default(), Some(renders_children));
-    let heard = walk(meter, None, Some(renders_children), pending);
+    pushed(meter, &mut pending, nodes, None, &Hidden::default(), &Hidden::default(), Some(renders_children), branch_eval);
+    let heard = walk(meter, None, Some(renders_children), branch_eval, pending);
     let mut out: Vec<bool> = Vec::with_capacity(heard.rows.len());
     for row in meter.each(&heard.rows) {
         let above = row.parent.and_then(|parent| out.get(parent).copied()).unwrap_or(false);
@@ -660,6 +673,7 @@ pub(crate) fn nodes_direct_name_info<'e>(
 /// `children` descends into the passed fill so nested wrappers like
 /// `ActionButton { column { Card { children } } }` contribute their accessible
 /// name; otherwise a component used there pushes its use alone.
+#[allow(clippy::too_many_arguments)]
 fn pushed<'e>(
     meter: &Meter,
     pending: &mut Vec<Pending<'e>>,
@@ -668,15 +682,17 @@ fn pushed<'e>(
     veil: &Hidden,
     texts: &Hidden,
     renders_children: Option<&dyn Fn(&UseDecl, Option<&str>) -> bool>,
+    branch_eval: Option<&BranchEval<'_>>,
 ) {
     // In reverse, so the first is read first.
     for node in meter.each(nodes.iter().rev()) {
-        pushed_node(meter, pending, node, parent, veil, texts, renders_children);
+        pushed_node(meter, pending, node, parent, veil, texts, renders_children, branch_eval);
     }
 }
 
 /// One node of [`pushed`]: an element, each side of an `if` in reverse,
 /// and a use, a `for`'s row's too.
+#[allow(clippy::too_many_arguments)]
 fn pushed_node<'e>(
     meter: &Meter,
     pending: &mut Vec<Pending<'e>>,
@@ -685,6 +701,7 @@ fn pushed_node<'e>(
     veil: &Hidden,
     texts: &Hidden,
     renders_children: Option<&dyn Fn(&UseDecl, Option<&str>) -> bool>,
+    branch_eval: Option<&BranchEval<'_>>,
 ) {
     meter.charge(veil.ways.len().saturating_add(texts.ways.len()));
     match node {
@@ -694,12 +711,12 @@ fn pushed_node<'e>(
                 let mut pushed_any = false;
                 for sf in meter.each(used.named_slots.iter().rev()) {
                     if !sf.nodes.is_empty() && renders(used, Some(sf.name.text.as_str())) {
-                        pushed(meter, pending, &sf.nodes, parent, veil, texts, renders_children);
+                        pushed(meter, pending, &sf.nodes, parent, veil, texts, renders_children, branch_eval);
                         pushed_any = true;
                     }
                 }
                 if !used.children.is_empty() && renders(used, None) {
-                    pushed(meter, pending, &used.children, parent, veil, texts, renders_children);
+                    pushed(meter, pending, &used.children, parent, veil, texts, renders_children, branch_eval);
                     pushed_any = true;
                 }
                 if !pushed_any {
@@ -711,17 +728,17 @@ fn pushed_node<'e>(
         }
         ViewNode::For(row) => {
             if row.inline {
-                pushed(meter, pending, &row.body, parent, veil, texts, renders_children);
+                pushed(meter, pending, &row.body, parent, veil, texts, renders_children, branch_eval);
             } else if let Some(renders) = renders_children {
                 let mut pushed_any = false;
                 for sf in meter.each(row.row.named_slots.iter().rev()) {
                     if !sf.nodes.is_empty() && renders(&row.row, Some(sf.name.text.as_str())) {
-                        pushed(meter, pending, &sf.nodes, parent, veil, texts, renders_children);
+                        pushed(meter, pending, &sf.nodes, parent, veil, texts, renders_children, branch_eval);
                         pushed_any = true;
                     }
                 }
                 if !row.row.children.is_empty() && renders(&row.row, None) {
-                    pushed(meter, pending, &row.row.children, parent, veil, texts, renders_children);
+                    pushed(meter, pending, &row.row.children, parent, veil, texts, renders_children, branch_eval);
                     pushed_any = true;
                 }
                 if !pushed_any {
@@ -731,15 +748,35 @@ fn pushed_node<'e>(
                 pending.push(Pending::Use(&row.row, veil.clone(), texts.clone()));
             }
         }
-        ViewNode::If { then, otherwise, .. } => {
-            if let Some(otherwise) = otherwise {
-                pushed_node(meter, pending, otherwise, parent, veil, texts, renders_children);
+        ViewNode::If { condition, then, otherwise, .. } => {
+            if let Some(ev) = branch_eval
+                && let Some(val) = (ev.eval_if)(condition)
+            {
+                ev.pruned_any.set(true);
+                if val {
+                    pushed_node(meter, pending, then, parent, veil, texts, renders_children, branch_eval);
+                } else if let Some(otherwise) = otherwise {
+                    pushed_node(meter, pending, otherwise, parent, veil, texts, renders_children, branch_eval);
+                }
+                return;
             }
-            pushed_node(meter, pending, then, parent, veil, texts, renders_children);
+            if let Some(otherwise) = otherwise {
+                pushed_node(meter, pending, otherwise, parent, veil, texts, renders_children, branch_eval);
+            }
+            pushed_node(meter, pending, then, parent, veil, texts, renders_children, branch_eval);
         }
-        ViewNode::Match { cases, .. } => {
+        ViewNode::Match { arm, cases, .. } => {
+            if let Some(ev) = branch_eval
+                && let Some(idx) = (ev.eval_arm)(arm)
+            {
+                ev.pruned_any.set(true);
+                if let Some(case) = cases.get(idx) {
+                    pushed_node(meter, pending, &case.shows, parent, veil, texts, renders_children, branch_eval);
+                }
+                return;
+            }
             for case in meter.each(cases.iter().rev()) {
-                pushed_node(meter, pending, &case.shows, parent, veil, texts, renders_children);
+                pushed_node(meter, pending, &case.shows, parent, veil, texts, renders_children, branch_eval);
             }
         }
         ViewNode::Children { slot, fallback, .. } => pending.push(Pending::Children(
@@ -762,6 +799,7 @@ fn walk<'e>(
     meter: &Meter,
     program: Option<&'e Checked>,
     renders_children: Option<&dyn Fn(&UseDecl, Option<&str>) -> bool>,
+    branch_eval: Option<&BranchEval<'_>>,
     mut pending: Vec<Pending<'e>>,
 ) -> Heard<'e> {
     let mut rows: Vec<Row<'e>> = Vec::new();
@@ -833,7 +871,7 @@ fn walk<'e>(
         // Its text's record is nearest beneath its own, or beneath the
         // image above when it has none.
         let text_hidden = has_text.then(|| beneath.clone().or(meter, text_texts.clone()));
-        pushed(meter, &mut pending, &element.children, Some(at), &beneath, &text_texts, renders_children);
+        pushed(meter, &mut pending, &element.children, Some(at), &beneath, &text_texts, renders_children, branch_eval);
         rows.push(Row { element, parent, roles, input, video_labeled, label, hidden, text_hidden });
     }
     Heard { rows, uses, children }

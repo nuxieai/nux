@@ -354,3 +354,49 @@ component Home
         bundle.module_js
     );
 }
+
+#[test]
+fn has_slot_folds_cleanly_in_web_dom() {
+    let main_src = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component BadgeCard
+  slot badge
+  view
+    column
+      if has_slot(badge)
+        children badge
+      else
+        text "NoBadgeFallback"
+
+component Home
+  view
+    column
+      BadgeCard
+        slot badge
+          text "LiveBadge"
+      BadgeCard
+"##;
+    let files = [("main.pr", main_src)];
+    let checked = primer_compile::check(&files, "main").expect("check has_slot web dom");
+    let header = Header { app: "test-app", experience: "test-exp", version: 1 };
+    let plan = emit(&checked, &header).expect("emit");
+    let bundle = compile_plan(&plan).expect("web dom compile");
+    assert!(
+        bundle.module_js.contains("LiveBadge") && bundle.module_js.contains("NoBadgeFallback"),
+        "expected folded has_slot outputs in module_js:\n{}",
+        bundle.module_js
+    );
+}
+

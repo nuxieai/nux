@@ -137,6 +137,10 @@ pub(crate) const PARSE_INT: &str = "parse_int";
 /// `parse_number(text)`: strict ASCII decimal (`-?[0-9]+(\.[0-9]+)?`) to `option<number>`.
 pub(crate) const PARSE_NUMBER: &str = "parse_number";
 
+/// `has_slot()` / `has_slot(<name>)`: compile-time boolean indicating whether a
+/// caller filled the default or named slot on this component use.
+pub(crate) const HAS_SLOT: &str = "has_slot";
+
 pub(crate) const WORDS: &[Word] = &[
     word(PENDING, Place::Value, "`pending(bought)` is true while a send into that mutation is out or waits its turn; of a resource that asks a source, while its ask is out.", PURCHASE),
     word(FAILED, Place::Value, "`failed(bought)` is true when the latest send into that mutation, or the latest ask of that resource, failed with no answer.", PURCHASE),
@@ -242,5 +246,11 @@ pub(crate) const WORDS: &[Word] = &[
         Place::Value,
         "Removes a value from a list if present, or appends it at the end: `toggle(xs, val)`.",
         COLLECTIONS_AND_SPREAD,
+    ),
+    word(
+        HAS_SLOT,
+        Place::Value,
+        "`has_slot()` or `has_slot(name)` is true when the caller passed elements for that slot.",
+        SLOT_EXAMPLE,
     ),
 ];

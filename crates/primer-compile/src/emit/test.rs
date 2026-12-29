@@ -1491,6 +1491,7 @@ impl<'p> Emit<'p> {
                 }
             }
             let mut under = Vec::new();
+            let mut dead_guard = false;
             for (step_depth, guard_comp, side) in self.m().each(&one.under) {
                 let Some(candidates) = step_views.get(*step_depth) else {
                     return Err(self.fault("a view's `if` or `match` guard depth past the step path"));
@@ -1500,10 +1501,30 @@ impl<'p> Emit<'p> {
                     .each(candidates)
                     .find_map(|&(d, lowered_comp)| self.view_regions.get(&(lowered_comp, side.span)).copied().map(|r| (d, lowered_comp, r)))
                 else {
+                    if let Some(kept_arm) = self
+                        .m()
+                        .each(candidates)
+                        .find_map(|&(_, lowered_comp)| self.folded_if_arm(lowered_comp, side.span))
+                    {
+                        if kept_arm == Some(side.arm) {
+                            continue;
+                        }
+                        dead_guard = true;
+                        break;
+                    }
+                    if self.m().each(candidates).any(|&(_, lowered_comp)| self.is_slot_specialized(lowered_comp)) {
+                        dead_guard = true;
+                        break;
+                    }
                     return Err(self.fault("a view's `if` or `match` with no region"));
                 };
-                let arm = if self.is_flipped_if(lowered_comp, side.span) && side.arm == 1 {
-                    0
+                let arm = if self.is_flipped_if(lowered_comp, side.span) {
+                    if side.arm == 1 {
+                        0
+                    } else {
+                        dead_guard = true;
+                        break;
+                    }
                 } else {
                     side.arm
                 };
@@ -1530,6 +1551,9 @@ impl<'p> Emit<'p> {
                     nested_under.push((within_depth, if_side));
                 }
             }
+            if dead_guard {
+                continue;
+            }
             let row_of_lines = elem_view;
             let mut lines = Vec::new();
             for line in self.m().each(&one.lines) {
@@ -1543,14 +1567,20 @@ impl<'p> Emit<'p> {
                         let tv = chain.last().map(|&(_, c)| c);
                         (Words::Written(words.clone()), chain, tv)
                     }
-                    None => match self.find_object_in_or_fallbacks(row_of_lines, line.element) {
-                        Some((chain, comp, object)) => {
+                    None => {
+                        if let Some((chain, folded)) = self.find_folded_text_in_or_fallbacks(row_of_lines, line.element) {
+                            self.meter.charge(folded.len());
+                            let tv = chain.last().map(|&(_, c)| c);
+                            (Words::Written(folded), chain, tv)
+                        } else if let Some((chain, comp, object)) = self.find_object_in_or_fallbacks(row_of_lines, line.element) {
                             let tv = (!chain.is_empty()).then_some(comp);
                             (Words::Read { object, key: line.key.to_owned() }, chain, tv)
+                        } else if self.is_slot_specialized(row_of_lines) {
+                            continue;
+                        } else {
+                            return Err(self.fault("a line of text read as the view runs with no object"));
                         }
-                        None if self.is_slot_specialized(row_of_lines) => continue,
-                        None => return Err(self.fault("a line of text read as the view runs with no object")),
-                    },
+                    }
                 };
                 let Some((line_under, line_nested_under)) =
                     self.sides_in_chain(row_of_lines, &extra_chain, &line.under, &holder_file)?
@@ -1581,10 +1611,43 @@ impl<'p> Emit<'p> {
             .is_some_and(|cid| self.slot_lowered.specialized.contains(cid))
     }
 
+    fn folded_if_arm(&self, emitted: ComponentId, span: Span) -> Option<Option<u32>> {
+        let cid = self.emitted_to_checked.get(&emitted)?;
+        self.slot_lowered.folded_ifs.get(&(*cid, span)).copied()
+    }
+
     fn is_flipped_if(&self, emitted: ComponentId, span: Span) -> bool {
         self.emitted_to_checked
             .get(&emitted)
             .is_some_and(|cid| self.slot_lowered.flipped_ifs.contains(&(*cid, span)))
+    }
+
+    fn folded_text_of(&self, emitted: ComponentId, span: Span) -> Option<&str> {
+        let cid = self.emitted_to_checked.get(&emitted)?;
+        self.slot_lowered.folded_text.get(&(*cid, span)).map(String::as_str)
+    }
+
+    fn find_folded_text_in_or_fallbacks(
+        &self,
+        start: ComponentId,
+        span: Span,
+    ) -> Option<(Vec<(Within, ComponentId)>, String)> {
+        let mut stack: Vec<(ComponentId, Vec<(Within, ComponentId)>)> = vec![(start, Vec::new())];
+        let mut seen: std::collections::HashSet<ComponentId> = std::collections::HashSet::new();
+        while let Some((comp, path)) = stack.pop() {
+            if !seen.insert(comp) || path.len() > 16 {
+                continue;
+            }
+            if let Some(text) = self.folded_text_of(comp, span) {
+                return Some((path, text.to_owned()));
+            }
+            for (step, fb_comp) in self.m().each(self.fallback_uses_of(comp)) {
+                let mut next = path.clone();
+                next.push((step, fb_comp));
+                stack.push((fb_comp, next));
+            }
+        }
+        None
     }
 
     fn fallback_uses_of(&self, emitted: ComponentId) -> Vec<(Within, ComponentId)> {
@@ -2057,6 +2120,15 @@ impl<'p> Emit<'p> {
                 }
             }
             let Some((depth, comp, region)) = found else {
+                let folded = self
+                    .folded_if_arm(row, side.span)
+                    .or_else(|| self.m().each(extra_chain).find_map(|&(_, c)| self.folded_if_arm(c, side.span)));
+                if let Some(kept_arm) = folded {
+                    if kept_arm == Some(side.arm) {
+                        continue;
+                    }
+                    return Ok(None);
+                }
                 if self.is_slot_specialized(row)
                     || self.m().each(extra_chain).any(|&(_, c)| self.is_slot_specialized(c))
                 {
