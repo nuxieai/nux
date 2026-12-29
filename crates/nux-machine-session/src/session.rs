@@ -233,7 +233,9 @@ fn resource_type_kind(t: &Tables, mut ty: TypeId) -> (ResourceValueKind, bool) {
             Some(TypeKind::Enum { .. }) => return (ResourceValueKind::Enum, optional),
             Some(TypeKind::Duration) => return (ResourceValueKind::Duration, optional),
             Some(TypeKind::Moment) => return (ResourceValueKind::Moment, optional),
-            Some(TypeKind::Shape { .. } | TypeKind::Map { .. }) => return (ResourceValueKind::Shape, optional),
+            Some(TypeKind::Shape { .. } | TypeKind::Map { .. } | TypeKind::TaggedEnum { .. }) => {
+                return (ResourceValueKind::Shape, optional);
+            }
             Some(TypeKind::List(_)) => return (ResourceValueKind::List, optional),
             None => return (ResourceValueKind::None, optional),
         }
@@ -12058,6 +12060,38 @@ fn write_plan_value_json(out: &mut String, t: &Tables, ty: TypeId, value: &Value
                 write_plan_value_json(out, t, *item_ty, item)?;
             }
             out.push(']');
+            Ok(())
+        }
+        (TypeKind::TaggedEnum { .. }, Value::Record(items)) => {
+            let Some(Value::Text(tag)) = items.first() else {
+                return Err(Status::BytesRefused);
+            };
+            let Some((_, variant)) = t.find_variant(ty, tag) else {
+                return Err(Status::BytesRefused);
+            };
+            let Some(fields) = t.variant_fields_range(variant.fields) else {
+                return Err(Status::BytesRefused);
+            };
+            if fields.len().checked_add(1) != Some(items.len()) {
+                return Err(Status::BytesRefused);
+            }
+            out.push('{');
+            write_json_str(out, "case");
+            out.push(':');
+            write_json_str(out, tag);
+            for (field, item) in fields.iter().zip(items.iter().skip(1)) {
+                out.push(',');
+                let Some(name) = t.string(field.name) else {
+                    return Err(Status::BytesRefused);
+                };
+                if name == "case" {
+                    return Err(Status::BytesRefused);
+                }
+                write_json_str(out, name);
+                out.push(':');
+                write_plan_value_json(out, t, field.ty, item)?;
+            }
+            out.push('}');
             Ok(())
         }
         _ => Err(Status::BytesRefused),

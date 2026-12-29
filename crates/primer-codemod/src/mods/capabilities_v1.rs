@@ -635,7 +635,7 @@ fn steps_touch_local_ui(steps: &[Step], router_names: &BTreeSet<&str>) -> bool {
         match step {
             Step::Assign { name, .. } if router_names.contains(name.text.as_str()) => return true,
             Step::Haptic { .. } => return true,
-            Step::If { then, otherwise, .. } => {
+            Step::If { then, otherwise, .. } | Step::IfCase { then, otherwise, .. } => {
                 if steps_touch_local_ui(then, router_names)
                     || otherwise
                         .as_ref()
@@ -863,6 +863,7 @@ fn is_value_bound_top_level(parsed: &primer_compile::syntax::Parsed, symbol: &st
         Declaration::Derive(d) => d.name.text == symbol,
         Declaration::Function(d) => d.name.text == symbol,
         Declaration::Shape(d) => d.name.text == symbol,
+        Declaration::Enum(d) => d.name.text == symbol,
         Declaration::TypeAlias(d) => d.name.text == symbol,
         Declaration::Send(d) => d.name.text == symbol,
         Declaration::Operation(d) => d.name.text == symbol,
@@ -1023,6 +1024,7 @@ fn collect_here_in_declaration(
             }
         }
         Declaration::Shape(_)
+        | Declaration::Enum(_)
         | Declaration::TypeAlias(_)
         | Declaration::Resource(_)
         | Declaration::Theme(_)
@@ -1042,6 +1044,30 @@ fn collect_here_in_attributes(
     for attr in attrs {
         collect_here_in_expr(&attr.value, handled, scope, out);
     }
+}
+
+fn enter_pattern_names(pattern: &Pattern, scope: &mut ShadowScope<'_>) -> Vec<ScopeEntry> {
+    fn collect<'a>(pattern: &'a Pattern, out: &mut Vec<&'a str>) {
+        match pattern {
+            Pattern::Some(name) => out.push(name.text.as_str()),
+            Pattern::Variant { binders: Some(binders), .. } => {
+                for b in binders {
+                    if b.text != "_" {
+                        out.push(b.text.as_str());
+                    }
+                }
+            }
+            Pattern::Or(alts) => {
+                if let Some((_, first)) = alts.first() {
+                    collect(first, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    collect(pattern, &mut names);
+    names.into_iter().map(|n| scope.enter_name(n)).collect()
 }
 
 fn collect_here_in_nodes(
@@ -1071,6 +1097,17 @@ fn collect_here_in_nodes(
                     collect_here_in_nodes(&otherwise.nodes, handled, scope, out);
                 }
             }
+            Node::IfCase { head, then, otherwise, .. } => {
+                collect_here_in_expr(&head.value, handled, scope, out);
+                let entered = enter_pattern_names(&head.pattern, scope);
+                collect_here_in_nodes(then, handled, scope, out);
+                for entry in entered.into_iter().rev() {
+                    scope.exit_name(entry);
+                }
+                if let Some(otherwise) = otherwise {
+                    collect_here_in_nodes(&otherwise.nodes, handled, scope, out);
+                }
+            }
             Node::For { item, index, list, attributes, body, .. } => {
                 collect_here_in_expr(list, handled, scope, out);
                 let e1 = scope.enter_name(&item.text);
@@ -1085,13 +1122,10 @@ fn collect_here_in_nodes(
             Node::Match { value, cases, .. } => {
                 collect_here_in_expr(value, handled, scope, out);
                 for case in cases {
-                    let entered = match &case.pattern {
-                        Pattern::Some(name) => Some(scope.enter_name(&name.text)),
-                        _ => None,
-                    };
+                    let entered = enter_pattern_names(&case.pattern, scope);
                     collect_here_in_nodes(&case.nodes, handled, scope, out);
-                    if let Some(entered) = entered {
-                        scope.exit_name(entered);
+                    for entry in entered.into_iter().rev() {
+                        scope.exit_name(entry);
                     }
                 }
             }
@@ -1131,16 +1165,24 @@ fn collect_here_in_steps(
                     collect_here_in_steps(&otherwise.steps, handled, scope, out);
                 }
             }
+            Step::IfCase { head, then, otherwise, .. } => {
+                collect_here_in_expr(&head.value, handled, scope, out);
+                let entered = enter_pattern_names(&head.pattern, scope);
+                collect_here_in_steps(then, handled, scope, out);
+                for entry in entered.into_iter().rev() {
+                    scope.exit_name(entry);
+                }
+                if let Some(otherwise) = otherwise {
+                    collect_here_in_steps(&otherwise.steps, handled, scope, out);
+                }
+            }
             Step::Match { value, cases, .. } => {
                 collect_here_in_expr(value, handled, scope, out);
                 for case in cases {
-                    let entered = match &case.pattern {
-                        Pattern::Some(name) => Some(scope.enter_name(&name.text)),
-                        _ => None,
-                    };
+                    let entered = enter_pattern_names(&case.pattern, scope);
                     collect_here_in_steps(&case.steps, handled, scope, out);
-                    if let Some(entered) = entered {
-                        scope.exit_name(entered);
+                    for entry in entered.into_iter().rev() {
+                        scope.exit_name(entry);
                     }
                 }
             }
@@ -1175,16 +1217,24 @@ fn collect_here_in_op_steps(
                     collect_here_in_op_steps(&otherwise.steps, handled, scope, out);
                 }
             }
+            OperationStep::IfCase { head, then, otherwise, .. } => {
+                collect_here_in_expr(&head.value, handled, scope, out);
+                let entered = enter_pattern_names(&head.pattern, scope);
+                collect_here_in_op_steps(then, handled, scope, out);
+                for entry in entered.into_iter().rev() {
+                    scope.exit_name(entry);
+                }
+                if let Some(otherwise) = otherwise {
+                    collect_here_in_op_steps(&otherwise.steps, handled, scope, out);
+                }
+            }
             OperationStep::Match { subject, cases, .. } => {
                 collect_here_in_expr(subject, handled, scope, out);
                 for case in cases {
-                    let entered = match &case.pattern {
-                        Pattern::Some(name) => Some(scope.enter_name(&name.text)),
-                        _ => None,
-                    };
+                    let entered = enter_pattern_names(&case.pattern, scope);
                     collect_here_in_op_steps(&case.steps, handled, scope, out);
-                    if let Some(entered) = entered {
-                        scope.exit_name(entered);
+                    for entry in entered.into_iter().rev() {
+                        scope.exit_name(entry);
                     }
                 }
             }
@@ -1247,6 +1297,15 @@ fn collect_here_in_expr(
                 collect_here_in_expr(&arg.value, handled, scope, out);
             }
         }
+        ExprKind::QualifiedCall { target, arguments, .. } => {
+            collect_here_in_expr(target, handled, scope, out);
+            for arg in arguments {
+                collect_here_in_expr(&arg.value, handled, scope, out);
+            }
+        }
+        ExprKind::Is { value, .. } => {
+            collect_here_in_expr(value, handled, scope, out);
+        }
         ExprKind::Binary { left, right, .. } => {
             collect_here_in_expr(left, handled, scope, out);
             collect_here_in_expr(right, handled, scope, out);
@@ -1259,13 +1318,10 @@ fn collect_here_in_expr(
         ExprKind::Match { value, cases, .. } => {
             collect_here_in_expr(value, handled, scope, out);
             for case in cases {
-                let entered = match &case.pattern {
-                    Pattern::Some(name) => Some(scope.enter_name(&name.text)),
-                    _ => None,
-                };
+                let entered = enter_pattern_names(&case.pattern, scope);
                 collect_here_in_expr(&case.value, handled, scope, out);
-                if let Some(entered) = entered {
-                    scope.exit_name(entered);
+                for entry in entered.into_iter().rev() {
+                    scope.exit_name(entry);
                 }
             }
         }

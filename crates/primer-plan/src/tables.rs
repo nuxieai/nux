@@ -6,8 +6,8 @@ use core::cmp::Ordering;
 
 use crate::ids::{
     ActionId, ArmId, ComponentId, DataId, EngineEventId, EntryId, EnumValueId, ExitAnimationId, ExternId, FieldId, HandedId, HandlerId,
-    MutationId, ReadId, RefreshId, RegionId, RouteId, RowId, Rows, SlotId, StackRouteId, StrId, SwipeControlId, TypeId, WriteId,
-    BindingId, ElementId, FollowId, FollowPartId, MotionId, MotionPartId,
+    MutationId, ReadId, RefreshId, RegionId, RouteId, RowId, Rows, SlotId, StackRouteId, StrId, SwipeControlId, TypeId, VariantFieldId,
+    VariantId, WriteId, BindingId, ElementId, FollowId, FollowPartId, MotionId, MotionPartId,
 };
 use crate::flow::{
     AnchorRow, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, Does, EngineEventRow, EntryRow, EntryWaitReadRow,
@@ -86,6 +86,25 @@ pub enum TypeKind {
     /// A map keyed by an enum. A value is a record with one field per value of
     /// the key, in the text order of the key's words ([`Tables::map_keys`]).
     Map { key: TypeId, value: TypeId },
+    /// A nominal tagged union (`enum Name`). Its variants are these rows of
+    /// `variants`, in order. A value is a record `[Text(variant_name), ...fields]`.
+    TaggedEnum { variants: Rows<VariantId> },
+}
+
+/// A row of `variants`: one variant of a tagged enum.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VariantRow {
+    pub enum_ty: TypeId,
+    pub name: StrId,
+    pub fields: Rows<VariantFieldId>,
+}
+
+/// A row of `variant_fields`: one payload field of a tagged enum variant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VariantFieldRow {
+    pub variant: VariantId,
+    pub name: StrId,
+    pub ty: TypeId,
 }
 
 /// A row of `fields`: one field of a shape.
@@ -593,6 +612,14 @@ pub struct Tables {
     /// `enum_values`. Empty in a draft that has not loaded, where no text
     /// is one of an enum's words.
     pub word_order: Vec<EnumValueId>,
+    pub variants: Vec<VariantRow>,
+    pub variant_fields: Vec<VariantFieldRow>,
+    /// The rows of `variants` with each tagged enum's own rows in the text
+    /// order of their names ([`text_order`]), row for row beside `variants`.
+    /// Not in the plan's bytes: [`crate::Plan::load`] works it out once so
+    /// [`Tables::find_variant`] and [`Tables::fits`] look up variants by
+    /// binary search.
+    pub variant_order: Vec<VariantId>,
     pub features: Vec<FeatureRow>,
     pub slots: Vec<SlotRow>,
     pub derives: Vec<DeriveRow>,
@@ -728,6 +755,9 @@ impl Tables {
             rules: Vec::new(),
             enum_values: Vec::new(),
             word_order: Vec::new(),
+            variants: Vec::new(),
+            variant_fields: Vec::new(),
+            variant_order: Vec::new(),
             features: Vec::new(),
             slots: Vec::new(),
             derives: Vec::new(),
@@ -1113,6 +1143,62 @@ impl Tables {
             return None;
         };
         self.fields.get(fields.start as usize..fields.end()? as usize)
+    }
+
+    /// The variants of a tagged enum type, in declared order, when it is one
+    /// whose variant rows exist.
+    pub fn variants_of(&self, ty: TypeId) -> Option<&[VariantRow]> {
+        let TypeKind::TaggedEnum { variants } = self.type_kind(ty)? else {
+            return None;
+        };
+        self.variants.get(variants.start as usize..variants.end()? as usize)
+    }
+
+    /// The payload fields of a tagged enum variant, in declared order, when
+    /// its range exists.
+    pub fn variant_fields_of(&self, variant: VariantId) -> Option<&[VariantFieldRow]> {
+        let row = self.variants.get(variant.index())?;
+        self.variant_fields.get(row.fields.start as usize..row.fields.end()? as usize)
+    }
+
+    /// The payload fields for `fields`, when its range exists.
+    pub fn variant_fields_range(&self, fields: Rows<VariantFieldId>) -> Option<&[VariantFieldRow]> {
+        self.variant_fields.get(fields.start as usize..fields.end()? as usize)
+    }
+
+    /// The name of the variant row `variant`.
+    pub(crate) fn variant_name(&self, variant: VariantId) -> Option<&str> {
+        self.variants.get(variant.index()).and_then(|row| self.string(row.name))
+    }
+
+    /// Two rows of `variants` in the text order of their names.
+    fn variants_cmp(&self, one: VariantId, other: VariantId) -> Ordering {
+        match (self.variant_name(one), self.variant_name(other)) {
+            (Some(one), Some(other)) => word_cmp(one, other),
+            (one, other) => one.is_some().cmp(&other.is_some()),
+        }
+    }
+
+    /// Puts `rows`, one tagged enum's rows of `variants`, in the text order of
+    /// their names, keeping the order of equal names.
+    pub(crate) fn order_variants(&self, rows: &mut [VariantId]) {
+        crate::compact_sort::sort_by(rows, |one, other| self.variants_cmp(*one, *other));
+    }
+
+    /// Finds the variant of tagged enum `ty` named `name`. Uses binary search
+    /// over `variant_order` on loaded plans (and returns `None` on unloaded
+    /// drafts without `variant_order`, matching `holds_word`).
+    pub fn find_variant(&self, ty: TypeId, name: &str) -> Option<(VariantId, &VariantRow)> {
+        let TypeKind::TaggedEnum { variants } = self.type_kind(ty)? else {
+            return None;
+        };
+        let ordered = self.variant_order.get(variants.start as usize..variants.end()? as usize)?;
+        let pos = ordered
+            .binary_search_by(|row| self.variant_name(*row).map_or(Ordering::Less, |held| word_cmp(held, name)))
+            .ok()?;
+        let id = *ordered.get(pos)?;
+        let row = self.variants.get(id.index())?;
+        Some((id, row))
     }
 
     /// The values a handler's event carries: the fields of its values shape.
@@ -1955,6 +2041,25 @@ impl Tables {
                         _ => false,
                     }
                 }
+                (TypeKind::TaggedEnum { .. }, Value::Record(items)) => {
+                    let Some(Value::Text(tag)) = items.first() else {
+                        return false;
+                    };
+                    let Some((_, variant)) = self.find_variant(ty, tag) else {
+                        return false;
+                    };
+                    if (variant.fields.len as usize).checked_add(1) != Some(items.len()) {
+                        return false;
+                    }
+                    let mut ok = true;
+                    for (item, field_id) in items.iter().skip(1).zip(variant.fields.iter()) {
+                        match self.variant_fields.get(field_id.index()) {
+                            Some(row) => pending.push((item, row.ty)),
+                            None => ok = false,
+                        }
+                    }
+                    ok
+                }
                 _ => false,
             };
             if !fits {
@@ -2028,6 +2133,15 @@ impl Tables {
                 (TypeKind::Optional(inner), Value::Some(item)) => pending.push((item, *inner)),
                 (TypeKind::Map { value: value_ty, .. }, Value::Record(items)) => {
                     pending.extend(items.iter().map(|item| (item, *value_ty)));
+                }
+                (TypeKind::TaggedEnum { .. }, Value::Record(items)) => {
+                    if let Some(Value::Text(tag)) = items.first()
+                        && let Some((_, variant)) = self.find_variant(ty, tag)
+                    {
+                        for (item, field_id) in items.iter().skip(1).zip(variant.fields.iter()) {
+                            pending.push((item, self.variant_fields.get(field_id.index())?.ty));
+                        }
+                    }
                 }
                 _ => {}
             }

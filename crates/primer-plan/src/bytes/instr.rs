@@ -680,6 +680,7 @@ mod tests {
             Builtin::ParseDigits => 3,
             Builtin::ParseInt => 4,
             Builtin::ParseNumber => 5,
+            Builtin::Append => 6,
         }
     }
 

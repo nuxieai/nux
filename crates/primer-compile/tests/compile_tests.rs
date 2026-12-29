@@ -78,6 +78,9 @@ fn carried_within_limits(tests: &[CompiledTest]) {
                 | Act::Tap { .. }
                 | Act::TapTwice(_)
                 | Act::Press(_)
+                | Act::PressKey(_)
+                | Act::Focus(_)
+                | Act::Blur(_)
                 | Act::Type { .. }
                 | Act::Slide { .. }
                 | Act::Select { .. }
@@ -109,6 +112,8 @@ fn carried_within_limits(tests: &[CompiledTest]) {
                 | Act::ExpectText { .. }
                 | Act::ExpectHas(_)
                 | Act::ExpectMissing(_)
+                | Act::ExpectFocused(_)
+                | Act::ExpectSavedIs { .. }
                 | Act::ExpectNotSent { .. }
                 | Act::ExpectNotCalled { .. }
                 | Act::ExpectHaptic { .. }
@@ -116,6 +121,7 @@ fn carried_within_limits(tests: &[CompiledTest]) {
                 | Act::ExpectStatusBar(_)
                 | Act::ExpectHomeBar(_) => Vec::new(),
                 Act::ExpectState { value, empty, .. } => core::iter::once(value).chain(empty).collect(),
+                Act::ExpectStateIs { empty, .. } => empty.iter().collect(),
                 // A constant's value is worked out when the test is compiled;
                 // both sides of the comparison are carried.
                 Act::ExpectConstant { found, expected, .. } => vec![found, expected],
@@ -164,6 +170,9 @@ fn shown(plan: &Plan, act: &Act) -> String {
         Act::Tap(element) => format!("tap {}", element_shown(plan, element)),
         Act::TapTwice(element) => format!("tap {} twice", element_shown(plan, element)),
         Act::Press(element) => format!("press {}", element_shown(plan, element)),
+        Act::PressKey(key) => format!("press key {key:?}"),
+        Act::Focus(element) => format!("focus {}", element_shown(plan, element)),
+        Act::Blur(element) => format!("blur {}", element_shown(plan, element)),
         Act::Type { element, typed: Typed::Text(text) } => format!("type {} {text:?}", element_shown(plan, element)),
         Act::Type { element, typed: Typed::Enter } => format!("type {} key Enter", element_shown(plan, element)),
         Act::Slide { element, value } => format!("slide {} {value}", element_shown(plan, element)),
@@ -171,6 +180,8 @@ fn shown(plan: &Plan, act: &Act) -> String {
         Act::ExpectText { element, words } => format!("expect text {} == {words:?}", element_shown(plan, element)),
         Act::ExpectHas(element) => format!("expect has {}", element_shown(plan, element)),
         Act::ExpectMissing(element) => format!("expect missing {}", element_shown(plan, element)),
+        Act::ExpectFocused(Some(element)) => format!("expect focused {}", element_shown(plan, element)),
+        Act::ExpectFocused(None) => "expect focused none".to_string(),
         Act::Provide(caps) => format!("provide {}", caps.join(", ")),
         Act::AppCloses => "app closes".to_string(),
         Act::AppOpens => "app opens".to_string(),
@@ -236,9 +247,15 @@ fn shown(plan: &Plan, act: &Act) -> String {
             let mark = if *equal { "==" } else { "!=" };
             format!("expect state {:?} {} {:?} {mark} {value:?}", read.row, read.name, read.path)
         }
+        Act::ExpectStateIs { read, variant, .. } => {
+            format!("expect state {:?} {} {:?} is {variant}", read.row, read.name, read.path)
+        }
         Act::ExpectSaved { slot, name, equal, value, .. } => {
             let mark = if *equal { "==" } else { "!=" };
             format!("expect saved {slot:?} {name} {mark} {value:?}")
+        }
+        Act::ExpectSavedIs { slot, name, variant, .. } => {
+            format!("expect saved {slot:?} {name} is {variant}")
         }
         Act::ExpectSent { send, fields, .. } => {
             let fields: Vec<String> = fields.iter().map(|field| format!("{} = {:?}", [field.parameter.clone()].iter().chain(&field.path).cloned().collect::<Vec<_>>().join("."), field.value)).collect();

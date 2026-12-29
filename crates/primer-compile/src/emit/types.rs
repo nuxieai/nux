@@ -8,7 +8,7 @@ use primer_plan::{FieldId, Instr, Number, TypeId, TypeKind, Value};
 
 use super::code::{Code, Past};
 use super::{Emit, Gen, Stop};
-use crate::checked::{EnumId, Key, ShapeId, Ty};
+use crate::checked::{EnumId, Key, ShapeId, TaggedEnumId, Ty};
 use crate::syntax::{Duration, Unit};
 
 /// A type the builder holds once, however often it is asked for.
@@ -33,9 +33,11 @@ pub(super) struct Types {
     shared: BTreeMap<Shared, TypeId>,
     enums: Vec<Option<TypeId>>,
     pub(super) shapes: Vec<Option<TypeId>>,
-    /// Shapes being made, so a loop among them (which the checker
+    pub(super) tagged_enums: Vec<Option<TypeId>>,
+    /// Shapes and tagged enums being made, so a loop among them (which the checker
     /// refuses) is found instead of followed.
-    making: Vec<bool>,
+    making_shapes: Vec<bool>,
+    making_enums: Vec<bool>,
     pub(super) rows: usize,
     /// For each shape made with a rule on a field, its first field's row:
     /// what `problem` names a field by.
@@ -43,12 +45,14 @@ pub(super) struct Types {
 }
 
 impl Types {
-    pub(super) fn new(enums: usize, shapes: usize) -> Self {
+    pub(super) fn new(enums: usize, shapes: usize, tagged_enums: usize) -> Self {
         Self {
             shared: BTreeMap::new(),
             enums: vec![None; enums],   // unmetered: one for each written list of an enum's values, charged by the caller
             shapes: vec![None; shapes], // unmetered: one for each shape declared, charged by the caller
-            making: vec![false; shapes], // unmetered: one for each shape declared, charged by the caller
+            tagged_enums: vec![None; tagged_enums], // unmetered: one for each tagged enum declared, charged by the caller
+            making_shapes: vec![false; shapes], // unmetered: one for each shape declared, charged by the caller
+            making_enums: vec![false; tagged_enums], // unmetered: one for each tagged enum declared, charged by the caller
             rows: 0,
             ruled: BTreeMap::new(),
         }
@@ -67,13 +71,21 @@ pub(super) fn millis(duration: &Duration) -> i64 {
     i64::from(duration.count).saturating_mul(unit)
 }
 
-/// The shape a type reaches through lists, optionals and map values, if
-/// any: at most one, as each level of a type holds at most one other.
-fn shape_in(ty: &Ty) -> Option<ShapeId> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nominal {
+    Shape(ShapeId),
+    TaggedEnum(TaggedEnumId),
+}
+
+/// The nominal type (`Shape` or `TaggedEnum`) a type reaches through lists,
+/// optionals and map values, if any: at most one, as each level of a type
+/// holds at most one other.
+fn nominal_in(ty: &Ty) -> Option<Nominal> {
     match ty {
-        Ty::Shape(shape) => Some(*shape),
-        Ty::List(inner) | Ty::Optional(inner) => shape_in(inner),
-        Ty::Map { value, .. } => shape_in(value),
+        Ty::Shape(shape) => Some(Nominal::Shape(*shape)),
+        Ty::TaggedEnum(enum_id) => Some(Nominal::TaggedEnum(*enum_id)),
+        Ty::List(inner) | Ty::Optional(inner) => nominal_in(inner),
+        Ty::Map { value, .. } => nominal_in(value),
         _ => None,
     }
 }
@@ -92,6 +104,7 @@ impl Emit<'_> {
             Ty::Moment => Shared::Moment,
             Ty::Enum(enumeration) => return self.enum_type(*enumeration),
             Ty::Shape(shape) => return self.shape_type(*shape),
+            Ty::TaggedEnum(enum_id) => return self.tagged_enum_type(*enum_id),
             Ty::List(inner) => Shared::List(self.ty(inner)?.0),
             Ty::Optional(inner) => Shared::Optional(self.ty(inner)?.0),
             Ty::Map { key: Key::Enum(key), value } => {
@@ -154,72 +167,167 @@ impl Emit<'_> {
         Ok(id)
     }
 
-    /// A shape's type, after the type of every shape its fields reach.
-    /// Shapes can reach each other in a long chain, so it is followed
-    /// with a list of its own, never by recursion.
+    /// A shape's type, after the type of every nominal type (`Shape` or
+    /// `TaggedEnum`) its fields reach.
     pub(super) fn shape_type(&mut self, shape: ShapeId) -> Result<TypeId, Stop> {
+        self.nominal_type(Nominal::Shape(shape))
+    }
+
+    /// A tagged enum's type, after the type of every nominal type its
+    /// variant payload fields reach.
+    pub(super) fn tagged_enum_type(&mut self, enum_id: TaggedEnumId) -> Result<TypeId, Stop> {
+        self.nominal_type(Nominal::TaggedEnum(enum_id))
+    }
+
+    /// Iterative bottom-up emission over the unified `Shape ∪ TaggedEnum`
+    /// dependency graph (never recursive).
+    fn nominal_type(&mut self, root: Nominal) -> Result<TypeId, Stop> {
         let program = self.program;
-        let mut stack: Vec<(ShapeId, usize)> = vec![(shape, 0)];
-        while let Some(&(at, next)) = stack.last() {
+        // Stack frame: `(node, field_cursor)` where for `TaggedEnum` the
+        // cursor flattens across `(variant, field)`.
+        let mut stack: Vec<(Nominal, usize, usize)> = vec![(root, 0, 0)];
+        while let Some(&(at, cursor_a, cursor_b)) = stack.last() {
             self.meter.charge(1);
             if self.meter.out() {
                 return Err(Stop);
             }
-            if let Some(Some(id)) = self.types.shapes.get(at.0) {
-                let id = *id;
-                stack.pop();
-                if stack.is_empty() {
-                    return Ok(id);
-                }
-                continue;
-            }
-            let Some(declared) = program.shapes.get(at.0) else {
-                return Err(self.fault("a shape the program does not declare"));
-            };
-            if let Some(making) = self.types.making.get_mut(at.0) {
-                *making = true;
-            }
-            if let Some(field) = declared.fields.get(next) {
-                if let Some(top) = stack.last_mut() {
-                    top.1 = next.saturating_add(1);
-                }
-                if let Some(inner) = shape_in(&field.ty) {
-                    let made = self.types.shapes.get(inner.0).is_some_and(Option::is_some);
-                    if !made {
-                        if self.types.making.get(inner.0).copied().unwrap_or(false) {
-                            return Err(self.fault("a shape that holds itself"));
+            match at {
+                Nominal::Shape(shape) => {
+                    if let Some(Some(id)) = self.types.shapes.get(shape.0) {
+                        let id = *id;
+                        stack.pop();
+                        if stack.is_empty() {
+                            return Ok(id);
                         }
-                        stack.push((inner, 0));
+                        continue;
+                    }
+                    let Some(declared) = program.shapes.get(shape.0) else {
+                        return Err(self.fault("a shape the program does not declare"));
+                    };
+                    if let Some(making) = self.types.making_shapes.get_mut(shape.0) {
+                        *making = true;
+                    }
+                    if let Some(field) = declared.fields.get(cursor_a) {
+                        if let Some(top) = stack.last_mut() {
+                            top.1 = cursor_a.saturating_add(1);
+                        }
+                        if let Some(inner) = nominal_in(&field.ty) {
+                            let (made, making) = match inner {
+                                Nominal::Shape(s) => (
+                                    self.types.shapes.get(s.0).is_some_and(Option::is_some),
+                                    self.types.making_shapes.get(s.0).copied().unwrap_or(false),
+                                ),
+                                Nominal::TaggedEnum(e) => (
+                                    self.types.tagged_enums.get(e.0).is_some_and(Option::is_some),
+                                    self.types.making_enums.get(e.0).copied().unwrap_or(false),
+                                ),
+                            };
+                            if !made {
+                                if making {
+                                    return Err(self.fault("a shape that holds itself"));
+                                }
+                                stack.push((inner, 0, 0));
+                            }
+                        }
+                        continue;
+                    }
+                    let declared_fields = self.shape_fields_for(shape, &declared.fields);
+                    let mut fields: Vec<(&str, TypeId, Option<&str>)> = Vec::new();
+                    for field in self.m().each(declared_fields) {
+                        let ty = self.ty(&field.ty)?;
+                        fields.push((field.name.text.as_str(), ty, field.label.as_deref()));
+                    }
+                    let names: Vec<&str> = self.m().each(&fields).map(|(name, _, _)| *name).collect();
+                    self.names(&names);
+                    if let Some(label) = declared.label.as_deref() {
+                        self.names(&[label]);
+                    }
+                    for (_, _, label) in self.m().each(&fields) {
+                        if let Some(label) = label {
+                            self.names(&[*label]);
+                        }
+                    }
+                    let id = self.b.shape_labelled(declared.label.as_deref(), &fields);
+                    self.types.rows = self.types.rows.saturating_add(1);
+                    self.shape_rules(shape, id);
+                    if let Some(slot) = self.types.shapes.get_mut(shape.0) {
+                        *slot = Some(id);
                     }
                 }
-                continue;
-            }
-            // Every shape its fields reach is made: so is each field's type,
-            // with no shape left to follow.
-            let declared_fields = self.shape_fields_for(at, &declared.fields);
-            let mut fields: Vec<(&str, TypeId, Option<&str>)> = Vec::new();
-            for field in self.m().each(declared_fields) {
-                let ty = self.ty(&field.ty)?;
-                fields.push((field.name.text.as_str(), ty, field.label.as_deref()));
-            }
-            let names: Vec<&str> = self.m().each(&fields).map(|(name, _, _)| *name).collect();
-            self.names(&names);
-            if let Some(label) = declared.label.as_deref() {
-                self.names(&[label]);
-            }
-            for (_, _, label) in self.m().each(&fields) {
-                if let Some(label) = label {
-                    self.names(&[*label]);
+                Nominal::TaggedEnum(enum_id) => {
+                    if let Some(Some(id)) = self.types.tagged_enums.get(enum_id.0) {
+                        let id = *id;
+                        stack.pop();
+                        if stack.is_empty() {
+                            return Ok(id);
+                        }
+                        continue;
+                    }
+                    let Some(declared) = program.tagged_enums.get(enum_id.0) else {
+                        return Err(self.fault("a tagged enum the program does not declare"));
+                    };
+                    if let Some(making) = self.types.making_enums.get_mut(enum_id.0) {
+                        *making = true;
+                    }
+                    if let Some(variant) = declared.variants.get(cursor_a) {
+                        if let Some(field) = variant.fields.get(cursor_b) {
+                            if let Some(top) = stack.last_mut() {
+                                top.2 = cursor_b.saturating_add(1);
+                            }
+                            if let Some(inner) = nominal_in(&field.ty) {
+                                let (made, making) = match inner {
+                                    Nominal::Shape(s) => (
+                                        self.types.shapes.get(s.0).is_some_and(Option::is_some),
+                                        self.types.making_shapes.get(s.0).copied().unwrap_or(false),
+                                    ),
+                                    Nominal::TaggedEnum(e) => (
+                                        self.types.tagged_enums.get(e.0).is_some_and(Option::is_some),
+                                        self.types.making_enums.get(e.0).copied().unwrap_or(false),
+                                    ),
+                                };
+                                if !made {
+                                    if making {
+                                        return Err(self.fault("a tagged enum that holds itself"));
+                                    }
+                                    stack.push((inner, 0, 0));
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(top) = stack.last_mut() {
+                            top.1 = cursor_a.saturating_add(1);
+                            top.2 = 0;
+                        }
+                        continue;
+                    }
+                    // Every nominal type reached by variant payloads is made.
+                    let mut variants_owned: Vec<(&str, Vec<(&str, TypeId)>)> = Vec::new();
+                    let mut all_names: Vec<&str> = Vec::new();
+                    for variant in self.m().each(&declared.variants) {
+                        all_names.push(variant.name.text.as_str());
+                        let mut vfields: Vec<(&str, TypeId)> = Vec::new();
+                        for field in self.m().each(&variant.fields) {
+                            all_names.push(field.name.text.as_str());
+                            let fty = self.ty(&field.ty)?;
+                            vfields.push((field.name.text.as_str(), fty));
+                        }
+                        variants_owned.push((variant.name.text.as_str(), vfields));
+                    }
+                    self.names(&all_names);
+                    let variants_ref: Vec<(&str, &[(&str, TypeId)])> = self
+                        .m()
+                        .each(&variants_owned)
+                        .map(|(name, fields)| (*name, fields.as_slice()))
+                        .collect();
+                    let id = self.b.tagged_enum(&variants_ref);
+                    self.types.rows = self.types.rows.saturating_add(1);
+                    if let Some(slot) = self.types.tagged_enums.get_mut(enum_id.0) {
+                        *slot = Some(id);
+                    }
                 }
             }
-            let id = self.b.shape_labelled(declared.label.as_deref(), &fields);
-            self.types.rows = self.types.rows.saturating_add(1);
-            self.shape_rules(at, id);
-            if let Some(slot) = self.types.shapes.get_mut(at.0) {
-                *slot = Some(id);
-            }
         }
-        Err(self.fault("a shape with no type"))
+        Err(self.fault("a nominal type with no plan type"))
     }
 
     /// The rules after a shape's fields' types, written into the plan's
@@ -333,6 +441,30 @@ impl Emit<'_> {
                     fields.push(self.empty_within(&field.ty, depth, size)?);
                 }
                 Value::Record(fields)
+            }
+            Ty::TaggedEnum(enum_id) => {
+                let program = self.program;
+                let Some(declared) = program.tagged_enums.get(enum_id.0) else {
+                    return Err(self.fault("a tagged enum the program does not declare"));
+                };
+                let Some(first) = declared.variants.first() else {
+                    return Err(self.fault("a tagged enum with no cases"));
+                };
+                let tag = first.name.text.as_str();
+                self.meter.charge(tag.len());
+                *size = size.saturating_add(1).saturating_add(u32::try_from(tag.len()).unwrap_or(u32::MAX));
+                if *size > MAX_VALUE_SIZE {
+                    let message = format!("the empty value of this type is larger than a value may be: a value is at most {MAX_VALUE_SIZE} parts");
+                    return Err(self.too_large(crate::refusals::LIMIT_PLAN, &message));
+                }
+                let cap = first.fields.len().saturating_add(1);
+                self.meter.charge(cap);
+                let mut items = Vec::with_capacity(cap); // unmetered: charged above
+                items.push(Value::text(tag));
+                for field in self.m().each(&first.fields) {
+                    items.push(self.empty_within(&field.ty, depth, size)?);
+                }
+                Value::Record(items)
             }
             Ty::Map { key: Key::Enum(key), value } => {
                 let count = self.program.members(*key).len();

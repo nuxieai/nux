@@ -818,6 +818,12 @@ def exec (ctx : Ctx) (instr : Instr) (pc hi nesting floor : Nat) (m : Machine) :
         pure (.next (m.push out))
       | .text _, other => throw s!"expected number, found {other.kind}"
       | other, _ => throw s!"expected text, found {other.kind}"
+    else if number == 6 then
+      let (val, m) ← m.pop floor
+      let (list, m) ← m.pop floor
+      match list with
+      | .list items => pure (.next (m.push (.list (items ++ [val]))))
+      | other => throw s!"expected list, found {other.kind}"
     else
       let (argument, m) ← m.pop floor
       match number, argument with

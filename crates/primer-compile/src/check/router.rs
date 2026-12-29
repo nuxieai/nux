@@ -305,7 +305,7 @@ pub(super) fn is_stack(list: &syn::Expr) -> bool {
 fn node_span(node: &syn::Node) -> Span {
     match node {
         syn::Node::Element(element) => element.span,
-        syn::Node::If { span, .. } | syn::Node::For { span, .. } | syn::Node::Match { span, .. } => *span,
+        syn::Node::If { span, .. } | syn::Node::IfCase { span, .. } | syn::Node::For { span, .. } | syn::Node::Match { span, .. } => *span,
     }
 }
 
@@ -319,7 +319,7 @@ fn holds_stack<'n>(nodes: &'n [syn::Node], holder: Option<&'n str>) -> Option<(S
             syn::Node::For { .. } => None,
             syn::Node::Element(element) => holds_stack(&element.children, Some(element.tag.text.as_str())),
             syn::Node::Match { cases, .. } => cases.iter().find_map(|case| holds_stack(&case.nodes, None)),
-            syn::Node::If { then, otherwise, .. } => {
+            syn::Node::If { then, otherwise, .. } | syn::Node::IfCase { then, otherwise, .. } => {
                 holds_stack(then, None).or_else(|| otherwise.as_ref().and_then(|otherwise| holds_stack(&otherwise.nodes, None)))
             }
         };
@@ -676,6 +676,7 @@ impl<'a> Checker<'a> {
     pub(super) fn holds_entry(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Shape(shape) => self.shape_entries.get(shape.0).copied().unwrap_or(false),
+            Ty::TaggedEnum(id) => self.tagged_enum_entries.get(id.0).copied().unwrap_or(false),
             Ty::Optional(inner) | Ty::List(inner) => self.holds_entry(inner),
             Ty::Map { value, .. } => self.holds_entry(value),
             _ => holds_entry(ty),
@@ -1751,6 +1752,7 @@ impl<'a> Checker<'a> {
                     }
                     self.case_row(file, route, row, then, item_name, condition.span, &mut named);
                 }
+                syn::Node::IfCase { span, .. } => self.ruled(file, *span, ids::STACK_ROW, ids::STACK_ROW.remedy()),
                 syn::Node::For { span, .. } => self.ruled(file, for_word(*span), ids::STACK_ROW, ids::STACK_ROW.remedy()),
                 syn::Node::Match { value, cases, chooser, .. } => {
                     // A `match` of the entry's route: its rows are not

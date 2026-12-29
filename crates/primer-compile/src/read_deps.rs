@@ -303,6 +303,20 @@ impl<'a> GroupCollector<'a> {
                         self.walk_operation_steps(case_steps, &mut branch_deps);
                     }
                 }
+                CheckedOpStep::MatchTaggedEnum { subject, cases, .. } => {
+                    self.flush(&mut pending, &mut pending_locals);
+                    let subj_deps = collect_expr_deps(subject, local_deps, self.meter);
+                    for (_, binding_locals, case_steps) in self.meter.each(cases) {
+                        if !self.meter.charge(local_deps.len()) {
+                            return;
+                        }
+                        let mut branch_deps = local_deps.clone();
+                        for &loc in self.meter.each(binding_locals) {
+                            branch_deps.insert(loc, subj_deps.clone());
+                        }
+                        self.walk_operation_steps(case_steps, &mut branch_deps);
+                    }
+                }
                 CheckedOpStep::MatchOpen { subject: _, cases } => {
                     self.flush(&mut pending, &mut pending_locals);
                     for (_, case_steps) in self.meter.each(cases) {
@@ -380,13 +394,17 @@ impl<'a> GroupCollector<'a> {
                         self.walk_server_steps(decl, other, &mut else_deps);
                     }
                 }
-                Step::Match { cases, .. } => {
+                Step::Match { subject, cases, .. } => {
                     self.flush(&mut pending, &mut pending_locals);
+                    let subj_deps = collect_expr_deps(subject, local_deps, self.meter);
                     for case in self.meter.each(cases) {
                         if !self.meter.charge(local_deps.len()) {
                             return;
                         }
                         let mut case_deps = local_deps.clone();
+                        for &(loc, _) in self.meter.each(&case.bindings) {
+                            case_deps.insert(loc, subj_deps.clone());
+                        }
                         self.walk_server_steps(decl, &case.steps, &mut case_deps);
                     }
                 }

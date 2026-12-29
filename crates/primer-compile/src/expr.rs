@@ -12,7 +12,7 @@
 //! line of `name=value` pairs is read without separators.
 
 use crate::syntax::{
-    Argument, Attribute, Case, CaseMark, CaseWritten, Chooser, Comment, Duration, Expr, ExprKind, Field, Name, Operator, Parameter, Pattern, Pos, Refused, Rule,
+    Argument, Attribute, Case, CaseMark, CaseWritten, Chooser, Comment, Duration, Expr, ExprKind, Field, IfCaseHead, Name, Operator, Parameter, Pattern, Pos, Refused, Rule,
     SideAt, Span, TemplatePart, Text, TimeOfDay, Type, TypeKind, along,
 };
 use crate::foreign::Side;
@@ -400,6 +400,62 @@ impl Cursor {
     /// Whether a token follows the current one.
     pub fn has_second(&self) -> bool {
         self.peek(1).is_some()
+    }
+
+    /// Whether a third token exists on this cursor (index + 2).
+    pub fn has_third(&self) -> bool {
+        self.peek(2).is_some()
+    }
+
+    /// Whether the cursor stands at `case <pattern> = <value>` right after `if`
+    /// (distinguished from a boolean variable named `case` in `if case`, `if case and ...`,
+    /// `if case == ...`, `if case is ...`, or `if case then ...`).
+    pub fn at_if_case(&self) -> bool {
+        if !self.is_word(words::CASE) {
+            return false;
+        }
+        matches!(
+            self.peek(1),
+            Some(Token::Name(next))
+                if !matches!(next.as_str(), words::AND | words::OR | words::IS | words::THEN)
+        )
+    }
+
+    /// Parses `case <pattern> = <value>` after `if` / `else if` / `keep if`.
+    pub fn if_case_head(&mut self) -> Read<IfCaseHead> {
+        self.expect_word(words::CASE)?;
+        let pattern_start = self.here();
+        let pattern = self.case_pattern()?;
+        let pattern_at = self.since(pattern_start);
+        self.expect(words::EQUALS)?;
+        let value = self.expression()?;
+        Ok(IfCaseHead { pattern_at, pattern, value })
+    }
+
+    /// Parses `<Variant>` or `<Enum>.<Variant>` after `is`, refusing trailing `(...)`.
+    pub fn is_variant_target(&mut self) -> Read<(Option<Name>, Name)> {
+        let first = self.name("a case's name")?;
+        let (qualifier, variant) = if self.eat(words::DOT) {
+            let variant = self.name("a case's name")?;
+            (Some(first), variant)
+        } else {
+            (None, first)
+        };
+        if self.is_mark(words::OPEN) {
+            let at = self.wrong();
+            return Err(Refused::new(
+                SYNTAX_EXPECTED,
+                at,
+                format!(
+                    "`{}` checks only the case tag and does not bind payload values; use `{} {} {}(…) = …` to bind payload values, or remove `(…)`",
+                    words::IS,
+                    words::IF,
+                    words::CASE,
+                    variant.text,
+                ),
+            ));
+        }
+        Ok((qualifier, variant))
     }
 
     /// Whether the token after the next one is a name: `purchase completed`.
@@ -847,7 +903,7 @@ impl Cursor {
     }
 
     /// Inside brackets: whether another item follows, past its comma.
-    fn another(&mut self, close: &str, first: bool) -> Read<bool> {
+    pub(crate) fn another(&mut self, close: &str, first: bool) -> Read<bool> {
         if self.eat(close) {
             return Ok(false);
         }
@@ -1096,13 +1152,26 @@ impl Cursor {
     }
 
     pub fn pattern(&mut self) -> Read<Pattern> {
-        // `some(v)`: the case of an option that holds a value, named `v`.
-        if matches!(self.peek(0), Some(Token::Name(name)) if name == words::SOME) && self.mark_at(1, words::OPEN) {
+        let plain_name = matches!(self.peek(0), Some(Token::Name(name)) if name != words::NONE && name != words::ELSE);
+        // `Enum.Variant` or `Enum.Variant(b1, b2)`.
+        if plain_name && self.mark_at(1, words::DOT) {
+            let qualifier = self.name("an enum's name")?;
+            self.expect(words::DOT)?;
+            let name = self.name("a case's name")?;
+            let binders = if self.eat(words::OPEN) { Some(self.pattern_binders(&name.text)?) } else { None };
+            return Ok(Pattern::Variant { qualifier: Some(Box::new(qualifier)), name, binders });
+        }
+        // `some(v)` or `Variant(b1, b2)`.
+        if plain_name && self.mark_at(1, words::OPEN) {
+            let name = self.name("a case's name")?;
             self.advance();
-            self.advance();
-            let named = self.name("the name of what the option holds")?;
-            self.expect(words::CLOSE)?;
-            return Ok(Pattern::Some(named));
+            let mut binders = self.pattern_binders(&name.text)?;
+            if name.text == words::SOME && binders.len() == 1 {
+                if let Some(named) = binders.pop() {
+                    return Ok(Pattern::Some(named));
+                }
+            }
+            return Ok(Pattern::Variant { qualifier: None, name, binders: Some(binders) });
         }
         let pattern = match self.peek(0) {
             Some(Token::Name(name)) if name == words::NONE => Pattern::None,
@@ -1125,6 +1194,31 @@ impl Cursor {
         };
         self.advance();
         Ok(pattern)
+    }
+
+    fn pattern_binders(&mut self, variant_name: &str) -> Read<Vec<Name>> {
+        if self.is_mark(words::CLOSE) {
+            let at = self.wrong();
+            return Err(Refused::new(
+                SYNTAX_EXPECTED,
+                at,
+                format!("a case with no payload bindings is written without `()`: write `{variant_name}` (or `{variant_name}(_)` to ignore a payload)"),
+            ));
+        }
+        let mut binders = Vec::new();
+        loop {
+            let what = if variant_name == words::SOME { "the name of what the option holds" } else { "a binding name or `_`" };
+            binders.push(self.name(what)?);
+            if self.eat(words::COMMA) {
+                if self.is_mark(words::CLOSE) {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        self.expect(words::CLOSE)?;
+        Ok(binders)
     }
 
     /// One or more comma-separated patterns for a `match` arm: `"a"` or
@@ -1464,6 +1558,11 @@ impl Cursor {
         };
         loop {
             let at = self.wrong();
+            if words::NOT_LEVEL >= least && words::NOT_LEVEL < tightest && self.is_word(words::IS) {
+                left = self.binary_is(start, at, left)?;
+                tightest = words::NOT_LEVEL;
+                continue;
+            }
             let Some((level, operator)) = self.operator().filter(|(level, _)| *level >= least && *level < tightest) else {
                 return Ok(left);
             };
@@ -1541,9 +1640,38 @@ impl Cursor {
                 continue;
             }
             let name = self.name("a field's name")?;
+            let qualified_call = !optional
+                && self.at_call()
+                && matches!(
+                    &value.value.kind,
+                    ExprKind::Name(target)
+                        if target.starts_with(|c: char| c.is_ascii_uppercase()) || !self.mark_at(1, words::CLOSE)
+                );
+            if qualified_call {
+                value = self.postfix_qualified_call(start, at, value, name)?;
+                continue;
+            }
             let height = over(at, &[value.height])?;
             value = self.node(start, ExprKind::Field { of: Box::new(value.value), name, optional }, height);
         }
+    }
+
+    #[inline(never)]
+    fn binary_is(&mut self, start: Pos, at: Span, left: Tall<Expr>) -> Read<Tall<Expr>> {
+        self.advance();
+        let (qualifier, variant) = self.is_variant_target()?;
+        let height = over(at, &[left.height])?;
+        let kind = ExprKind::Is { value: Box::new(left.value), qualifier: qualifier.map(Box::new), variant };
+        Ok(self.node(start, kind, height))
+    }
+
+    #[inline(never)]
+    fn postfix_qualified_call(&mut self, start: Pos, at: Span, value: Tall<Expr>, name: Name) -> Read<Tall<Expr>> {
+        let (arguments, mut heights) = self.tall_arguments()?;
+        heights.push(value.height);
+        let height = over(at, &heights)?;
+        let kind = ExprKind::QualifiedCall { target: Box::new(value.value), name, arguments };
+        Ok(self.node(start, kind, height))
     }
 
     fn primary(&mut self) -> Read<Tall<Expr>> {

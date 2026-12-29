@@ -23,7 +23,7 @@ use primer_plan::{
     Presentation, PropRow, PropType, Provides, ReadId, ReadRow, RefreshRow, RegionKind, RegionRow, ResourceId, ResourceRow,
     RouteId, RoutePropRow, RouteRow, RouteSurface, Router, RouterOp, Rows, Schedule, Shows, SlotFill, SlotId, SlotRow, StackPropRow, StackRouteId,
     StackRouteRow, StrId, Swipe, SwipeControlRow, SwipeDisabled, SwipeSideRow, IslandRow, Tables, TaskRow, TaskSchedule, TypeId,
-    TypeKind, Value, When, WriteRow, decode_plan, encode_plan,
+    TypeKind, Value, VariantFieldRow, VariantId, VariantRow, When, WriteRow, decode_plan, encode_plan,
 };
 use primer_plan::{Detent as D, EntryId, ExternId, HandlerId, RegionId, TaskId};
 use primer_plan::property::{Keywords, Measure, ValueKind};
@@ -225,6 +225,7 @@ fn every_case() -> Tables {
         TypeKind::List(TypeId(1)),
         TypeKind::Optional(TypeId(2)),
         TypeKind::Map { key: TypeId(5), value: TypeId(0) },
+        TypeKind::TaggedEnum { variants: Rows::new(0, 2) },
     ];
     t.fields = vec![FieldRow { shape: TypeId(6), name: StrId(0), ty: TypeId(0), label: Some(StrId(1)) }];
     t.rules = [
@@ -240,6 +241,11 @@ fn every_case() -> Tables {
     .map(|(n, kind)| RuleRow { field: FieldId(n as u32), kind })
     .collect();
     t.enum_values = vec![EnumValueRow { of: TypeId(5), name: StrId(1) }];
+    t.variants = vec![
+        VariantRow { enum_ty: TypeId(10), name: StrId(0), fields: Rows::new(0, 0) },
+        VariantRow { enum_ty: TypeId(10), name: StrId(1), fields: Rows::new(0, 1) },
+    ];
+    t.variant_fields = vec![VariantFieldRow { variant: VariantId(1), name: StrId(0), ty: TypeId(2) }];
     t.features = vec![FeatureRow { name: StrId(1) }];
     t.slots = vec![
         SlotRow { name: StrId(0), ty: TypeId(1), start: code(0, 2, 1), in_record: true, saved: false, persist: false },
@@ -1080,9 +1086,9 @@ fn the_smallest_plan_is_written_as_the_form_says() {
     expected.extend_from_slice(&1u32.to_le_bytes()); // version
     expected.push(0); // needs_server
     expected.push(1); // kind: an Experience plan
-    // 72 empty tables, with the router's mark after the 46th and the goal's
-    // mark after the 60th (`entry_wait_reads`).
-    for _ in 0..46 {
+    // 74 empty tables, with the router's mark after the 48th and the goal's
+    // mark after the 62nd (`entry_wait_reads`).
+    for _ in 0..48 {
         expected.extend_from_slice(&0u32.to_le_bytes());
     }
     expected.push(0); // no router
@@ -1365,5 +1371,117 @@ fn v41_anchors_and_overlays_round_trip_and_validate() {
     assert!(matches!(
         Plan::load(dup_overlay, &Provides::nothing()),
         Err(LoadError::Malformed(m)) if m.table == Table::Overlays && m.field == "object" && m.problem == Problem::Duplicate
+    ));
+}
+
+#[test]
+fn v43_tagged_enum_and_append_round_trip_and_validate() {
+    use primer_plan::{Builtin, LoadError, Problem, Provides, Table};
+
+    let mut b = Builder::new("app", "v43_tagged_enum", 1);
+    let text = b.text();
+    let num = b.number();
+    let list_text = b.list(text);
+    let panel = b.tagged_enum(&[
+        ("closed", &[]),
+        ("creating", &[("draft", text)]),
+        ("paging", &[("page", num), ("query", text)]),
+    ]);
+    let s_panel = b.slot("panel", panel, |e| {
+        e.text("closed");
+        e.record(1);
+    });
+    let s_items = b.slot("items", list_text, |e| {
+        e.list(0);
+    });
+    b.action("push_item", &[("item", text)], &[s_items], |e| {
+        e.slot(s_items).param(0).call(Builtin::Append).store(s_items);
+    });
+    b.action("open_create", &[("draft", text)], &[s_panel], |e| {
+        e.text("creating").param(0).record(2).store(s_panel);
+    });
+    let tables = b.finish();
+    let encoded = encode_plan(&tables).expect("v43 encode");
+    assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), PLAN_FORMAT_VERSION);
+    let decoded = decode_plan(&encoded).expect("v43 decode");
+    assert_eq!(decoded, tables);
+    let plan = Plan::load(decoded, &Provides::nothing()).expect("v43 load");
+    let t = plan.tables();
+
+    // Fail-closed fits validation.
+    assert!(t.fits(&Value::Record(vec![Value::text("closed")]), panel));
+    assert!(t.fits(&Value::Record(vec![Value::text("creating"), Value::text("Notes")]), panel));
+    assert!(t.fits(&Value::Record(vec![Value::text("paging"), number(2.0), Value::text("q")]), panel));
+    // Forged / malformed values must be rejected.
+    assert!(!t.fits(&Value::Record(vec![]), panel));
+    assert!(!t.fits(&Value::Record(vec![number(1.0)]), panel));
+    assert!(!t.fits(&Value::Record(vec![Value::text("unknown")]), panel));
+    assert!(!t.fits(&Value::Record(vec![Value::text("closed"), Value::text("extra")]), panel));
+    assert!(!t.fits(&Value::Record(vec![Value::text("creating")]), panel));
+    assert!(!t.fits(&Value::Record(vec![Value::text("creating"), number(42.0)]), panel));
+
+    // Malformed: 0 variants
+    let mut empty_enum = tables.clone();
+    empty_enum.types.push(TypeKind::TaggedEnum { variants: Rows::empty() });
+    assert!(matches!(
+        Plan::load(empty_enum, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Types && m.field == "variants" && m.problem == Problem::WrongCount
+    ));
+
+    // Malformed: duplicate variant names
+    let mut dup_var = tables.clone();
+    let dup_name = dup_var.variants[0].name;
+    dup_var.variants[1].name = dup_name;
+    assert!(matches!(
+        Plan::load(dup_var, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Variants && m.field == "name" && m.problem == Problem::Duplicate
+    ));
+
+    // Malformed: duplicate field names within a variant
+    let mut dup_field = tables.clone();
+    let f0_name = dup_field.variant_fields[1].name;
+    dup_field.variant_fields[2].name = f0_name;
+    assert!(matches!(
+        Plan::load(dup_field, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::VariantFields && m.field == "name" && m.problem == Problem::Duplicate
+    ));
+
+    // Malformed: orphan variant row not inside its enum's range
+    let mut orphan_var = tables.clone();
+    orphan_var.variants.push(VariantRow {
+        enum_ty: panel,
+        name: StrId(0),
+        fields: Rows::empty(),
+    });
+    assert!(matches!(
+        Plan::load(orphan_var, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Variants && m.field == "enum_ty" && m.problem == Problem::NotOwned
+    ));
+
+    // Malformed: mutual recursion Shape -> TaggedEnum -> Shape
+    let mut cyclic = Builder::new("app", "cyclic", 1);
+    let num_ty = cyclic.number();
+    let e_ty = cyclic.tagged_enum(&[("wrap", &[("inner", num_ty)])]);
+    let s_ty = cyclic.shape(&[("e", e_ty)]);
+    let mut cyclic_t = cyclic.finish();
+    cyclic_t.variant_fields[0].ty = s_ty;
+    assert!(matches!(
+        Plan::load(cyclic_t, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Types && m.problem == Problem::Recursive
+    ));
+
+    // Malformed: depth > MAX_VALUE_DEPTH across alternating Shape/TaggedEnum
+    let mut deep = Builder::new("app", "deep", 1);
+    let mut cur = deep.number();
+    for i in 0..=primer_plan::limits::MAX_VALUE_DEPTH {
+        if i % 2 == 0 {
+            cur = deep.tagged_enum(&[("v", &[("x", cur)])]);
+        } else {
+            cur = deep.shape(&[("x", cur)]);
+        }
+    }
+    assert!(matches!(
+        Plan::load(deep.finish(), &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Types && m.problem == Problem::TooDeep
     ));
 }

@@ -231,4 +231,16 @@ pub(crate) const WORDS: &[Word] = &[
         "Returns a new list with all items equal to a value removed: `remove(xs, val)`.",
         COLLECTIONS_AND_SPREAD,
     ),
+    word(
+        app::BUILTIN_APPEND,
+        Place::Value,
+        "Returns a new list with a value appended at the end: `append(xs, val)`.",
+        COLLECTIONS_AND_SPREAD,
+    ),
+    word(
+        app::BUILTIN_TOGGLE,
+        Place::Value,
+        "Removes a value from a list if present, or appends it at the end: `toggle(xs, val)`.",
+        COLLECTIONS_AND_SPREAD,
+    ),
 ];

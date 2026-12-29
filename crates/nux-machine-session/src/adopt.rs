@@ -695,6 +695,30 @@ fn types_compatible(old_t: &Tables, old_ty: TypeId, new_t: &Tables, new_ty: Type
             };
             old_keys == new_keys && types_compatible(old_t, *ov, new_t, *nv, depth.saturating_add(1))
         }
+        (TypeKind::TaggedEnum { .. }, TypeKind::TaggedEnum { .. }) => {
+            let Some(old_variants) = old_t.variants_of(old_ty) else {
+                return false;
+            };
+            old_variants.iter().all(|ov| {
+                let Some(vname) = old_t.string(ov.name) else {
+                    return false;
+                };
+                let Some((_, nv)) = new_t.find_variant(new_ty, vname) else {
+                    return false;
+                };
+                let (Some(of), Some(nf)) = (
+                    old_t.variant_fields_range(ov.fields),
+                    new_t.variant_fields_range(nv.fields),
+                ) else {
+                    return false;
+                };
+                of.len() == nf.len()
+                    && of.iter().zip(nf).all(|(old_f, new_f)| {
+                        old_t.string(old_f.name) == new_t.string(new_f.name)
+                            && types_compatible(old_t, old_f.ty, new_t, new_f.ty, depth.saturating_add(1))
+                    })
+            })
+        }
         _ => false,
     }
 }
@@ -936,6 +960,26 @@ fn remap_kept_value(
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 out.push(remap_kept_value(old_t, *ov, new_idx, *nv, item, depth.saturating_add(1))?);
+            }
+            Ok(Value::Record(out))
+        }
+        (TypeKind::TaggedEnum { .. }, TypeKind::TaggedEnum { .. }, Value::Record(items)) => {
+            let Some(Value::Text(tag)) = items.first() else {
+                return Err(AdoptRefused::IncompatibleState("missing tagged enum discriminator".to_owned()));
+            };
+            let (Some((_, ov)), Some((_, nv))) = (old_t.find_variant(old_ty, tag), new_idx.t.find_variant(new_ty, tag)) else {
+                return Err(AdoptRefused::IncompatibleState(format!("tagged enum variant `{tag}` not found")));
+            };
+            let (Some(old_fields), Some(new_fields)) = (
+                old_t.variant_fields_range(ov.fields),
+                new_idx.t.variant_fields_range(nv.fields),
+            ) else {
+                return Err(AdoptRefused::IncompatibleState("missing tagged enum variant fields".to_owned()));
+            };
+            let mut out = Vec::with_capacity(items.len());
+            out.push(Value::Text(tag.clone()));
+            for ((of, nf), item) in old_fields.iter().zip(new_fields).zip(items.iter().skip(1)) {
+                out.push(remap_kept_value(old_t, of.ty, new_idx, nf.ty, item, depth.saturating_add(1))?);
             }
             Ok(Value::Record(out))
         }

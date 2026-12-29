@@ -909,5 +909,6 @@ fn type_kind_name(kind: &TypeKind) -> &'static str {
         TypeKind::List(_) => "list",
         TypeKind::Optional(_) => "option",
         TypeKind::Map { .. } => "map",
+        TypeKind::TaggedEnum { .. } => "tagged_enum",
     }
 }

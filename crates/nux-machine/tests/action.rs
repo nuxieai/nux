@@ -494,3 +494,79 @@ fn arguments_past_the_event_size_are_refused_before_their_work() {
     assert_eq!(fault.trip.unwrap().kind, TripKind::BadArguments);
     assert_eq!(state, before);
 }
+
+#[test]
+fn builtin_append_appends_and_enforces_value_size_and_depth_limits() {
+    use primer_plan::limits::{MAX_VALUE_DEPTH, MAX_VALUE_SIZE};
+
+    // 1. Normal append and value-size limit enforcement (TripKind::ValueLimit, never silent truncation).
+    let mut b = Builder::new("app", "append", 1);
+    let text = b.text();
+    let list_text = b.list(text);
+    let xs = b.slot("xs", list_text, |e| {
+        e.list(0);
+    });
+    let push_item = b.action("push_item", &[("v", text)], &[xs], |e| {
+        e.slot(xs).param(0).call(Builtin::Append).store(xs);
+    });
+    let plan = load(b);
+    let mut state = State::new(&plan).unwrap();
+
+    run_action(&plan, &mut state, push_item, vec![Value::text("first")]).unwrap();
+    run_action(&plan, &mut state, push_item, vec![Value::text("second")]).unwrap();
+    assert_eq!(
+        state.slot(xs),
+        Some(&Value::List(vec![Value::text("first"), Value::text("second")]))
+    );
+
+    // Fill near MAX_VALUE_SIZE, then attempt an append that pushes past MAX_VALUE_SIZE.
+    let chunk = "x".repeat(20_000);
+    let mut overflow_tripped = false;
+    for _ in 0..8 {
+        let before = state.clone();
+        match run_action(&plan, &mut state, push_item, vec![Value::text(chunk.as_str())]) {
+            Ok(_) => {}
+            Err(fault) => {
+                assert_eq!(fault.body, Some(Body::Action(push_item)));
+                assert_eq!(fault.trip.unwrap().kind, TripKind::ValueLimit);
+                assert_eq!(state, before, "overflowing append must roll back cleanly without truncation");
+                overflow_tripped = true;
+                break;
+            }
+        }
+    }
+    assert!(overflow_tripped, "appending past MAX_VALUE_SIZE ({MAX_VALUE_SIZE}) must trip ValueLimit");
+
+    // 2. Depth limit enforcement: build a deeply nested list whose element is at depth MAX_VALUE_DEPTH
+    //    so wrapping it inside an outer list via Builtin::Append exceeds MAX_VALUE_DEPTH.
+    let mut b2 = Builder::new("app", "append_depth", 1);
+    let mut cur = b2.number();
+    // Each list layer adds 1 depth; MAX_VALUE_DEPTH layers of List<...> around Number
+    // gives element depth MAX_VALUE_DEPTH (admitted), and appending it into List<cur>
+    // pushes depth to MAX_VALUE_DEPTH + 1 -> TripKind::ValueLimit.
+    for _ in 0..(MAX_VALUE_DEPTH - 1) {
+        cur = b2.list(cur);
+    }
+    let outer_list = b2.list(cur);
+    let deep_const = {
+        let mut v = number(1.0);
+        for _ in 0..(MAX_VALUE_DEPTH - 1) {
+            v = Value::List(vec![v]);
+        }
+        assert_eq!(v.measure().unwrap().depth, MAX_VALUE_DEPTH);
+        b2.constant(v)
+    };
+    let bag = b2.slot("bag", outer_list, |e| {
+        e.list(0);
+    });
+    let push_deep = b2.action("push_deep", &[], &[bag], |e| {
+        e.slot(bag).raw(primer_plan::Instr::Const(deep_const)).call(Builtin::Append).store(bag);
+    });
+    let plan2 = load(b2);
+    let mut state2 = State::new(&plan2).unwrap();
+    let before2 = state2.clone();
+    let fault = run_action(&plan2, &mut state2, push_deep, vec![]).unwrap_err();
+    assert_eq!(fault.body, Some(Body::Action(push_deep)));
+    assert_eq!(fault.trip.unwrap().kind, TripKind::ValueLimit);
+    assert_eq!(state2, before2);
+}

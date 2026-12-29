@@ -320,6 +320,13 @@ pub(super) fn apply(program: &Checked, instr: &Instr, hint: Option<&Ty>, stack: 
                     (Ty::Text, Ty::Number) => Some(Ty::Optional(Box::new(Ty::Number))),
                     _ => return Err(no_instruction(builtin.name(), "a string and a number", vec![text, width])),
                 }
+            } else if builtin == Builtin::Append {
+                let value = pop(stack, "Call")?;
+                let list = pop(stack, "Call")?;
+                match (&list, &value) {
+                    (Ty::List(element), val) if element.as_ref() == val => Some(list),
+                    _ => return Err(no_instruction(builtin.name(), "a list and a matching element", vec![list, value])),
+                }
             } else {
                 let argument = pop(stack, "Call")?;
                 match (builtin, &argument) {
@@ -329,7 +336,7 @@ pub(super) fn apply(program: &Checked, instr: &Instr, hint: Option<&Ty>, stack: 
                     (Builtin::Length, _) => return Err(no_instruction("length", "a list", vec![argument])),
                     (Builtin::Abs | Builtin::NumberText, _) => return Err(no_instruction(builtin.name(), "a number", vec![argument])),
                     (Builtin::ParseInt | Builtin::ParseNumber, _) => return Err(no_instruction(builtin.name(), "a string", vec![argument])),
-                    (Builtin::ParseDigits, _) => unreachable!(),
+                    (Builtin::ParseDigits | Builtin::Append, _) => unreachable!(),
                 }
             }
         }
@@ -341,6 +348,7 @@ pub(super) fn apply(program: &Checked, instr: &Instr, hint: Option<&Ty>, stack: 
                     let field = program.shapes.get(shape.0).and_then(|shape| shape.fields.get(index));
                     field.map(|field| field.ty.clone()).ok_or_else(|| fault(format!("field {index} of a shape that has none")))?
                 }
+                Ty::TaggedEnum(_) if index == 0 => Ty::Text,
                 Ty::Map { key: Key::Enum(key), value } => {
                     let count = program.members(*key).len();
                     if index >= count {

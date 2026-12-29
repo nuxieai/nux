@@ -2341,6 +2341,7 @@ impl<'a> Checker<'a> {
                 Ok(MediaValue::Bool(if *equal { is_none } else { !is_none }))
             }
             ExprKind::Index { .. } => Err(self.unsupported(file, expr.span, "index")),
+            ExprKind::IsVariant { .. } => Err(self.unsupported(file, expr.span, "is")),
             ExprKind::Duration(_) => Err(self.unsupported(file, expr.span, "duration")),
             ExprKind::Refused => Err(EvalError::Refused),
         }
@@ -4956,7 +4957,7 @@ impl<'a> Checker<'a> {
                         next_depth,
                     );
                 }
-                syn::Node::If { then, otherwise, .. } => {
+                syn::Node::If { then, otherwise, .. } | syn::Node::IfCase { then, otherwise, .. } => {
                     self.scan_nodes_for_prop_video_posters(caller, target_comp, prop_name, then, found, visited_props, next_depth);
                     if let Some(other) = otherwise {
                         self.scan_nodes_for_prop_video_posters(
@@ -5804,6 +5805,32 @@ impl<'a> Checker<'a> {
                                 if else_unreachable_prod { None } else { prod_prop_pictures.as_deref_mut() },
                             );
                         }
+                    }
+                }
+                syn::Node::IfCase { then, otherwise, .. } => {
+                    self.scan_view_uses_for_media(
+                        caller,
+                        then,
+                        row_locals,
+                        has_previews,
+                        next_depth,
+                        callees,
+                        bindings,
+                        prod_bindings.as_deref_mut(),
+                        prod_prop_pictures.as_deref_mut(),
+                    );
+                    if let Some(other) = otherwise {
+                        self.scan_view_uses_for_media(
+                            caller,
+                            &other.nodes,
+                            row_locals,
+                            has_previews,
+                            next_depth,
+                            callees,
+                            bindings,
+                            prod_bindings.as_deref_mut(),
+                            prod_prop_pictures.as_deref_mut(),
+                        );
                     }
                 }
                 syn::Node::Match { value, cases, .. } => {
@@ -9769,6 +9796,8 @@ impl<'a> Checker<'a> {
                     Call::BuiltinFilter { list, .. }
                     | Call::BuiltinFind { list, .. }
                     | Call::BuiltinRemove { list, .. }
+                    | Call::BuiltinAppend { list, .. }
+                    | Call::BuiltinToggle { list, .. }
                     | Call::BuiltinSortBy { list, .. },
                 ) => {
                     work.push(WorkItem {
@@ -10083,7 +10112,7 @@ fn collect_let_names_into(meter: &Meter, steps: &[syn::Step], out: &mut HashMap<
                 }
                 out.insert(*span, name.text.clone());
             }
-            syn::Step::If { then, otherwise, .. } => {
+            syn::Step::If { then, otherwise, .. } | syn::Step::IfCase { then, otherwise, .. } => {
                 collect_let_names_into(meter, then, out);
                 if meter.out() {
                     return;
@@ -10168,6 +10197,7 @@ impl<'a> Checker<'a> {
                 MediaValue::Number(num) => values.iter().any(|candidate| candidate == num),
                 _ => false,
             },
+            Pattern::TaggedVariant { .. } => false,
         }
     }
 }

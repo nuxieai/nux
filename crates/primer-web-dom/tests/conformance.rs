@@ -5045,3 +5045,135 @@ component Screen
     );
     assert!(bundle.styles_css.contains(".pr-overlay{"));
 }
+
+#[test]
+fn wave_b1_append_checked_budget_and_tagged_enum_web_dom_lowering() {
+    use primer_plan::limits::{MAX_VALUE_SIZE, PlanLimits, WORKSPACE_TOOL_MAX_VALUE_SIZE};
+    use primer_web_dom::DeclaredEntryType;
+
+    let main_pr = r#"
+enum Panel
+  closed
+  creating(draft: string)
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state panel: Panel = closed
+  state items: string[] = ["a"]
+  state tags: string[] = ["a"]
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action add_item(label: string)
+    items = append(items, label)
+    tags = toggle(tags, "a")
+    panel = Panel.creating(label)
+
+  action close_panel
+    panel = closed
+
+  view
+    for e in stack(nav) key=e.id
+      Screen(panel=panel, items=items, on_add=add_item, on_close=close_panel)
+
+component Screen
+  props
+    panel: Panel
+    items: string[]
+    on_add: action(string)
+    on_close: action
+  view
+    column
+      if case creating(draft) = panel
+        text draft id="draft"
+      else
+        text "idle" id="idle"
+      keep if case closed = panel
+        text "kept" id="kept"
+      match panel
+        case closed => text "Closed" id="m_closed"
+        case creating(d) => text d id="m_creating"
+      text `${length(items)}` id="count"
+      button id="add" press=on_add("b")
+        text "Add"
+      button id="close" press=on_close
+        text "Close"
+"#;
+
+    // 1. Mobile budget: emits appendChecked(..., ..., MAX_VALUE_SIZE) and compiles TaggedEnum cleanly.
+    let mobile_plan = compile_source(&[("main.pr", main_pr)], "main");
+    let mobile_bundle = compile_plan(&mobile_plan).expect("compile mobile Wave B1 bundle");
+    assert!(!mobile_bundle.manifest.needs_wasm_islands);
+    assert!(
+        mobile_bundle.module_js.contains("appendChecked"),
+        "expected appendChecked helper import/call:\n{}",
+        mobile_bundle.module_js
+    );
+    let mobile_cap = format!(", {MAX_VALUE_SIZE})");
+    assert!(
+        mobile_bundle.module_js.contains(&mobile_cap),
+        "expected mobile MAX_VALUE_SIZE ({MAX_VALUE_SIZE}) passed to appendChecked:\n{}",
+        mobile_bundle.module_js
+    );
+
+    // 2. WorkspaceTool budget: re-load the exact same tables under PlanLimits::workspace_tool()
+    //    and verify appendChecked receives WORKSPACE_TOOL_MAX_VALUE_SIZE.
+    let raw_bytes = encode_plan(mobile_plan.tables()).expect("encode v43 PRMP plan");
+    let decoded_tables = primer_plan::decode_plan(&raw_bytes).expect("decode v43 PRMP plan");
+    let tool_plan = Plan::load_with_limits(
+        decoded_tables,
+        &Provides::nothing(),
+        PlanLimits::workspace_tool(),
+    )
+    .expect("load under WorkspaceTool limits");
+    let tool_bundle = compile_plan(&tool_plan).expect("compile WorkspaceTool Wave B1 bundle");
+    let tool_cap = format!(", {WORKSPACE_TOOL_MAX_VALUE_SIZE})");
+    assert!(
+        tool_bundle.module_js.contains(&tool_cap),
+        "expected WORKSPACE_TOOL_MAX_VALUE_SIZE ({WORKSPACE_TOOL_MAX_VALUE_SIZE}) passed to appendChecked:\n{}",
+        tool_bundle.module_js
+    );
+
+    // 3. DeclaredEntryType::TaggedEnum manifest emission when an entry carries a TaggedEnum param.
+    let mut b = Builder::new("app", "entry_enum", 1);
+    let text = b.text();
+    let panel_ty = b.tagged_enum(&[
+        ("closed", &[]),
+        ("creating", &[("draft", text)]),
+    ]);
+    let act = b.action("open_panel", &[("panel", panel_ty)], &[], |_| {});
+    let entry = b.entry(act, &[]);
+    b.entry_on_event(entry, primer_plan::Place::Client, "open_panel");
+    let entry_plan = Plan::load(b.finish(), &Provides::nothing()).expect("load entry TaggedEnum plan");
+    let entry_bundle = compile_plan(&entry_plan).expect("compile entry TaggedEnum bundle");
+    let ev = entry_bundle
+        .manifest
+        .declared_entry_events
+        .iter()
+        .find(|e| e.name == "open_panel")
+        .expect("declared open_panel entry event");
+    assert_eq!(ev.params.len(), 1);
+    assert!(
+        matches!(
+            &ev.params[0].ty,
+            DeclaredEntryType::TaggedEnum { variants }
+                if variants.len() == 2
+                    && variants[0].0 == "closed"
+                    && variants[0].1.is_empty()
+                    && variants[1].0 == "creating"
+                    && variants[1].1.len() == 1
+                    && variants[1].1[0].0 == "draft"
+                    && variants[1].1[0].1 == DeclaredEntryType::Text
+        ),
+        "expected DeclaredEntryType::TaggedEnum in manifest, got: {:?}",
+        ev.params[0].ty
+    );
+}

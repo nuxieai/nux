@@ -392,10 +392,17 @@ impl<'p> Emit<'p> {
                         self.at = (cx.file, *span);
                         self.line = Some((cx.file, *span));
                         let patterns: Vec<&'p Pattern> = self.m().each(cases).map(|case| &case.pattern).collect();
-                        self.dispatch(code, cx, subject, &patterns, |emit, code, index, _| {
+                        self.dispatch(code, cx, subject, &patterns, |emit, code, index, _, bound_locals| {
                             let Some(case) = cases.get(index) else {
                                 return Err(emit.fault("a case of a `match` past its cases"));
                             };
+                            for ((local, ty), &blocal) in emit.m().each(case.bindings.iter().zip(bound_locals)) {
+                                let Some(at) = cx.frame.as_ref().and_then(|frame| frame.get(*local)).copied() else {
+                                    return Err(emit.fault("a pattern binder the steps do not hold"));
+                                };
+                                code.i(Instr::Local(blocal));
+                                emit.kept(code, body, *local, at, ty);
+                            }
                             let mut one = rest.clone();
                             emit.meter.charge(one.len());
                             one.push(after);
@@ -460,10 +467,17 @@ impl<'p> Emit<'p> {
                 self.at = (cx.file, *span);
                 self.line = Some((cx.file, *span));
                 let patterns: Vec<&'p Pattern> = self.m().each(cases).map(|case| &case.pattern).collect();
-                self.dispatch(code, cx, subject, &patterns, |emit, code, index, _| {
+                self.dispatch(code, cx, subject, &patterns, |emit, code, index, _, bound_locals| {
                     let Some(case) = cases.get(index) else {
                         return Err(emit.fault("a case of a `match` past its cases"));
                     };
+                    for ((local, ty), &blocal) in emit.m().each(case.bindings.iter().zip(bound_locals)) {
+                        let Some(at) = cx.frame.as_ref().and_then(|frame| frame.get(*local)).copied() else {
+                            return Err(emit.fault("a pattern binder the steps do not hold"));
+                        };
+                        code.i(Instr::Local(blocal));
+                        emit.kept(code, body, *local, at, ty);
+                    }
                     emit.deeper()?;
                     let written = emit.each_in_place(code, cx, body, &case.steps);
                     emit.shallower();

@@ -427,6 +427,7 @@ enum Shown {
     Moment(i64),
     List(Vec<Shown>),
     Shape { name: String, fields: Vec<(String, Shown)> },
+    TaggedEnum { name: String, variant: String, values: Vec<Shown> },
     Map(Vec<(String, Shown)>),
     Unfit,
 }
@@ -487,6 +488,35 @@ impl Shown {
                     .collect();
                 Shown::Shape { name, fields }
             }
+            (TypeKind::TaggedEnum { variants }, Value::Record(values)) => {
+                let Some(Value::Text(tag)) = values.first() else {
+                    return Shown::Unfit;
+                };
+                let Some(vrow) = variants
+                    .iter()
+                    .filter_map(|vid| tables.variants.get(vid.index()))
+                    .find(|v| named(plan, v.name) == *tag)
+                else {
+                    return Shown::Unfit;
+                };
+                if values.len() != 1usize.saturating_add(vrow.fields.len as usize) {
+                    return Shown::Unfit;
+                }
+                let name = shapes
+                    .iter()
+                    .find(|shape| shape.ty == ty)
+                    .map_or_else(|| "?".to_owned(), |shape| shape.name.clone());
+                let payload = vrow
+                    .fields
+                    .iter()
+                    .zip(values.iter().skip(1))
+                    .map(|(fid, val)| match tables.variant_fields.get(fid.index()) {
+                        Some(frow) => Shown::of(plan, frow.ty, shapes, val),
+                        None => Shown::Unfit,
+                    })
+                    .collect();
+                Shown::TaggedEnum { name, variant: tag.clone(), values: payload }
+            }
             (TypeKind::Map { key, value: of }, Value::Record(values)) => {
                 let Some(keys) = tables.map_keys(*key) else {
                     return Shown::Unfit;
@@ -541,6 +571,17 @@ impl fmt::Display for Shown {
                 "{name}({})",
                 joined_shown(fields.iter().map(|(field, value)| (Some(field.as_str()), value)), "=")
             ),
+            Shown::TaggedEnum { name, variant, values } => {
+                if values.is_empty() {
+                    write!(f, "{name}.{variant}")
+                } else {
+                    write!(
+                        f,
+                        "{name}.{variant}({})",
+                        joined_shown(values.iter().map(|value| (None, value)), "")
+                    )
+                }
+            }
             Shown::Map(held) => write!(
                 f,
                 "{{{}}}",
@@ -610,6 +651,10 @@ fn expected_text(plan: &Plan, act: Option<&Act>) -> String {
                 format!("`{read}` is not {shown}")
             }
         }
+        Some(Act::ExpectStateIs { read, variant, .. }) => {
+            let read = spelled_state(read, read.path.len());
+            format!("`{read}` is case `{variant}`")
+        }
         Some(Act::ExpectConstant { name, path, equal, expected, ty, shapes, .. }) => {
             let mut written = name.clone();
             for part in path {
@@ -642,6 +687,9 @@ fn expected_text(plan: &Plan, act: Option<&Act>) -> String {
             } else {
                 format!("the server does not have {shown} for `{name}`")
             }
+        }
+        Some(Act::ExpectSavedIs { name, variant, .. }) => {
+            format!("the server has case `{variant}` for `{name}`")
         }
         Some(Act::ExpectAsked { name, failed, not, .. }) => {
             let asked = if *failed { "failed" } else { "pending" };
@@ -5909,7 +5957,7 @@ impl<'a> StepDriver<'a> {
             Act::ExpectHeld(Place::Server) => {
                 Some("server handoff (`expect held server`) requires Nuxie Cloud (not supported in standalone `nux`)")
             }
-            Act::ExpectSaved { .. } => {
+            Act::ExpectSaved { .. } | Act::ExpectSavedIs { .. } => {
                 Some("server persistence (`expect saved`) requires Nuxie Cloud (not supported in standalone `nux`)")
             }
             _ => None,
@@ -6425,6 +6473,54 @@ impl<'a> StepDriver<'a> {
                     }
                 }
             }
+            Act::ExpectStateIs {
+                read,
+                variant,
+                ty,
+                shapes,
+                empty,
+            } => {
+                if !session.started() {
+                    Err(session.no_experience_lines())
+                } else {
+                    let whole = spelled_state(read, read.path.len());
+                    match session.reach(read, empty.as_ref()) {
+                        ReachResult::Value(actual) => {
+                            let ok = matches!(
+                                &actual,
+                                Value::Record(items) if matches!(items.first(), Some(Value::Text(tag)) if tag == variant)
+                            );
+                            if ok {
+                                Ok(())
+                            } else {
+                                Err(vec![format!(
+                                    "`{whole}` is {}",
+                                    Shown::of(plan, *ty, shapes, &actual)
+                                )])
+                            }
+                        }
+                        ReachResult::NoneAt(at) => Err(vec![format!(
+                            "`{}` is none, so there is no `{whole}`",
+                            spelled_state(read, at)
+                        )]),
+                        ReachResult::PastEnd { at, items } => {
+                            let held = if items == 1 {
+                                "1 item".to_owned()
+                            } else {
+                                format!("{items} items")
+                            };
+                            Err(vec![format!(
+                                "`{}` holds {held}, so there is no `{whole}`",
+                                spelled_state(read, at)
+                            )])
+                        }
+                        ReachResult::Gone => match session.ended() {
+                            Some(ending) => Err(vec![describe_ending(&ending)]),
+                            None => Err(session.open_lines()),
+                        },
+                    }
+                }
+            }
             Act::ExpectAsked { mutation, name, failed, not } => {
                 if !session.started() {
                     Err(session.no_experience_lines())
@@ -6485,7 +6581,8 @@ impl<'a> StepDriver<'a> {
             | Act::ExpectConstant { .. }
             | Act::ExpectConstantRead { .. }
             | Act::ExpectHeld(Place::Server)
-            | Act::ExpectSaved { .. } => Ok(()),
+            | Act::ExpectSaved { .. }
+            | Act::ExpectSavedIs { .. } => Ok(()),
         };
 
         let step_result = step_result.and_then(|()| session.tell_settings());

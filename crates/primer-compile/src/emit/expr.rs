@@ -83,9 +83,10 @@ impl<'p> Emit<'p> {
         self.at = (cx.file, expr.span);
         let mut read = Vec::new();
         self.view_reads(expr, &mut read);
+        let mut group_locals: std::collections::BTreeMap<usize, u16> = std::collections::BTreeMap::new();
         let mut result = Ok(());
         for id in read { // unmetered: each found and charged by `view_reads`
-            result = self.hoist(code, cx, id);
+            result = self.hoist(code, cx, id, &mut group_locals);
             if result.is_err() {
                 break;
             }
@@ -96,34 +97,103 @@ impl<'p> Emit<'p> {
         result
     }
 
-    /// What the view `match` whose case name is read by `id` matched,
-    /// worked out into a local of the code and put in reach, unless it is
-    /// in reach already: first each one its own value reads, the `match`es
-    /// around it, so the outermost is worked out first. Its nodes are
-    /// charged as they are written ([`Self::expr`]).
-    fn hoist(&mut self, code: &mut Code<'p>, cx: &Cx<'p>, id: usize) -> Gen {
+    /// What the view `match` / `if case` whose case name is read by `id`
+    /// matched, worked out into a local of the code and put in reach, unless
+    /// it is in reach already: first each one its own value reads, the
+    /// `match`es around it, so the outermost is worked out first. Multiple
+    /// tagged-enum payload binders in the same `subject_group` share one
+    /// evaluated subject local so the subject is evaluated strictly once.
+    fn hoist(
+        &mut self,
+        code: &mut Code<'p>,
+        cx: &Cx<'p>,
+        id: usize,
+        group_locals: &mut std::collections::BTreeMap<usize, u16>,
+    ) -> Gen {
         if self.matched_local(id).is_some() {
             return Ok(());
         }
         let Some(subject) = self.subject_of(id) else {
             return Err(self.fault("a view's case name whose `match` the view does not hold"));
         };
+        let extract = self.program.matched_extract.get(id).and_then(Option::as_ref);
         self.deeper()?;
         let mut read = Vec::new();
         self.view_reads(subject, &mut read);
         let mut result = Ok(());
         for outer in read { // unmetered: each found and charged by `view_reads`
-            result = self.hoist(code, cx, outer);
+            result = self.hoist(code, cx, outer, group_locals);
             if result.is_err() {
                 break;
             }
         }
-        let result = result.and_then(|()| {
-            let local = self.within(code.local())?;
-            self.expr(code, cx, subject)?;
-            code.i(Instr::SetLocal(local));
-            self.in_reach.push((id, local, matches!(subject.ty, Ty::Optional(_))));
-            Ok(())
+        let result = result.and_then(|()| match extract {
+            None => {
+                let local = self.within(code.local())?;
+                self.expr(code, cx, subject)?;
+                code.i(Instr::SetLocal(local));
+                self.in_reach.push((id, local, matches!(subject.ty, Ty::Optional(_))));
+                Ok(())
+            }
+            Some(crate::checked::MatchedExtract { enum_id, from, subject_group, .. }) => {
+                let subj_local = match group_locals.get(subject_group).copied() {
+                    Some(existing) => existing,
+                    None => {
+                        let local = self.within(code.local())?;
+                        self.expr(code, cx, subject)?;
+                        code.i(Instr::SetLocal(local));
+                        group_locals.insert(*subject_group, local);
+                        local
+                    }
+                };
+                let field_local = self.within(code.local())?;
+                match from.as_slice() {
+                    [] => return Err(self.fault("tagged-enum view binder with no source variant")),
+                    [(variant, field_idx)] => {
+                        code.narrow_local(subj_local, *enum_id, *variant);
+                        code.variant_field(subj_local, *field_idx);
+                        code.clear_narrow_local(subj_local);
+                        code.i(Instr::SetLocal(field_local));
+                    }
+                    many => {
+                        let done = code.label();
+                        let last = many.len().saturating_sub(1);
+                        for (i, &(variant, field_idx)) in self.m().each(many.iter().enumerate()) {
+                            if i < last {
+                                let try_next = code.label();
+                                let Some(vname) = self
+                                    .program
+                                    .tagged_enums
+                                    .get(enum_id.0)
+                                    .and_then(|info| info.variants.get(variant))
+                                    .map(|v| v.name.text.as_str())
+                                else {
+                                    return Err(self.fault("a tagged-enum variant past its variants"));
+                                };
+                                code.i(Instr::Local(subj_local));
+                                code.i(Instr::Field(0));
+                                code.text(vname);
+                                code.i(Instr::Equal);
+                                code.jump_if_false(try_next);
+                                code.narrow_local(subj_local, *enum_id, variant);
+                                code.variant_field(subj_local, field_idx);
+                                code.clear_narrow_local(subj_local);
+                                code.i(Instr::SetLocal(field_local));
+                                code.jump(done);
+                                code.place(try_next);
+                            } else {
+                                code.narrow_local(subj_local, *enum_id, variant);
+                                code.variant_field(subj_local, field_idx);
+                                code.clear_narrow_local(subj_local);
+                                code.i(Instr::SetLocal(field_local));
+                            }
+                        }
+                        code.place(done);
+                    }
+                }
+                self.in_reach.push((id, field_local, false));
+                Ok(())
+            }
         });
         self.shallower();
         result
@@ -327,6 +397,21 @@ impl<'p> Emit<'p> {
             ExprKind::Negative(inner) => {
                 self.expr(code, cx, inner)?;
                 code.i(Instr::Negate);
+            }
+            ExprKind::IsVariant { value, of, variant } => {
+                let Some(vname) = self
+                    .program
+                    .tagged_enums
+                    .get(of.0)
+                    .and_then(|info| info.variants.get(*variant))
+                    .map(|v| v.name.text.as_str())
+                else {
+                    return Err(self.fault("an `is` test on a variant past its enum"));
+                };
+                self.expr(code, cx, value)?;
+                code.i(Instr::Field(0));
+                code.text(vname);
+                code.i(Instr::Equal);
             }
             ExprKind::Binary { operator, left, right } => self.binary(code, cx, *operator, left, right)?,
             ExprKind::If { condition, then, otherwise } => {
@@ -796,6 +881,21 @@ impl<'p> Emit<'p> {
                 }
                 code.of(Instr::Record(count), &Ty::Shape(*shape));
             }
+            Call::TaggedVariant { of, variant, arguments } => {
+                let Some(vdecl) = program
+                    .tagged_enums
+                    .get(of.0)
+                    .and_then(|info| info.variants.get(*variant))
+                else {
+                    return Err(self.fault("a tagged-enum variant the program does not declare"));
+                };
+                let _ = self.within(Code::count(vdecl.fields.len().saturating_add(1)))?;
+                code.text(vdecl.name.text.as_str());
+                for (field, arg) in self.m().each(vdecl.fields.iter().zip(arguments)) {
+                    self.expr_as(code, cx, arg, &field.ty)?;
+                }
+                code.make_variant(*of, *variant);
+            }
             Call::Pending(index) => {
                 let mutation = self.mutation_here(cx, *index)?;
                 code.i(Instr::MutationPending(mutation));
@@ -993,6 +1093,54 @@ impl<'p> Emit<'p> {
                 code.i(Instr::Local(val_local));
                 code.i(Instr::NotEqual);
                 code.end_filter(head, item_local, &list.ty);
+            }
+            Call::BuiltinAppend { list, value } => {
+                let Ty::List(element) = bare(&list.ty) else {
+                    return Err(self.fault("`append` over a value that is not a list"));
+                };
+                self.expr(code, cx, list)?;
+                self.expr_as(code, cx, value, element)?;
+                code.i(Instr::Call(Builtin::Append.number()));
+            }
+            Call::BuiltinToggle { list, value } => {
+                let Ty::List(element) = bare(&list.ty) else {
+                    return Err(self.fault("`toggle` over a value that is not a list"));
+                };
+                let list_local = self.within(code.local())?;
+                let val_local = self.within(code.local())?;
+                self.expr(code, cx, list)?;
+                code.i(Instr::SetLocal(list_local));
+                self.expr_as(code, cx, value, element)?;
+                code.i(Instr::SetLocal(val_local));
+                // Check whether `list_local` contains `val_local`.
+                code.i(Instr::Local(list_local));
+                let contains_item = self.within(code.local())?;
+                let contains_head = self.within(code.start_filter(contains_item))?;
+                code.i(Instr::Local(contains_item));
+                code.i(Instr::Local(val_local));
+                code.i(Instr::Equal);
+                code.end_filter(contains_head, contains_item, &list.ty);
+                code.i(Instr::Call(Builtin::Length.number()));
+                code.i(Instr::Number(0.0));
+                code.i(Instr::Greater);
+                let to_append = code.label();
+                let to_end = code.label();
+                code.jump_if_false(to_append);
+                // Present: remove all equal copies.
+                code.i(Instr::Local(list_local));
+                let remove_item = self.within(code.local())?;
+                let remove_head = self.within(code.start_filter(remove_item))?;
+                code.i(Instr::Local(remove_item));
+                code.i(Instr::Local(val_local));
+                code.i(Instr::NotEqual);
+                code.end_filter(remove_head, remove_item, &list.ty);
+                code.jump(to_end);
+                // Absent: append `val_local` at the end.
+                code.place(to_append);
+                code.i(Instr::Local(list_local));
+                code.i(Instr::Local(val_local));
+                code.i(Instr::Call(Builtin::Append.number()));
+                code.place(to_end);
             }
             Call::BuiltinRound { .. } | Call::BuiltinSum { .. } | Call::BuiltinSortBy { .. } => {
                 return Err(self.fault("operation-only builtin reached client plan emitter"));
@@ -1357,17 +1505,17 @@ impl<'p> Emit<'p> {
     fn matching(&mut self, code: &mut Code<'p>, cx: &Cx<'p>, value: &'p Expr, cases: &'p [crate::checked::Case], ty: &Ty) -> Gen {
         let patterns: Vec<&'p Pattern> = self.m().each(cases).map(|case| &case.pattern).collect();
         let option = matches!(value.ty, Ty::Optional(_));
-        self.dispatch(code, cx, value, &patterns, |emit, code, index, local| match cases.get(index) {
+        self.dispatch(code, cx, value, &patterns, |emit, code, index, local, bound_locals| match cases.get(index) {
             Some(case) => {
-                // The case's name reads the local the value matched is
-                // held in, while the case's value is written.
+                let reach = emit.in_reach.len();
                 if let Some(id) = case.declares {
                     emit.in_reach.push((id, local, option));
                 }
-                let written = emit.expr_as(code, cx, &case.value, ty);
-                if case.declares.is_some() {
-                    emit.in_reach.pop();
+                for ((mid, _), &blocal) in emit.m().each(case.bindings.iter().zip(bound_locals)) {
+                    emit.in_reach.push((*mid, blocal, false));
                 }
+                let written = emit.expr_as(code, cx, &case.value, ty);
+                emit.in_reach.truncate(reach);
                 written
             }
             None => Err(emit.fault("a case of a `match` past its cases")),
@@ -1377,16 +1525,15 @@ impl<'p> Emit<'p> {
     /// The one way a `match` chooses its case, for one that gives a value
     /// and one that chooses the lines that run: `subject` worked out once
     /// and held in a local, then each pattern tested in order, and
-    /// `write` handed the position of the first that holds and the local,
-    /// which writes what that case gives or runs. The last case, and an `else`, are
-    /// taken without a test: the checker has seen every value has a case.
+    /// `write` handed the position of the first that holds, the subject local,
+    /// and any extracted tagged-enum payload locals in canonical arm binder order.
     pub(super) fn dispatch(
         &mut self,
         code: &mut Code<'p>,
         cx: &Cx<'p>,
         subject: &'p Expr,
         patterns: &[&'p Pattern],
-        mut write: impl FnMut(&mut Self, &mut Code<'p>, usize, u16) -> Gen,
+        mut write: impl FnMut(&mut Self, &mut Code<'p>, usize, u16, &[u16]) -> Gen,
     ) -> Gen {
         let local = self.within(code.local())?;
         self.expr(code, cx, subject)?;
@@ -1396,7 +1543,85 @@ impl<'p> Emit<'p> {
         for (index, pattern) in self.m().each(patterns.iter().enumerate()) {
             let untested = index == last || matches!(pattern, Pattern::Else);
             let next = code.label();
-            if !untested {
+            let mut bound_locals: Vec<u16> = Vec::new();
+            if let Pattern::TaggedVariant { of, alts } = pattern {
+                match alts.as_slice() {
+                    [] => {
+                        code.jump(next);
+                        code.place(next);
+                        continue;
+                    }
+                    [only] => {
+                        if !untested {
+                            let Some(vname) = self
+                                .program
+                                .tagged_enums
+                                .get(of.0)
+                                .and_then(|info| info.variants.get(only.variant))
+                                .map(|v| v.name.text.as_str())
+                            else {
+                                return Err(self.fault("a tagged-enum variant past its variants"));
+                            };
+                            code.i(Instr::Local(local));
+                            code.i(Instr::Field(0));
+                            code.text(vname);
+                            code.i(Instr::Equal);
+                            code.jump_if_false(next);
+                        }
+                        if !only.field_indices.is_empty() {
+                            code.narrow_local(local, *of, only.variant);
+                            for &fidx in self.m().each(&only.field_indices) {
+                                let blocal = self.within(code.local())?;
+                                code.variant_field(local, fidx);
+                                code.i(Instr::SetLocal(blocal));
+                                bound_locals.push(blocal);
+                            }
+                            code.clear_narrow_local(local);
+                        }
+                    }
+                    many => {
+                        let binder_count = many.first().map_or(0, |a| a.field_indices.len());
+                        for _ in self.m().each(0..binder_count) {
+                            bound_locals.push(self.within(code.local())?);
+                        }
+                        let matched = code.label();
+                        let last_alt = many.len().saturating_sub(1);
+                        for (ai, alt) in self.m().each(many.iter().enumerate()) {
+                            let alt_untested = untested && ai == last_alt;
+                            let try_next = if ai < last_alt { code.label() } else { next };
+                            if !alt_untested {
+                                let Some(vname) = self
+                                    .program
+                                    .tagged_enums
+                                    .get(of.0)
+                                    .and_then(|info| info.variants.get(alt.variant))
+                                    .map(|v| v.name.text.as_str())
+                                else {
+                                    return Err(self.fault("a tagged-enum variant past its variants"));
+                                };
+                                code.i(Instr::Local(local));
+                                code.i(Instr::Field(0));
+                                code.text(vname);
+                                code.i(Instr::Equal);
+                                code.jump_if_false(try_next);
+                            }
+                            if !alt.field_indices.is_empty() {
+                                code.narrow_local(local, *of, alt.variant);
+                                for (&fidx, &blocal) in self.m().each(alt.field_indices.iter().zip(&bound_locals)) {
+                                    code.variant_field(local, fidx);
+                                    code.i(Instr::SetLocal(blocal));
+                                }
+                                code.clear_narrow_local(local);
+                            }
+                            if ai < last_alt {
+                                code.jump(matched);
+                                code.place(try_next);
+                            }
+                        }
+                        code.place(matched);
+                    }
+                }
+            } else if !untested {
                 match pattern {
                     Pattern::NotGiven => {
                         // The checker's [`Pattern::NotGiven`]: the presence test.
@@ -1494,10 +1719,10 @@ impl<'p> Emit<'p> {
                             code.place(matched);
                         }
                     },
-                    Pattern::Else => {}
+                    Pattern::TaggedVariant { .. } | Pattern::Else => {}
                 }
             }
-            write(self, code, index, local)?;
+            write(self, code, index, local, &bound_locals)?;
             if untested {
                 break;
             }
@@ -1574,8 +1799,26 @@ impl<'p> Emit<'p> {
             Step::Match { span, subject, cases } => {
                 self.at = (cx.file, *span);
                 let patterns: Vec<&'p Pattern> = self.m().each(cases).map(|case| &case.pattern).collect();
-                self.dispatch(code, cx, subject, &patterns, |emit, code, index, _| match cases.get(index) {
-                    Some(case) => emit.steps(code, cx, &case.steps),
+                self.dispatch(code, cx, subject, &patterns, |emit, code, index, _, bound_locals| match cases.get(index) {
+                    Some(case) => {
+                        if !case.bindings.is_empty() {
+                            if emit.lets.is_empty() {
+                                emit.lets.push(Rc::default());
+                            }
+                            let meter = emit.m();
+                            if let Some(lets) = emit.lets.last_mut().map(Rc::make_mut) {
+                                for (&(let_local, _), &slot) in meter.each(case.bindings.iter().zip(bound_locals)) {
+                                    if lets.len() <= let_local {
+                                        lets.resize(let_local.saturating_add(1), slot);
+                                    }
+                                    if let Some(at) = lets.get_mut(let_local) {
+                                        *at = slot;
+                                    }
+                                }
+                            }
+                        }
+                        emit.steps(code, cx, &case.steps)
+                    }
                     None => Err(emit.fault("a case of a `match` past its cases")),
                 })?;
             }
@@ -1882,6 +2125,44 @@ impl<'p> Emit<'p> {
                     values.push(fixed_value);
                 }
                 Value::Record(values)
+            }
+            ExprKind::Call(Call::TaggedVariant { of, variant, arguments }) => {
+                let Some(vdecl) = program
+                    .tagged_enums
+                    .get(of.0)
+                    .and_then(|info| info.variants.get(*variant))
+                else {
+                    return Ok(None);
+                };
+                self.meter.charge(vdecl.name.text.len());
+                let mut values = Vec::with_capacity(vdecl.fields.len().saturating_add(1));
+                values.push(Value::text(vdecl.name.text.as_str()));
+                for (field, arg) in self.m().each(vdecl.fields.iter().zip(arguments)) {
+                    match self.fixed(arg, &field.ty)? {
+                        Some(val) => values.push(val),
+                        None => return Ok(None),
+                    }
+                }
+                Value::Record(values)
+            }
+            ExprKind::IsVariant { value, of, variant } => {
+                let Some(vdecl) = program
+                    .tagged_enums
+                    .get(of.0)
+                    .and_then(|info| info.variants.get(*variant))
+                else {
+                    return Ok(None);
+                };
+                let Some(val) = self.fixed(value, &value.ty)? else {
+                    return Ok(None);
+                };
+                match &val {
+                    Value::Record(items) => match items.first() {
+                        Some(Value::Text(tag)) => Value::Bool(tag.as_str() == vdecl.name.text.as_str()),
+                        _ => return Ok(None),
+                    },
+                    _ => return Ok(None),
+                }
             }
             _ => return Ok(None),
         }))

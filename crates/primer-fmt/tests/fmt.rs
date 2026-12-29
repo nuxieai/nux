@@ -1242,3 +1242,122 @@ component App
         "expected tight `..ov` inside wrapped cross-shape projection:\n{formatted}"
     );
 }
+
+#[test]
+fn wave_b1_formats_enums_is_if_case_patterns_and_story_is_idempotently() {
+    let src = "\
+enum Panel
+  closed
+  searching( query : string )
+  creating( draft : string , hint : option<string> )
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  state panel : Panel = Panel.creating( \"Notes\" , none )
+  state items : string[] = [\"a\"]
+  state tags : string[] = [\"a\"]
+  derive is_open = not (panel is closed)
+  derive is_qual = panel is Panel.creating
+  derive query_text = match panel { case searching(q), creating(q, _) => q, case closed => \"\" }
+  derive block_text =
+    match panel
+      case closed => \"idle\"
+      case searching(q) => q
+      case creating(draft, _) => draft
+  on opened
+    start
+  action start
+    nav = push(nav, path(\"home\"))
+  action update
+    items = append(items, \"b\")
+    tags = toggle(tags, \"a\")
+    if case creating(draft, _) = panel
+      panel = searching(draft)
+    else if case searching(q) = panel
+      panel = Panel.creating(q, some(\"next\"))
+    else
+      panel = closed
+  view
+    for e in stack(nav) key=e.id
+      Screen(panel=panel, on_update=update)
+
+component Screen
+  props
+    panel: Panel
+    on_update: action
+  view
+    column
+      if case creating(draft, _) = panel
+        text draft
+      else if case searching(q) = panel
+        text q
+      else
+        text \"closed\"
+      keep if case closed = panel
+        text \"retained closed\"
+      keep if case creating(_, _) = panel
+        text \"retained creating\"
+      match panel
+        case closed => text \"Closed\"
+        case searching(q), creating(q, _) => text q
+      button press=on_update
+        text \"Update\"
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains("enum Panel\n  closed\n  searching(query: string)\n  creating(draft: string, hint: option<string>)\n"),
+        "expected normalized enum declaration:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("  state panel: Panel = Panel.creating(\"Notes\", none)\n"),
+        "expected normalized qualified constructor call:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("  derive is_open = not (panel is closed)\n"),
+        "expected normalized `is` expression:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("  derive is_qual = panel is Panel.creating\n"),
+        "expected normalized qualified `is` expression:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("  derive query_text = match panel { case searching(q), creating(q, _) => q, case closed => \"\" }\n"),
+        "expected normalized shared-arm braced match:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("    if case creating(draft, _) = panel\n"),
+        "expected normalized action `if case`:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("    else if case searching(q) = panel\n"),
+        "expected normalized action `else if case`:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("      keep if case closed = panel\n"),
+        "expected normalized view `keep if case`:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("      keep if case creating(_, _) = panel\n"),
+        "expected normalized view wildcard `keep if case`:\n{formatted}"
+    );
+
+    // Format a story file containing `expect state panel is creating` and verify idempotence.
+    let story_src = "\
+test \"tagged enum assertions\"
+  event opened
+  expect state panel   is   creating
+  expect state panel == creating(\"Notes\", none)
+  expect state panel == Panel.creating(\"Notes\", none)
+";
+    let story_once = format_source(story_src);
+    let story_twice = format_source(&story_once);
+    assert_eq!(story_once, story_twice, "story formatting must be idempotent");
+    assert!(
+        story_once.contains("  expect state panel is creating\n"),
+        "expected normalized story `is` assertion:\n{story_once}"
+    );
+}

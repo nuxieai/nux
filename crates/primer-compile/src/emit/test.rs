@@ -307,11 +307,15 @@ pub enum Act {
     /// asks a source, is what it reads before an answer lands: its type's
     /// empty value; none for any other row.
     ExpectState { read: StateRead, equal: bool, value: Value, ty: TypeId, shapes: Vec<ShapeName>, empty: Option<Value> },
+    /// What `read` reaches in the record holds the tagged-enum variant named `variant`.
+    ExpectStateIs { read: StateRead, variant: String, ty: TypeId, shapes: Vec<ShapeName>, empty: Option<Value> },
     /// The server has `value` for the slot of a root state marked
     /// `persist`, named `name` as written (or, with `equal` false, does
     /// not), a value of the plan's type `ty`; `shapes` as for
     /// [`Act::ExpectState`].
     ExpectSaved { slot: SlotId, name: String, equal: bool, value: Value, ty: TypeId, shapes: Vec<ShapeName> },
+    /// The server has the tagged-enum variant named `variant` for persisted root slot `slot`.
+    ExpectSavedIs { slot: SlotId, name: String, variant: String, ty: TypeId, shapes: Vec<ShapeName> },
     /// The mutation, named `name` as written, is `pending` (or, with
     /// `failed`, its latest send failed), or with `not` is not.
     ExpectAsked { mutation: MutationId, name: String, failed: bool, not: bool },
@@ -977,7 +981,9 @@ impl<'p> Emit<'p> {
             TestDoes::ExpectHeld(side) => Act::ExpectHeld(place(*side)),
             TestDoes::ExpectEnded => Act::ExpectEnded,
             TestDoes::ExpectState { read, equal, value } => self.expect_state(read, *equal, value)?,
+            TestDoes::ExpectStateIs { read, of, variant } => self.expect_state_is(read, *of, *variant)?,
             TestDoes::ExpectSaved { state, name, at, equal, value } => self.expect_saved(*state, name, *at, *equal, value)?,
+            TestDoes::ExpectSavedIs { state, name, at, of, variant } => self.expect_saved_is(*state, name, *at, *of, *variant)?,
             TestDoes::ExpectAsked { mutation, name, failed, not } => {
                 let Some(row) = self.mutations.get(*mutation).copied() else {
                     return Err(self.fault("a mutation with no row"));
@@ -1964,6 +1970,95 @@ impl<'p> Emit<'p> {
         Ok(Act::ExpectSaved { slot, name: name.to_owned(), equal, value, ty, shapes })
     }
 
+    fn expect_state_is(&mut self, read: &'p HeldRead, of: crate::checked::TaggedEnumId, variant: usize) -> Result<Act, Stop> {
+        let Some(vname) = self
+            .program
+            .tagged_enums
+            .get(of.0)
+            .and_then(|info| info.variants.get(variant))
+            .map(|v| v.name.text.clone())
+        else {
+            return Err(self.fault("an `expect state … is` variant past its enum"));
+        };
+        let row = match read.held {
+            Held::State(index) => match self.slots.get(index) {
+                Some(slot) => RootRow::Slot(*slot),
+                None => return Err(self.fault("a state with no slot")),
+            },
+            Held::Derive(index) => match self.derives.get(index).copied().flatten() {
+                Some(derive) => RootRow::Derive(derive),
+                None => return Err(self.fault("a derive with no row")),
+            },
+            Held::Mutation(index) => match self.mutations.get(index) {
+                Some(mutation) => RootRow::Mutation(*mutation),
+                None => return Err(self.fault("a mutation with no row")),
+            },
+            Held::Read(index) => match self.reads.get(index).copied().flatten() {
+                Some(row) => RootRow::Read(row),
+                None => return Err(self.fault("a read with no row")),
+            },
+        };
+        let empty = match read.held {
+            Held::Read(index) if !self.is_media_asset_read(index) => match self.root().and_then(|root| root.reads.get(index)) {
+                Some(declared) => Some(self.empty_value(&declared.ty)?),
+                None => return Err(self.fault("a read the root does not declare")),
+            },
+            Held::Read(_) | Held::State(_) | Held::Derive(_) | Held::Mutation(_) => None,
+        };
+        let mut path = Vec::new();
+        for part in self.m().each(&read.path) {
+            let position = |at: usize| u32::try_from(at).ok();
+            path.push(match part {
+                HeldPart::Field { index, name } => {
+                    self.meter.charge(name.len());
+                    let Some(at) = position(*index) else { return Err(self.fault("a field past the plan's count")) };
+                    ReadPart::Field { at, name: name.clone() }
+                }
+                HeldPart::Key { index, name } => {
+                    self.meter.charge(name.len());
+                    let Some(at) = position(*index) else { return Err(self.fault("a key past the plan's count")) };
+                    ReadPart::Key { at, name: name.clone() }
+                }
+                HeldPart::Item(at) => ReadPart::Item(*at),
+            });
+        }
+        let ty = self.ty(&read.ty)?;
+        let shapes = self.shapes_named(&read.ty)?;
+        self.meter.charge(read.name.len().saturating_add(vname.len()));
+        Ok(Act::ExpectStateIs {
+            read: StateRead { row, name: read.name.clone(), path },
+            variant: vname,
+            ty,
+            shapes,
+            empty,
+        })
+    }
+
+    fn expect_saved_is(&mut self, state: usize, name: &'p str, at: Span, of: crate::checked::TaggedEnumId, variant: usize) -> Result<Act, Stop> {
+        let Some(vname) = self
+            .program
+            .tagged_enums
+            .get(of.0)
+            .and_then(|info| info.variants.get(variant))
+            .map(|v| v.name.text.clone())
+        else {
+            return Err(self.fault("an `expect saved … is` variant past its enum"));
+        };
+        let Some(slot) = self.slots.get(state).copied() else {
+            return Err(self.fault("a state with no slot"));
+        };
+        self.meter.charge(1);
+        let file = self.at.0;
+        self.expected_saved.push((slot, name, (file, at)));
+        let Some(declared) = self.root().and_then(|root| root.states.get(state)) else {
+            return Err(self.fault("a state the root does not declare"));
+        };
+        let ty = self.ty(&declared.ty)?;
+        let shapes = self.shapes_named(&declared.ty)?;
+        self.meter.charge(name.len().saturating_add(vname.len()));
+        Ok(Act::ExpectSavedIs { slot, name: name.to_owned(), variant: vname, ty, shapes })
+    }
+
     /// Refuses each `expect saved` whose slot is not saved in the finished
     /// tables `t`: neither the author's `persist` nor a task's `when`
     /// saves it.
@@ -1990,6 +2085,7 @@ impl<'p> Emit<'p> {
         let program = self.program;
         let mut named: Vec<ShapeName> = Vec::new();
         let mut seen: Vec<usize> = Vec::new();
+        let mut seen_enums: Vec<usize> = Vec::new();
         let mut pending: Vec<&'p Ty> = vec![ty];
         while let Some(ty) = pending.pop() {
             self.meter.charge(1);
@@ -2010,6 +2106,22 @@ impl<'p> Emit<'p> {
                     self.meter.charge(declared.name.text.len());
                     named.push(ShapeName { ty: id, name: declared.name.text.clone() });
                     pending.extend(self.m().each(&declared.fields).map(|field| &field.ty));
+                }
+                Ty::TaggedEnum(enum_id) => {
+                    self.meter.charge(seen_enums.len());
+                    if seen_enums.contains(&enum_id.0) {
+                        continue;
+                    }
+                    seen_enums.push(enum_id.0);
+                    let Some(declared) = program.tagged_enums.get(enum_id.0) else {
+                        return Err(self.fault("a tagged enum the program does not declare"));
+                    };
+                    let id = self.ty(ty)?;
+                    self.meter.charge(declared.name.text.len());
+                    named.push(ShapeName { ty: id, name: declared.name.text.clone() });
+                    for variant in self.m().each(&declared.variants) {
+                        pending.extend(self.m().each(&variant.fields).map(|field| &field.ty));
+                    }
                 }
                 Ty::List(inner) | Ty::Optional(inner) => pending.push(inner),
                 Ty::Map { value, .. } => pending.push(value),
@@ -2232,7 +2344,9 @@ impl<'p> Emit<'p> {
             // What a step expects is compared with the record, never
             // delivered to the machine.
             | Act::ExpectState { .. }
+            | Act::ExpectStateIs { .. }
             | Act::ExpectSaved { .. }
+            | Act::ExpectSavedIs { .. }
             | Act::ExpectAsked { .. }
             | Act::ExpectRead { .. }
             | Act::ExpectConstant { .. }

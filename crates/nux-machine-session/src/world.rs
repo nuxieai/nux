@@ -1030,6 +1030,42 @@ fn decode_json_value(
             }
             Some(Value::Record(out))
         }
+        (TypeKind::TaggedEnum { .. }, JsonValue::Object(entries)) => {
+            let Some(JsonValue::String(tag)) = entries.get("case") else {
+                return None;
+            };
+            let (_, variant) = t.find_variant(ty, tag)?;
+            let fields = t.variant_fields_range(variant.fields)?;
+            let tag_cost = 1u32.checked_add(u32::try_from(tag.len()).ok()?)?;
+            charge_budget(remaining_size, 1u32.checked_add(tag_cost)?)?;
+            if fields.len() > *remaining_size as usize {
+                return None;
+            }
+            let mut matched: usize = 1;
+            let mut out = Vec::with_capacity(fields.len().saturating_add(1));
+            out.push(Value::text(tag.as_str()));
+            for field in fields {
+                let name = t.string(field.name)?;
+                if name == "case" {
+                    return None;
+                }
+                match entries.get(name) {
+                    Some(val) => {
+                        matched = matched.checked_add(1)?;
+                        out.push(decode_json_value(t, field.ty, val, deeper, remaining_size)?);
+                    }
+                    None if matches!(t.type_kind(field.ty), Some(TypeKind::Optional(_))) => {
+                        charge_budget(remaining_size, 1)?;
+                        out.push(Value::None);
+                    }
+                    None => return None,
+                }
+            }
+            if matched != entries.len() {
+                return None;
+            }
+            Some(Value::Record(out))
+        }
         _ => None,
     }
 }
@@ -1242,6 +1278,17 @@ fn empty_at(t: &Tables, ty: TypeId, depth: u32) -> Option<Value> {
             let count = enum_count(t, *key)?;
             let one = empty_at(t, *value, deeper)?;
             Value::Record(vec![one; count])
+        }
+        TypeKind::TaggedEnum { .. } => {
+            let first = t.variants_of(ty)?.first()?;
+            let tag = t.string(first.name)?;
+            let fields = t.variant_fields_range(first.fields)?;
+            let mut out = Vec::with_capacity(fields.len().saturating_add(1));
+            out.push(Value::text(tag));
+            for field in fields {
+                out.push(empty_at(t, field.ty, deeper)?);
+            }
+            Value::Record(out)
         }
     })
 }
@@ -1472,5 +1519,79 @@ mod tests {
         assert_eq!(held.value, Value::Bool(false));
         assert_eq!(held.changed, Some(Moment(4_000)));
         assert_eq!(held.became_true, Some(Moment(1_000)), "false override retains historical became_true");
+    }
+
+    #[test]
+    fn world_json_round_trips_tagged_enum_and_fails_closed() {
+        let plan = plan_of(
+            "\
+enum Panel
+  closed
+  creating(draft: string, hint: option<string>)
+
+event client go()
+
+component App
+  state panel: Panel = closed  persist
+  on go
+    noop
+  action noop
+    panel = panel
+",
+        );
+        let t = plan.tables();
+
+        // 1. Valid unit variant decodes and fits `Tables::fits`.
+        let unit = decode_persisted_state_json(t, r#"{"panel":{"case":"closed"}}"#)
+            .expect("unit tagged enum JSON must decode");
+        assert_eq!(unit, vec![(SlotId(0), Value::Record(vec![Value::text("closed")]))]);
+        assert!(t.fits(&unit[0].1, t.slots[0].ty));
+
+        // 2. Valid payload variant with explicit optional field and omitted optional field.
+        let with_opt = decode_persisted_state_json(
+            t,
+            r#"{"panel":{"case":"creating","draft":"Notes","hint":"Work"}}"#,
+        )
+        .expect("payload tagged enum with optional must decode");
+        assert_eq!(
+            with_opt,
+            vec![(
+                SlotId(0),
+                Value::Record(vec![
+                    Value::text("creating"),
+                    Value::text("Notes"),
+                    Value::some(Value::text("Work")),
+                ]),
+            )]
+        );
+        let omitted_opt = decode_persisted_state_json(
+            t,
+            r#"{"panel":{"case":"creating","draft":"Notes"}}"#,
+        )
+        .expect("payload tagged enum with omitted optional field must decode as Value::None");
+        assert_eq!(
+            omitted_opt,
+            vec![(
+                SlotId(0),
+                Value::Record(vec![Value::text("creating"), Value::text("Notes"), Value::None]),
+            )]
+        );
+
+        // 3. Fail-closed rejections: missing `case`, non-string `case`, unknown tag,
+        //    missing required field, extra unknown field, wrong field type.
+        for bad in [
+            r#"{"panel":{}}"#,
+            r#"{"panel":{"case":123}}"#,
+            r#"{"panel":{"case":"ghost"}}"#,
+            r#"{"panel":{"case":"creating"}}"#,
+            r#"{"panel":{"case":"closed","extra":1}}"#,
+            r#"{"panel":{"case":"creating","draft":"Notes","extra":true}}"#,
+            r#"{"panel":{"case":"creating","draft":42}}"#,
+        ] {
+            assert!(
+                decode_persisted_state_json(t, bad).is_none(),
+                "malformed tagged enum JSON `{bad}` must fail closed"
+            );
+        }
     }
 }

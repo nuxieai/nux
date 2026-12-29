@@ -205,7 +205,13 @@ fn walk<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
             walk(list, out);
             walk(body, out);
         }
-        ExprKind::Call(Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value }) => {
+        ExprKind::Call(Call::TaggedVariant { arguments, .. }) => arguments.iter().for_each(|arg| walk(arg, out)),
+        ExprKind::Call(
+            Call::BuiltinContains { list, value }
+            | Call::BuiltinRemove { list, value }
+            | Call::BuiltinAppend { list, value }
+            | Call::BuiltinToggle { list, value },
+        ) => {
             walk(list, out);
             walk(value, out);
         }
@@ -221,6 +227,7 @@ fn walk<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
             primer_compile::checked::RouterCall::Query { entry, .. } => walk(entry, out),
             primer_compile::checked::RouterCall::New => {}
         },
+        ExprKind::IsVariant { value, .. } => walk(value, out),
         ExprKind::Binary { left, right, .. } => {
             walk(left, out);
             walk(right, out);
@@ -538,7 +545,7 @@ const NESTINGS: [Nesting; 9] = [
 ];
 
 /// How many kinds of type [`kind`] tells apart.
-const KINDS: usize = 17;
+const KINDS: usize = 18;
 
 /// Each kind of type, by a match with an arm for each and none for the
 /// rest, so a new kind does not build until it is placed: its position
@@ -553,19 +560,20 @@ fn kind(ty: &Ty) -> (usize, &'static [Nesting]) {
         // An enum's value at the top ([`two_orders_of_the_same_members_are_one_type`]).
         Ty::Enum(_) => (5, &[]),
         Ty::Shape(_) => (6, &[Nesting::ShapeField, Nesting::ShapeFieldList]),
-        Ty::List(_) => (7, &[Nesting::ListItem]),
-        Ty::Optional(_) => (8, &[Nesting::Optional]),
-        Ty::Map { key: Key::Enum(_), .. } => (9, &[Nesting::MapKey, Nesting::MapValue]),
-        Ty::Action(_) => (10, &[Nesting::ActionOne, Nesting::ActionSeveral, Nesting::ActionPassedOn]),
+        Ty::TaggedEnum(_) => (7, &[]),
+        Ty::List(_) => (8, &[Nesting::ListItem]),
+        Ty::Optional(_) => (9, &[Nesting::Optional]),
+        Ty::Map { key: Key::Enum(_), .. } => (10, &[Nesting::MapKey, Nesting::MapValue]),
+        Ty::Action(_) => (11, &[Nesting::ActionOne, Nesting::ActionSeveral, Nesting::ActionPassedOn]),
         // Made by the router, and holding no enum an author writes.
-        Ty::Router => (11, &[]),
-        Ty::Place => (12, &[]),
-        Ty::Entry => (13, &[]),
-        Ty::Params => (14, &[]),
+        Ty::Router => (12, &[]),
+        Ty::Place => (13, &[]),
+        Ty::Entry => (14, &[]),
+        Ty::Params => (15, &[]),
         // What each call states, and what was refused: never a value's
         // type in a program that checks.
-        Ty::Stated => (15, &[]),
-        Ty::Refused => (16, &[]),
+        Ty::Stated => (16, &[]),
+        Ty::Refused => (17, &[]),
     }
 }
 
@@ -580,6 +588,7 @@ fn one_of_each() -> Vec<Ty> {
         Ty::Moment,
         Ty::Enum(some),
         Ty::Shape(primer_compile::checked::ShapeId(0)),
+        Ty::TaggedEnum(primer_compile::checked::TaggedEnumId(0)),
         Ty::List(Box::new(Ty::Number)),
         Ty::Optional(Box::new(Ty::Number)),
         Ty::Map { key: Key::Enum(some), value: Box::new(Ty::Number) },

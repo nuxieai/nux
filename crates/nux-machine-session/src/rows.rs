@@ -184,6 +184,28 @@ fn nodes<'t>(t: &'t Tables, top: Vec<(&'t str, TypeId, &Value)>) -> Option<Vec<A
                 }
                 ArgumentValue::List(items.len())
             }
+            (TypeKind::TaggedEnum { .. }, Value::Record(held)) => {
+                let Some(Value::Text(tag)) = held.first() else {
+                    return None;
+                };
+                let (_, variant) = t.find_variant(ty, tag)?;
+                let fields = t.variant_fields_range(variant.fields)?;
+                if fields.len().checked_add(1) != Some(held.len()) {
+                    return None;
+                }
+                for (field, value) in fields.iter().zip(held.iter().skip(1)).rev() {
+                    pending.push((t.string(field.name)?, field.ty, value));
+                }
+                nodes.push(Argument {
+                    name: name.to_owned(),
+                    value: ArgumentValue::Shape(held.len()),
+                });
+                nodes.push(Argument {
+                    name: "case".to_owned(),
+                    value: ArgumentValue::Text(tag.clone()),
+                });
+                continue;
+            }
             _ => return None,
         };
         nodes.push(Argument { name: name.to_owned(), value: node });

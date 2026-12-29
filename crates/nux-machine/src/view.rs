@@ -8517,6 +8517,12 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> RunResult<Value> 
             done: usize,
             depth: u32,
         },
+        TaggedEnum {
+            tag: String,
+            fields: &'a [primer_plan::VariantFieldRow],
+            next: usize,
+            depth: u32,
+        },
     }
     let max_val = budget.max_value_size();
     let mut size: u32 = 0;
@@ -8558,6 +8564,19 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> RunResult<Value> 
                 } else {
                     let start = values.len().checked_sub(count).ok_or_else(|| budget.fail_mismatch())?;
                     let items = values.split_off(start);
+                    values.push(Value::Record(items));
+                }
+            }
+            Frame::TaggedEnum { tag, fields, next, depth } => {
+                if let Some(field) = fields.get(next) {
+                    let next = next.saturating_add(1);
+                    work.push(Frame::TaggedEnum { tag, fields, next, depth });
+                    work.push(Frame::Build { ty: field.ty, depth });
+                } else {
+                    let start = values.len().checked_sub(fields.len()).ok_or_else(|| budget.fail_mismatch())?;
+                    let mut items = Vec::with_capacity(fields.len().saturating_add(1));
+                    items.push(Value::Text(tag));
+                    items.extend(values.drain(start..));
                     values.push(Value::Record(items));
                 }
             }
@@ -8653,6 +8672,33 @@ fn empty_value(t: &Tables, ty: TypeId, budget: &mut Budget) -> RunResult<Value> 
                                 value: *value,
                                 count,
                                 done: 0,
+                                depth: next_depth,
+                            });
+                        }
+                    }
+                    TypeKind::TaggedEnum { .. } => {
+                        let first = t
+                            .variants_of(ty)
+                            .and_then(<[_]>::first)
+                            .ok_or_else(|| budget.fail_mismatch())?;
+                        let tag = t.string(first.name).ok_or_else(|| budget.fail_mismatch())?;
+                        let fields = t
+                            .variant_fields_range(first.fields)
+                            .ok_or_else(|| budget.fail_mismatch())?;
+                        let next_depth = depth.saturating_add(1);
+                        if next_depth > MAX_VALUE_DEPTH {
+                            return Err(budget.fail_view(TripKind::ValueLimit));
+                        }
+                        let tag_units = 1u32.saturating_add(u32::try_from(tag.len()).unwrap_or(u32::MAX));
+                        let field_units = u32::try_from(fields.len()).unwrap_or(u32::MAX);
+                        charge(tag_units.saturating_add(field_units), &mut size, budget)?;
+                        if fields.is_empty() {
+                            values.push(Value::Record(vec![Value::Text(tag.to_owned())]));
+                        } else {
+                            work.push(Frame::TaggedEnum {
+                                tag: tag.to_owned(),
+                                fields,
+                                next: 0,
                                 depth: next_depth,
                             });
                         }

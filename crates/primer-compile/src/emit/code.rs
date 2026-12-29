@@ -16,7 +16,7 @@ use primer_plan::{Emitter, ExternId, Instr, Measure, Mode, MutationId, RouterOp,
 
 use super::typing::{self, Holds, Untyped};
 use crate::check::meter::Meter;
-use crate::checked::{Checked, Ty};
+use crate::checked::{Checked, TaggedEnumId, Ty};
 use crate::refusals::{ACTION_PER_RUN, Kind, LIMIT_PER_RUN};
 
 /// One instruction, or one the builder writes for the emitter because it
@@ -202,11 +202,14 @@ struct Path {
     timed: Vec<bool>,
     set: u64,
     runs: Runs,
+    /// Locals currently narrowed to a specific verified tagged-enum variant
+    /// `(enum_id, variant_index)` inside a `match` / `if case` branch.
+    narrow_locals: BTreeMap<u16, (TaggedEnumId, usize)>,
 }
 
 impl Path {
     fn start() -> Path {
-        Path { stack: Vec::new(), timed: Vec::new(), set: 0, runs: Runs::default() }
+        Path { stack: Vec::new(), timed: Vec::new(), set: 0, runs: Runs::default(), narrow_locals: BTreeMap::new() }
     }
 
     fn bit(local: u16) -> u64 {
@@ -531,6 +534,7 @@ impl<'p> Code<'p> {
         match instr {
             Instr::SetLocal(local) => {
                 path.set |= Path::bit(*local);
+                path.narrow_locals.remove(local);
                 return;
             }
             Instr::Local(local) => {
@@ -690,6 +694,133 @@ impl<'p> Code<'p> {
         self.add(Op::I(instr));
     }
 
+    /// Constructs a tagged-enum value for `(of, variant)` from the tag `Text`
+    /// and its payload field values on top of the stack, statically verifying
+    /// every slot against the variant's declared payload types before emitting
+    /// `Instr::Record(1 + arity)`.
+    pub(super) fn make_variant(&mut self, of: TaggedEnumId, variant: usize) {
+        let program = self.program;
+        let Some(declared) = program.tagged_enums.get(of.0).and_then(|info| info.variants.get(variant)) else {
+            self.untyped.get_or_insert(Untyped::Fault("a tagged-enum variant that is not declared".to_string()));
+            return;
+        };
+        let total = declared.fields.len().saturating_add(1);
+        let Ok(count) = Self::count(total) else {
+            self.untyped.get_or_insert(Untyped::Fault("tagged-enum variant exceeds stack limit".to_string()));
+            return;
+        };
+        self.meter.charge(total);
+        let mut expected: Vec<&Ty> = Vec::with_capacity(total); // unmetered: charged above
+        expected.push(&Ty::Text);
+        for field in self.meter.each(&declared.fields) {
+            expected.push(&field.ty);
+        }
+        let Some(stack) = self.reached() else { return };
+        let stack_len = stack.len();
+        let Some(from) = stack_len.checked_sub(total) else {
+            self.untyped.get_or_insert(Untyped::Fault(format!("`Record({count})` takes {total} values from a stack of {stack_len}")));
+            return;
+        };
+        let taken = stack.split_off(from);
+        if let Err(untyped) = typing::each_is(&taken, &expected, "Record") {
+            self.untyped.get_or_insert(untyped);
+            return;
+        }
+        self.take_timed(total);
+        let result_ty = Ty::TaggedEnum(of);
+        if let Err(untyped) = typing::measured(program, &result_ty) {
+            self.untyped.get_or_insert(untyped);
+            return;
+        }
+        if let Some(path) = self.path.as_mut() {
+            path.stack.push(result_ty);
+            path.timed.push(false);
+        }
+        self.add(Op::I(Instr::Record(count)));
+    }
+
+    /// Marks `local` as statically narrowed to `(of, variant)` on the active
+    /// path (after a verified tag check or exhaustive fallback arm).
+    pub(super) fn narrow_local(&mut self, local: u16, of: TaggedEnumId, variant: usize) {
+        let program = self.program;
+        let valid_variant = program
+            .tagged_enums
+            .get(of.0)
+            .is_some_and(|info| variant < info.variants.len());
+        if !valid_variant {
+            self.untyped.get_or_insert(Untyped::Fault("narrowed tagged-enum variant out of bounds".to_string()));
+            return;
+        }
+        let held = self.local_types.get(usize::from(local)).and_then(Option::as_ref);
+        if held != Some(&Ty::TaggedEnum(of)) {
+            self.untyped.get_or_insert(Untyped::Fault(format!("narrowed local {local} does not hold tagged enum {of:?}")));
+            return;
+        }
+        if let Some(path) = self.reached_path() {
+            if path.set & Path::bit(local) == 0 {
+                self.untyped.get_or_insert(Untyped::Fault(format!("narrowed local {local} is not set on this path")));
+                return;
+            }
+            path.narrow_locals.insert(local, (of, variant));
+        }
+    }
+
+    /// Clears any narrowed-variant assumption on `local`.
+    pub(super) fn clear_narrow_local(&mut self, local: u16) {
+        if let Some(path) = self.path.as_mut() {
+            path.narrow_locals.remove(&local);
+        }
+    }
+
+    /// Reads payload field `field_index` (`0..variant.fields.len()`) from a
+    /// local statically narrowed to a specific tagged-enum variant, emitting
+    /// `Local(local); Field(1 + field_index)` verified against the variant's
+    /// declared payload type.
+    pub(super) fn variant_field(&mut self, local: u16, field_index: usize) {
+        let program = self.program;
+        let Some(path) = self.reached_path() else { return };
+        if path.set & Path::bit(local) == 0 {
+            self.untyped.get_or_insert(Untyped::Fault(format!("local {local} read before it is set")));
+            return;
+        }
+        let Some(&(of, variant)) = path.narrow_locals.get(&local) else {
+            self.untyped.get_or_insert(Untyped::Fault(format!(
+                "tagged-enum payload field {field_index} read from unnarrowed local {local}"
+            )));
+            return;
+        };
+        let Some(field_ty) = program
+            .tagged_enums
+            .get(of.0)
+            .and_then(|info| info.variants.get(variant))
+            .and_then(|v| v.fields.get(field_index))
+            .map(|f| f.ty.clone())
+        else {
+            self.untyped.get_or_insert(Untyped::Fault(format!(
+                "payload field {field_index} out of bounds for tagged enum {of:?} variant {variant}"
+            )));
+            return;
+        };
+        let Ok(slot_idx) = u16::try_from(field_index.saturating_add(1)) else {
+            self.untyped.get_or_insert(Untyped::Fault("payload field index exceeds u16".to_string()));
+            return;
+        };
+        if let Err(untyped) = typing::measured(program, &field_ty) {
+            self.untyped.get_or_insert(untyped);
+            return;
+        }
+        let local_timed = self.timed_locals & Path::bit(local) != 0;
+        if local_timed {
+            self.kept();
+        }
+        if let Some(path) = self.path.as_mut() {
+            path.stack.push(field_ty);
+            path.timed.push(false);
+        }
+        self.add(Op::I(Instr::Local(local)));
+        self.add(Op::I(Instr::Field(slot_idx)));
+    }
+
     /// A text, from the string pool.
     pub(super) fn text(&mut self, text: &'p str) {
         if let Some(path) = self.reached_path() {
@@ -813,6 +944,7 @@ impl<'p> Code<'p> {
                 }
                 known.set &= path.set;
                 known.runs = known.runs.join(path.runs); // unmetered: a count a mutation the plan may hold, not a list
+                known.narrow_locals.retain(|k, v| path.narrow_locals.get(k) == Some(v)); // unmetered: bounded by MAX_LOCALS
             }
             None => *arrives = Some(path),
         }

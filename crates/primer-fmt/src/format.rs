@@ -79,7 +79,7 @@ pub(crate) fn format_single_snippet(
 fn infer_snippet_context(trimmed: &str) -> BlockContext {
     let first = first_word(trimmed);
     match first {
-        "use" | "export" | "type" | "shape" | "component" | "routes" | "event" | "source"
+        "use" | "export" | "type" | "shape" | "enum" | "component" | "routes" | "event" | "source"
         | "send" | "fn" | "operation" | "theme" | "style" | "keyframes" | "font" | "test"
         | "take" | "preview" | "person" | "goal" | "tag" => BlockContext::Top,
         "mutation" | "state" | "derive" | "resource" | "action" | "task" | "on" | "props"
@@ -337,7 +337,7 @@ fn child_context_for(code: &CodeLine, parent_ctx: BlockContext) -> BlockContext 
             "theme" => BlockContext::Theme,
             "style" => BlockContext::Style,
             "font" => BlockContext::Font,
-            "shape" => BlockContext::PropsOrShape,
+            "shape" | "enum" => BlockContext::PropsOrShape,
             "component" => BlockContext::Component,
             "routes" => BlockContext::Routes,
             "keyframes" => BlockContext::Keyframes,
@@ -472,10 +472,27 @@ enum EqualsMode {
     Attribute,
 }
 
+fn is_if_case_line(tokens: &[RawToken]) -> bool {
+    let words: Vec<&str> = tokens
+        .iter()
+        .take(3)
+        .filter(|t| t.kind == TokKind::Name)
+        .map(|t| t.text.as_str())
+        .collect();
+    matches!(
+        words.as_slice(),
+        ["if", "case", ..] | ["else", "if", "case"] | ["keep", "if", "case"]
+    )
+}
+
 fn line_equals_mode(tokens: &[RawToken], ctx: BlockContext) -> EqualsMode {
     let Some(first) = tokens.first() else {
         return EqualsMode::Attribute;
     };
+
+    if is_if_case_line(tokens) {
+        return EqualsMode::FirstTopLevelSpaced;
+    }
 
     match ctx {
         BlockContext::Style
@@ -802,7 +819,9 @@ fn should_space_between(
             }
             "(" => {
                 // Tight call `foo(` vs spaced grouping `if (a)`, `text (a + b)`, `a + (b)`.
-                if is_decl_param_open(tokens, curr_idx) {
+                if is_decl_param_open(tokens, curr_idx)
+                    || (ctx == BlockContext::PropsOrShape && curr_idx == 1 && prev.kind == TokKind::Name)
+                {
                     return false;
                 }
                 if prev.kind == TokKind::Name {

@@ -40,6 +40,10 @@ row_id! {
     FieldId;
     /// A row of `enum_values`.
     EnumValueId;
+    /// A row of `variants`: one variant of a tagged enum.
+    VariantId;
+    /// A row of `variant_fields`: one payload field of a tagged enum variant.
+    VariantFieldId;
     /// A row of `features`.
     FeatureId;
     /// A row of `slots`.

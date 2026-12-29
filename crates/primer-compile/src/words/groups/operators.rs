@@ -9,6 +9,10 @@ use super::super::examples::*;
 
 pub(crate) const ORDER: u32 = 20;
 
+/// Contextual tag-test operator (`panel is creating` / `panel is Panel.creating`).
+/// Not in `NOT_VALUES`, so `is` remains legal as a local/field/state/param name.
+pub(crate) const IS: &str = "is";
+
 /// What two values joined by a mark or a word mean. `and` and `or` are
 /// words; the rest are marks.
 pub(crate) const OPERATORS: &[(&str, Operator)] = &[
@@ -56,6 +60,7 @@ pub(crate) const NOT_LEVEL: usize = 3;
 
 pub(crate) const WORDS: &[Word] = &[
     word("??", Place::Operator, "Gives the left `option<T>` value when present, or evaluates the right fallback when `none`.", TYPE_ALIASES_AND_COALESCE),
+    word(IS, Place::Operator, "Tests whether an enum value holds a named case: `panel is creating` or `panel is Panel.creating`.", TAGGED_ENUMS),
     word("==", Place::Operator, "Is true when both sides are the same value.", STREAK),
     word("!=", Place::Operator, "Is true when the two sides differ.", STREAK),
     word("<=", Place::Operator, "Is true when the left number is at most the right one.", STREAK),

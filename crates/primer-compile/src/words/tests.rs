@@ -180,7 +180,7 @@ fn each_list_has_its_rows() {
     }
     let held: [(Place, Vec<&str>); 3] = [
         (Place::Tag, TAGS.to_vec()),
-        (Place::Operator, OPERATORS.iter().map(|(text, _)| *text).chain([NOT]).collect()),
+        (Place::Operator, OPERATORS.iter().map(|(text, _)| *text).chain([NOT, IS]).collect()),
         (Place::Unit, UNITS.iter().map(|(text, _)| *text).collect()),
     ];
     for (place, list) in held {
@@ -260,6 +260,8 @@ const CALLED_NAMES: &[&str] = &[
     app::BUILTIN_COUNT,
     app::BUILTIN_CONTAINS,
     app::BUILTIN_REMOVE,
+    app::BUILTIN_APPEND,
+    app::BUILTIN_TOGGLE,
 ];
 /// The rules a shape's field takes after its type.
 const RULE_NAMES: &[&str] = &[REQUIRED, MIN, MAX, FORMAT];
@@ -453,6 +455,18 @@ impl Found {
                 }
                 self.arguments(arguments);
             }
+            syn::ExprKind::QualifiedCall { target, arguments, .. } => {
+                self.at(DOT, Place::Mark);
+                self.value(target);
+                self.arguments(arguments);
+            }
+            syn::ExprKind::Is { value, qualifier, .. } => {
+                self.at(IS, Place::Operator);
+                if qualifier.is_some() {
+                    self.at(DOT, Place::Mark);
+                }
+                self.value(value);
+            }
             syn::ExprKind::Lambda { value, .. } => {
                 self.at(LAMBDA, Place::Mark);
                 self.value(value);
@@ -492,6 +506,18 @@ impl Found {
     fn pattern(&mut self, pattern: &syn::Pattern, else_place: Place) {
         match pattern {
             syn::Pattern::Name(_) | syn::Pattern::Text(_) | syn::Pattern::Number(_) | syn::Pattern::Some(_) => {}
+            syn::Pattern::Variant { qualifier, binders, .. } => {
+                if qualifier.is_some() {
+                    self.at(DOT, Place::Mark);
+                }
+                if let Some(binders) = binders {
+                    self.at(OPEN, Place::Mark);
+                    self.at(CLOSE, Place::Mark);
+                    if binders.len() > 1 {
+                        self.at(COMMA, Place::Mark);
+                    }
+                }
+            }
             syn::Pattern::None => self.at(NONE, Place::Value),
             syn::Pattern::Else => self.at(ELSE, else_place),
             syn::Pattern::Or(items) => {
@@ -560,6 +586,18 @@ impl Found {
                         self.steps(&otherwise.steps);
                     }
                 }
+                syn::Step::IfCase { head, then, otherwise, .. } => {
+                    self.at(IF, Place::Action);
+                    self.at(CASE, Place::Action);
+                    self.pattern(&head.pattern, Place::Action);
+                    self.at(EQUALS, Place::Mark);
+                    self.value(&head.value);
+                    self.steps(then);
+                    if let Some(otherwise) = otherwise {
+                        self.at(ELSE, Place::Action);
+                        self.steps(&otherwise.steps);
+                    }
+                }
                 syn::Step::Match { value, cases, chooser, .. } => {
                     self.at(MATCH, Place::Action);
                     self.value(value);
@@ -588,6 +626,18 @@ impl Found {
                 syn::OperationStep::If { condition, then, otherwise, .. } => {
                     self.at(IF, Place::Action);
                     self.value(condition);
+                    self.operation_steps(then);
+                    if let Some(otherwise) = otherwise {
+                        self.at(ELSE, Place::Action);
+                        self.operation_steps(&otherwise.steps);
+                    }
+                }
+                syn::OperationStep::IfCase { head, then, otherwise, .. } => {
+                    self.at(IF, Place::Action);
+                    self.at(CASE, Place::Action);
+                    self.pattern(&head.pattern, Place::Action);
+                    self.at(EQUALS, Place::Mark);
+                    self.value(&head.value);
                     self.operation_steps(then);
                     if let Some(otherwise) = otherwise {
                         self.at(ELSE, Place::Action);
@@ -641,6 +691,21 @@ impl Found {
                     }
                     self.at(IF, Place::View);
                     self.value(condition);
+                    self.nodes(then);
+                    if let Some(otherwise) = otherwise {
+                        self.at(ELSE, Place::View);
+                        self.nodes(&otherwise.nodes);
+                    }
+                }
+                syn::Node::IfCase { keep, head, then, otherwise, .. } => {
+                    if *keep {
+                        self.at(KEEP, Place::View);
+                    }
+                    self.at(IF, Place::View);
+                    self.at(CASE, Place::View);
+                    self.pattern(&head.pattern, Place::View);
+                    self.at(EQUALS, Place::Mark);
+                    self.value(&head.value);
                     self.nodes(then);
                     if let Some(otherwise) = otherwise {
                         self.at(ELSE, Place::View);
@@ -791,11 +856,27 @@ impl Found {
                 self.value(read);
                 self.value(value);
             }
+            syn::Does::ExpectStateIs { read, qualifier, .. } => {
+                step_words(self, &[EXPECT, STATE]);
+                self.at(IS, Place::Operator);
+                if qualifier.is_some() {
+                    self.at(DOT, Place::Mark);
+                }
+                self.value(read);
+            }
             syn::Does::ExpectSaved { read, equal, value } => {
                 let compared = if *equal { spelled(Operator::Equal) } else { spelled(Operator::NotEqual) };
                 step_words(self, &[EXPECT, SAVED, compared]);
                 self.value(read);
                 self.value(value);
+            }
+            syn::Does::ExpectSavedIs { read, qualifier, .. } => {
+                step_words(self, &[EXPECT, SAVED]);
+                self.at(IS, Place::Operator);
+                if qualifier.is_some() {
+                    self.at(DOT, Place::Mark);
+                }
+                self.value(read);
             }
             syn::Does::ExpectAsked { not, ask } => {
                 step_words(self, &[EXPECT, STATE]);
@@ -887,6 +968,22 @@ impl Found {
                 self.at(SHAPE, place);
                 self.rules(&shape.rules);
                 self.fields(&shape.fields);
+            }
+            syn::Declaration::Enum(decl) => {
+                self.at(ENUM, place);
+                for variant in &decl.variants {
+                    if !variant.fields.is_empty() {
+                        self.at(OPEN, Place::Mark);
+                        self.at(CLOSE, Place::Mark);
+                        if variant.fields.len() > 1 {
+                            self.at(COMMA, Place::Mark);
+                        }
+                        for field in &variant.fields {
+                            self.at(COLON, Place::Mark);
+                            self.ty(&field.is);
+                        }
+                    }
+                }
             }
             syn::Declaration::TypeAlias(alias) => {
                 self.at(TYPE, place);

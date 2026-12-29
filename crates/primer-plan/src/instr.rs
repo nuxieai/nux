@@ -716,16 +716,21 @@ pub enum Builtin {
     /// decimal (`-?[0-9]+(\.[0-9]+)?`) parsed as finite IEEE-754 double,
     /// normalizing `"-0"` / `"-0.0"` to `0`.
     ParseNumber,
+    /// `append(list, value) -> list`: returns a new list with `value` appended
+    /// at the end, tripping `ValueLimit` if the result exceeds `max_value_size`
+    /// or `MAX_VALUE_DEPTH`.
+    Append,
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 6] = [
+    pub const ALL: [Builtin; 7] = [
         Builtin::Length,
         Builtin::Abs,
         Builtin::NumberText,
         Builtin::ParseDigits,
         Builtin::ParseInt,
         Builtin::ParseNumber,
+        Builtin::Append,
     ];
 
     pub fn from_number(number: u16) -> Option<Builtin> {
@@ -736,6 +741,7 @@ impl Builtin {
             3 => Some(Builtin::ParseDigits),
             4 => Some(Builtin::ParseInt),
             5 => Some(Builtin::ParseNumber),
+            6 => Some(Builtin::Append),
             _ => None,
         }
     }
@@ -748,6 +754,7 @@ impl Builtin {
             Builtin::ParseDigits => 3,
             Builtin::ParseInt => 4,
             Builtin::ParseNumber => 5,
+            Builtin::Append => 6,
         }
     }
 
@@ -758,7 +765,7 @@ impl Builtin {
             | Builtin::NumberText
             | Builtin::ParseInt
             | Builtin::ParseNumber => 1,
-            Builtin::ParseDigits => 2,
+            Builtin::ParseDigits | Builtin::Append => 2,
         }
     }
 
@@ -770,6 +777,7 @@ impl Builtin {
             Builtin::ParseDigits => "parse_digits",
             Builtin::ParseInt => "parse_int",
             Builtin::ParseNumber => "parse_number",
+            Builtin::Append => "append",
         }
     }
 }

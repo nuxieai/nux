@@ -525,6 +525,7 @@ mod transition_value;
 mod type_mismatch;
 mod type_needed;
 mod type_recursive_alias;
+mod type_recursive_enum;
 mod type_recursive_shape;
 mod type_unknown;
 mod use_circle;
@@ -1086,6 +1087,7 @@ pub mod public {
     pub use super::type_mismatch::TYPE_MISMATCH;
     pub use super::type_needed::TYPE_NEEDED;
     pub use super::type_recursive_alias::TYPE_RECURSIVE_ALIAS;
+    pub use super::type_recursive_enum::TYPE_RECURSIVE_ENUM;
     pub use super::type_recursive_shape::TYPE_RECURSIVE_SHAPE;
     pub use super::type_unknown::TYPE_UNKNOWN;
     pub use super::use_circle::USE_CIRCLE;
@@ -1648,6 +1650,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(type_mismatch::ORDER), type_mismatch::TYPE_MISMATCH),
     (Some(type_needed::ORDER), type_needed::TYPE_NEEDED),
     (Some(type_recursive_alias::ORDER), type_recursive_alias::TYPE_RECURSIVE_ALIAS),
+    (Some(type_recursive_enum::ORDER), type_recursive_enum::TYPE_RECURSIVE_ENUM),
     (Some(type_recursive_shape::ORDER), type_recursive_shape::TYPE_RECURSIVE_SHAPE),
     (Some(type_unknown::ORDER), type_unknown::TYPE_UNKNOWN),
     (Some(use_circle::ORDER), use_circle::USE_CIRCLE),
@@ -2295,6 +2298,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/type_mismatch.rs", type_mismatch::TYPE_MISMATCH),
     ("src/refusals/kinds/type_needed.rs", type_needed::TYPE_NEEDED),
     ("src/refusals/kinds/type_recursive_alias.rs", type_recursive_alias::TYPE_RECURSIVE_ALIAS),
+    ("src/refusals/kinds/type_recursive_enum.rs", type_recursive_enum::TYPE_RECURSIVE_ENUM),
     ("src/refusals/kinds/type_recursive_shape.rs", type_recursive_shape::TYPE_RECURSIVE_SHAPE),
     ("src/refusals/kinds/type_unknown.rs", type_unknown::TYPE_UNKNOWN),
     ("src/refusals/kinds/use_circle.rs", use_circle::USE_CIRCLE),
@@ -3429,6 +3433,7 @@ const _: () = {
     let _: &[&str] = type_mismatch::WRITTEN;
     let _: u32 = type_needed::ORDER;
     let _: u32 = type_recursive_alias::ORDER;
+    let _: u32 = type_recursive_enum::ORDER;
     let _: u32 = type_recursive_shape::ORDER;
     let _: u32 = type_unknown::ORDER;
     let _: bool = type_unknown::AT_EACH_PLACE;

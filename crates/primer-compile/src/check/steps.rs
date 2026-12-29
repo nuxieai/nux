@@ -217,7 +217,7 @@ impl<'a> Checker<'a> {
                 // A block `if` last: the answer is one value, and an `if`
                 // that chooses it is a conditional value on one line.
                 let (message, at) = match lines.steps.last() {
-                    Some(syn::Step::If { span, .. }) => (
+                    Some(syn::Step::If { span, .. } | syn::Step::IfCase { span, .. }) => (
                         format!(
                             "`{name}` answers {a} `{shown}`, and its last line is an `{}` block, a step: the steps end with one `{shown}`, and a choice of it is written on that line, `condition {} one {} other`",
                             words::IF,
@@ -361,7 +361,7 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            syn::Step::If { .. } | syn::Step::Match { .. } | syn::Step::Call { .. } => None,
+            syn::Step::If { .. } | syn::Step::IfCase { .. } | syn::Step::Match { .. } | syn::Step::Call { .. } => None,
         }
     }
 

@@ -1011,3 +1011,75 @@ export shape Item
     fs::set_permissions(&main_path, fs::Permissions::from_mode(0o644)).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nux_callers_and_rename_tagged_enum_and_scoped_variant() {
+    let dir = temp_dir("tagged-enum-codemod");
+    let main_src = "\
+enum Panel
+  closed
+  creating(draft: string)
+
+enum Modal
+  closed
+  creating(title: string)
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  state panel: Panel = creating(\"Notes\")
+  state modal: Modal = Modal.creating(\"Ask\")
+  derive open_panel = panel is creating
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Screen(panel=panel, modal=modal)
+
+component Screen
+  props
+    panel: Panel
+    modal: Modal
+  view
+    column
+      match panel
+        case closed => text \"Closed\"
+        case creating(d) => text d
+      match modal
+        case closed => text \"MClosed\"
+        case creating(t) => text t
+";
+    fs::write(dir.join("main.pr"), main_src).unwrap();
+    let dir_str = dir.to_str().unwrap();
+
+    // 1. `nux callers Panel.creating --json` reports definition kind `variant` and all Panel.creating refs.
+    let (c_code, c_out) = invoke(&["callers", dir_str, "Panel.creating", "--json"]);
+    assert_eq!(c_code, CLEAN, "callers Panel.creating must succeed:\n{c_out}");
+    let c_json: serde_json::Value = serde_json::from_str(&c_out).expect("json");
+    assert_eq!(c_json["definition"]["kind"].as_str(), Some("variant"));
+    assert_eq!(c_json["definition"]["qualified_name"].as_str(), Some("Panel.creating"));
+    let refs = c_json["references"].as_array().expect("references array");
+    assert!(refs.len() >= 3, "expected constructor, `is`, and `match` refs for Panel.creating, got: {refs:?}");
+
+    // 2. `nux rename Panel.creating authoring --write` rewrites Panel.creating only and preserves Modal.creating.
+    let (r_code, r_out) = invoke(&["rename", dir_str, "Panel.creating", "authoring", "--write", "--json"]);
+    assert_eq!(r_code, CLEAN, "rename Panel.creating -> authoring must succeed:\n{r_out}");
+    let after = fs::read_to_string(dir.join("main.pr")).unwrap();
+    assert!(after.contains("  authoring(draft: string)"), "{after}");
+    assert!(after.contains("state panel: Panel = authoring(\"Notes\")"), "{after}");
+    assert!(after.contains("panel is authoring"), "{after}");
+    assert!(after.contains("case authoring(d) => text d"), "{after}");
+    assert!(after.contains("  creating(title: string)"), "Modal.creating decl must stay untouched:\n{after}");
+    assert!(after.contains("Modal.creating(\"Ask\")"), "Modal constructor must stay untouched:\n{after}");
+    assert!(after.contains("case creating(t) => text t"), "Modal match must stay untouched:\n{after}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

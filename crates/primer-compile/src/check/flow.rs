@@ -1045,6 +1045,10 @@ impl<'a> Checker<'a> {
                     let step = self.if_step(cx, *span, condition, then, otherwise.as_ref(), work);
                     out.push(step);
                 }
+                syn::Step::IfCase { span, head, then, otherwise, comments: _ } => {
+                    let step = self.if_case_step(cx, *span, head, then, otherwise.as_ref(), work);
+                    out.push(step);
+                }
                 syn::Step::Match { span, value, cases, broken, chooser, comments: _ } => {
                     if let Some(step) = self.step_match(cx, *span, value, cases, *broken, chooser, work) {
                         out.push(step);
@@ -1122,6 +1126,66 @@ impl<'a> Checker<'a> {
             checked.set = in_then.or(checked.set);
         }
         Step::If { span, condition: condition_expr, then, otherwise }
+    }
+
+    /// `if case <pattern> = <expr>` inside an action or send steps: lowers to
+    /// a two-arm `Step::Match` (`TaggedVariant` + `Else`) so single evaluation,
+    /// payload extraction, write analysis, and server async cuts all reuse one path.
+    #[inline(never)]
+    fn if_case_step(
+        &mut self,
+        cx: &mut Cx<'a>,
+        span: Span,
+        head: &'a syn::IfCaseHead,
+        then: &'a [syn::Step],
+        otherwise: Option<&'a syn::Steps>,
+        work: &mut ActionWork,
+    ) -> Step {
+        let checked_head = self.check_if_case_head(cx, head);
+        let above: Vec<Option<(Span, Span)>> = self.meter.each(&cx.checked).map(|checked| checked.set).collect();
+        let mut bindings = Vec::new();
+        let mut field_indices = Vec::new();
+        for (name, field_idx, ty) in self.meter.each(&checked_head.binders) {
+            let slot_idx = cx.declare_case_slot(name.text.as_str(), ty.clone());
+            let local = slot_idx.saturating_sub(cx.local_fields.len());
+            bindings.push((local, ty.clone()));
+            field_indices.push(*field_idx);
+        }
+        let then_steps = self.steps(cx, then, work);
+        for _ in self.meter.each(0..bindings.len()) {
+            cx.leave_case_slot();
+        }
+        let in_then: Vec<Option<(Span, Span)>> = self
+            .meter
+            .each(cx.checked.iter_mut().zip(above))
+            .map(|(checked, above)| std::mem::replace(&mut checked.set, above))
+            .collect();
+        let else_steps = otherwise.map(|o| self.steps(cx, &o.steps, work));
+        for (checked, in_then) in self.meter.each(cx.checked.iter_mut().zip(in_then)) {
+            checked.set = in_then.or(checked.set);
+        }
+        if checked_head.refused {
+            return Step::If { span, condition: super::poisoned(span), then: then_steps, otherwise: else_steps };
+        }
+        let alt = out::TaggedVariantAlt { variant: checked_head.variant, field_indices };
+        Step::Match {
+            span,
+            subject: checked_head.subject,
+            cases: vec![
+                StepCase {
+                    span,
+                    pattern: out::Pattern::TaggedVariant { of: checked_head.of, alts: vec![alt] },
+                    bindings,
+                    steps: then_steps,
+                },
+                StepCase {
+                    span: otherwise.map_or(span, |o| o.span),
+                    pattern: out::Pattern::Else,
+                    bindings: Vec::new(),
+                    steps: else_steps.unwrap_or_default(),
+                },
+            ],
+        }
     }
 
     /// `haptic <preset-expr> [intensity=<number-expr>]` inside an action.
@@ -1288,6 +1352,7 @@ impl<'a> Checker<'a> {
                         pattern: case.pattern.clone(),
                         value: case_value,
                         declares: case.declares,
+                        bindings: case.bindings.clone(),
                     });
                 }
                 Some(out::Expr {
@@ -1346,20 +1411,38 @@ impl<'a> Checker<'a> {
             for (checked, above) in self.meter.each(cx.checked.iter_mut().zip(&above)) {
                 checked.set = *above;
             }
-            // The slot `case some(v)` declares, in reach in its lines.
-            let declared = self.matched_local(&decided, index, &case.pattern, value);
-            let slot = declared.map(|(name, matched)| self.case_slot(cx, &case.pattern, name, matched));
-            let mut steps = self.steps(cx, &case.steps, work);
-            if let Some(slot) = slot {
-                cx.leave_case_slot();
-                if let Some(slot) = slot {
-                    steps.insert(0, slot);
+            // The slot(s) `case some(v)` or tagged-enum payload patterns declare,
+            // in reach in this arm's lines.
+            let mut bindings = Vec::new();
+            let steps = if decided.tagged_enum.is_some() {
+                if let Some(arm_binds) = decided.arm_bindings.get(index) {
+                    for (name, ty) in self.meter.each(arm_binds) {
+                        let slot_idx = cx.declare_case_slot(name.text.as_str(), ty.clone());
+                        let local = slot_idx.saturating_sub(cx.local_fields.len());
+                        bindings.push((local, ty.clone()));
+                    }
                 }
-            }
+                let steps = self.steps(cx, &case.steps, work);
+                for _ in self.meter.each(0..bindings.len()) {
+                    cx.leave_case_slot();
+                }
+                steps
+            } else {
+                let declared = self.matched_local(&decided, index, &case.pattern, value);
+                let slot = declared.map(|(name, matched)| self.case_slot(cx, &case.pattern, name, matched));
+                let mut steps = self.steps(cx, &case.steps, work);
+                if let Some(slot) = slot {
+                    cx.leave_case_slot();
+                    if let Some(slot) = slot {
+                        steps.insert(0, slot);
+                    }
+                }
+                steps
+            };
             for (kept, checked) in self.meter.each(set.iter_mut().zip(&cx.checked)) {
                 *kept = kept.or(checked.set);
             }
-            out.push(StepCase { span: case.span, pattern: pattern.clone(), steps });
+            out.push(StepCase { span: case.span, pattern: pattern.clone(), bindings, steps });
         }
         for (checked, (set, above)) in self.meter.each(cx.checked.iter_mut().zip(set.into_iter().zip(above))) {
             checked.set = set.or(above);
@@ -2804,6 +2887,11 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
+                    out::Call::TaggedVariant { arguments, .. } => {
+                        for arg in self.meter.each(arguments.iter()) {
+                            work.push(arg);
+                        }
+                    }
                     out::Call::Function { arguments, .. } => {
                         for arg in self.meter.each(arguments.iter()) {
                             work.push(&arg.value);
@@ -2831,7 +2919,10 @@ impl<'a> Checker<'a> {
                         work.push(list);
                         work.push(body);
                     }
-                    out::Call::BuiltinContains { list, value } | out::Call::BuiltinRemove { list, value } => {
+                    out::Call::BuiltinContains { list, value }
+                    | out::Call::BuiltinRemove { list, value }
+                    | out::Call::BuiltinAppend { list, value }
+                    | out::Call::BuiltinToggle { list, value } => {
                         work.push(list);
                         work.push(value);
                     }
@@ -3974,7 +4065,7 @@ impl<'a> Checker<'a> {
                 let opened_cases: Vec<out::Case> = self
                     .meter
                     .each(cases)
-                    .map(|case| out::Case { span: case.span, pattern: case.pattern.clone(), value: self.opened(root, &case.value, helps, walks), declares: case.declares })
+                    .map(|case| out::Case { span: case.span, pattern: case.pattern.clone(), value: self.opened(root, &case.value, helps, walks), declares: case.declares, bindings: case.bindings.clone() })
                     .collect();
                 if let Some(out::ExprKind::Boolean(first)) = opened_cases.first().map(|case| &case.value.kind)
                     && opened_cases.iter().all(|case| matches!(case.value.kind, out::ExprKind::Boolean(b) if b == *first)) // unmetered: the cases charged above
@@ -4063,6 +4154,7 @@ impl<'a> Checker<'a> {
             | out::ExprKind::Unwrap(of)
             | out::ExprKind::Not(of)
             | out::ExprKind::Negative(of)
+            | out::ExprKind::IsVariant { value: of, .. }
             | out::ExprKind::As(of)
             | out::ExprKind::Given { value: of, .. } => self.clock_read(root, of, walk),
             out::ExprKind::Index { of: first, index: second } | out::ExprKind::Binary { left: first, right: second, .. } => {
@@ -4096,13 +4188,17 @@ impl<'a> Checker<'a> {
                 | out::Call::BuiltinCount { list, body, .. } => {
                     Clock(self.clock_read(root, list, walk).0 || self.clock_read(root, body, walk).0)
                 }
-                out::Call::BuiltinContains { list, value } | out::Call::BuiltinRemove { list, value } => {
+                out::Call::BuiltinContains { list, value }
+                | out::Call::BuiltinRemove { list, value }
+                | out::Call::BuiltinAppend { list, value }
+                | out::Call::BuiltinToggle { list, value } => {
                     Clock(self.clock_read(root, list, walk).0 || self.clock_read(root, value, walk).0)
                 }
                 out::Call::Shape { spread, fields, .. } => {
                     let mut exprs = spread.as_deref().into_iter().chain(self.meter.each(fields.iter()).filter_map(out::ShapeField::explicit));
                     any(self, &mut exprs, walk)
                 }
+                out::Call::TaggedVariant { arguments, .. } => any(self, &mut self.meter.each(arguments.iter()), walk),
                 out::Call::Function { function, arguments } => {
                     if Self::walked(Walked::Function(function.0), walk).0 {
                         return Clock(true);
@@ -4180,7 +4276,7 @@ impl<'a> Checker<'a> {
                 let cases: Vec<out::Case> = self
                     .meter
                     .each(cases)
-                    .map(|case| out::Case { span: case.span, pattern: case.pattern.clone(), value: self.helped(root, &case.value, helps, wrap, walks), declares: case.declares })
+                    .map(|case| out::Case { span: case.span, pattern: case.pattern.clone(), value: self.helped(root, &case.value, helps, wrap, walks), declares: case.declares, bindings: case.bindings.clone() })
                     .collect();
                 if let Some(out::ExprKind::Boolean(first)) = cases.first().map(|case| &case.value.kind)
                     && cases.iter().all(|case| matches!(case.value.kind, out::ExprKind::Boolean(b) if b == *first)) // unmetered: the cases charged above
@@ -4284,6 +4380,7 @@ impl<'a> Checker<'a> {
             | out::ExprKind::Unwrap(of)
             | out::ExprKind::Not(of)
             | out::ExprKind::Negative(of)
+            | out::ExprKind::IsVariant { value: of, .. }
             | out::ExprKind::As(of)
             | out::ExprKind::Given { value: of, .. } => {
                 self.calls_into(root, of, walk, found);
@@ -4314,6 +4411,11 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                out::Call::TaggedVariant { arguments, .. } => {
+                    for arg in self.meter.each(arguments.iter()) {
+                        self.calls_into(root, arg, walk, found);
+                    }
+                }
                 out::Call::Function { arguments, .. } => {
                     for argument in self.meter.each(arguments.iter()) {
                         self.calls_into(root, &argument.value, walk, found);
@@ -4342,7 +4444,10 @@ impl<'a> Checker<'a> {
                     self.calls_into(root, list, walk, found);
                     self.calls_into(root, body, walk, found);
                 }
-                out::Call::BuiltinContains { list, value } | out::Call::BuiltinRemove { list, value } => {
+                out::Call::BuiltinContains { list, value }
+                | out::Call::BuiltinRemove { list, value }
+                | out::Call::BuiltinAppend { list, value }
+                | out::Call::BuiltinToggle { list, value } => {
                     self.calls_into(root, list, walk, found);
                     self.calls_into(root, value, walk, found);
                 }

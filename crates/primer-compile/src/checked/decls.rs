@@ -42,6 +42,8 @@ pub enum Ty {
     Moment,
     Enum(EnumId),
     Shape(ShapeId),
+    /// A declared top-level associated-value enum (`enum Name`), nominal by id.
+    TaggedEnum(TaggedEnumId),
     List(Box<Ty>),
     Optional(Box<Ty>),
     /// A map from a key to a value of `value`. Keyed by an enum, it holds a
@@ -182,6 +184,47 @@ pub struct ShapeDecl {
     /// Non-library files where this shape is in scope (either declared locally,
     /// brought in via `use` / re-export / alias, or built-in and unshadowed).
     pub in_files: Vec<FileId>,
+}
+
+/// One variant of a declared [`TaggedEnumDecl`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantDecl {
+    pub span: Span,
+    pub name: Name,
+    /// Positional payload fields, in declaration order (empty for unit variants).
+    pub fields: Vec<FieldDecl>,
+}
+
+/// A declared top-level associated-value enum (`enum Name`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaggedEnumDecl {
+    pub file: FileId,
+    pub span: Span,
+    pub name: Name,
+    /// Variants in declaration order (non-empty).
+    pub variants: Vec<VariantDecl>,
+    /// Whether any variant payload holds an entry/router/params.
+    pub holds_entry: bool,
+    /// Deepest runtime value depth across all variants:
+    /// `1 + max(1, max over variants & fields of field.depth)`.
+    pub depth: u32,
+    /// Non-library files where this enum is in scope.
+    pub in_files: Vec<FileId>,
+}
+
+/// How a `Read::Matched(id)` view binder extracts its payload value from
+/// [`Checked::matched`]`[id]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchedExtract {
+    pub enum_id: TaggedEnumId,
+    /// `(variant_index, field_index)` pairs from which this binder extracts its
+    /// payload (1 entry for single-variant arms/`if case`, 2+ for shared OR arms).
+    pub from: Vec<(usize, usize)>,
+    /// Type of the bound payload value.
+    pub ty: Ty,
+    /// Shared id grouping all binders of the same match arm / `if case` so
+    /// the subject expression is evaluated once per arm.
+    pub subject_group: usize,
 }
 
 /// `resource client|server <name>: <Type>`: a value a host hands in.

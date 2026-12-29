@@ -3859,10 +3859,10 @@ component App
 "#;
     let plan = compile(&[("main.pr", src)], "main", &HEADER)
         .unwrap_or_else(|r| panic!("collections runtime failed:\n{r:#?}"));
-    // Zero PRMP bump: PLAN_FORMAT_VERSION MUST stay 42.
+    // Wave B1 bumped PRMP to 43 (Builtin::Append + TypeKind::TaggedEnum).
     let bytes = encode_plan(plan.tables()).expect("encode plan");
-    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 42);
-    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 42);
+    assert_eq!(primer_plan::PLAN_FORMAT_VERSION, 43);
+    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 43);
 
     // Verify `contains(nums, target_val(1))` evaluates `target_val(1)` ONCE into a local (`SetLocal`)
     // before entering `Instr::Filter`.
@@ -4686,4 +4686,572 @@ component App
             "{what}: expected operation.body refusal for computed negation, got: {r:#?}"
         );
     }
+}
+
+#[test]
+fn wave_b1_append_and_toggle_runtime_non_shadowing_and_refusals() {
+    use primer_plan::Builtin;
+
+    // 1. Runtime semantics: `append`, `toggle` (present -> remove, absent -> append),
+    //    `option<T>[]` auto-lifting, shapes, tagged enums, plus bytecode verification:
+    //    `append` emits `Instr::Call(Builtin::Append)`, `toggle` uses single-eval `SetLocal`.
+    let src = r#"enum Tag
+  plain
+  labeled(name: string)
+
+shape Item
+  id: string
+
+component App
+  state nums: number[] = [1, 2]
+  state words: string[] = ["a"]
+  state opts: option<number>[] = []
+  state items: Item[] = []
+  state tags: Tag[] = [plain]
+
+  action do_append
+    nums = append(nums, 3)
+    opts = append(opts, 9)
+    items = append(items, Item(id="x"))
+    tags = append(tags, labeled("hi"))
+
+  action do_toggle(w: string)
+    words = toggle(words, w)
+
+  action do_toggle_tag(t: Tag)
+    tags = toggle(tags, t)
+"#;
+    let plan = compile(&[("main.pr", src)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("append/toggle fixture must compile:\n{}", r.text(&[("main.pr", src)])));
+    let tables = plan.tables();
+    let do_append_id = ActionId(
+        tables
+            .actions
+            .iter()
+            .position(|a| tables.string(a.name) == Some("do_append"))
+            .unwrap() as u32,
+    );
+    let do_toggle_id = ActionId(
+        tables
+            .actions
+            .iter()
+            .position(|a| tables.string(a.name) == Some("do_toggle"))
+            .unwrap() as u32,
+    );
+    let do_toggle_tag_id = ActionId(
+        tables
+            .actions
+            .iter()
+            .position(|a| tables.string(a.name) == Some("do_toggle_tag"))
+            .unwrap() as u32,
+    );
+
+    // Bytecode check: `do_append` emits `Builtin::Append`; `do_toggle` evaluates `xs` and `val`
+    // once into locals before branching (`SetLocal` + `Builtin::Append`).
+    let append_code = tables.body(tables.actions[do_append_id.0 as usize].body).unwrap();
+    assert!(
+        append_code.iter().any(|i| matches!(i, Instr::Call(n) if *n == Builtin::Append.number())),
+        "append must lower to Instr::Call(Builtin::Append)"
+    );
+    let toggle_code = tables.body(tables.actions[do_toggle_id.0 as usize].body).unwrap();
+    assert!(
+        toggle_code.iter().filter(|i| matches!(i, Instr::SetLocal(_))).count() >= 2,
+        "toggle must cache list and value in locals for single evaluation"
+    );
+    assert!(
+        toggle_code.iter().any(|i| matches!(i, Instr::Call(n) if *n == Builtin::Append.number())),
+        "toggle absent branch must lower to Builtin::Append"
+    );
+
+    let mut state = State::new(&plan).unwrap();
+    run_action(&plan, &mut state, do_append_id, vec![]).unwrap();
+    assert_eq!(
+        state.slot(SlotId(0)),
+        Some(&Value::List(vec![
+            Value::number(1.0).unwrap(),
+            Value::number(2.0).unwrap(),
+            Value::number(3.0).unwrap(),
+        ]))
+    );
+    assert_eq!(
+        state.slot(SlotId(2)),
+        Some(&Value::List(vec![Value::some(Value::number(9.0).unwrap())]))
+    );
+    assert_eq!(
+        state.slot(SlotId(4)),
+        Some(&Value::List(vec![
+            Value::Record(vec![Value::text("plain")]),
+            Value::Record(vec![Value::text("labeled"), Value::text("hi")]),
+        ]))
+    );
+
+    // Toggle present removes; toggle absent appends.
+    run_action(&plan, &mut state, do_toggle_id, vec![Value::text("a")]).unwrap();
+    assert_eq!(state.slot(SlotId(1)), Some(&Value::List(vec![])));
+    run_action(&plan, &mut state, do_toggle_id, vec![Value::text("b")]).unwrap();
+    assert_eq!(state.slot(SlotId(1)), Some(&Value::List(vec![Value::text("b")])));
+    run_action(
+        &plan,
+        &mut state,
+        do_toggle_tag_id,
+        vec![Value::Record(vec![Value::text("labeled"), Value::text("hi")])],
+    )
+    .unwrap();
+    assert_eq!(
+        state.slot(SlotId(4)),
+        Some(&Value::List(vec![Value::Record(vec![Value::text("plain")])]))
+    );
+
+    // 2. Non-shadowing: author-declared `state append`, `action append`, `state toggle`, `action toggle` win!
+    let non_shadowing = r#"component App
+  state append = 1
+  state toggle = 2
+  derive sum = append + toggle
+
+component Other
+  state n = 0
+  action append
+    n = n + 1
+  action toggle
+    n = n + 2
+  view
+    column
+      button press=append
+        text "A"
+      button press=toggle
+        text "T"
+"#;
+    check(&[("main.pr", non_shadowing)], "main")
+        .unwrap_or_else(|r| panic!("non-shadowing state/action append/toggle must compile:\n{r:#?}"));
+
+    // 3. Refusals: wrong type, wrong arity, toggle on Entry list, and both refused in export operation.
+    let bad_op_append = r#"shape Out
+  len: number
+export operation grow(xs: number[]): Out
+  Out(len=length(append(xs, 1)))
+component App
+"#;
+    let r = support::refused(&[("main.pr", bad_op_append)], "main");
+    assert!(
+        r.iter().any(|e| e.id == "operation.body"),
+        "append in export operation must refuse with operation.body: {r:#?}"
+    );
+
+    let bad_op_toggle = r#"shape Out
+  len: number
+export operation flip(xs: number[]): Out
+  Out(len=length(toggle(xs, 1)))
+component App
+"#;
+    let r = support::refused(&[("main.pr", bad_op_toggle)], "main");
+    assert!(
+        r.iter().any(|e| e.id == "operation.body"),
+        "toggle in export operation must refuse with operation.body: {r:#?}"
+    );
+
+    let bad_append_ty = r#"component App
+  state xs: number[] = [1]
+  action go
+    xs = append(xs, "oops")
+"#;
+    let r = support::refused(&[("main.pr", bad_append_ty)], "main");
+    assert!(
+        r.iter().any(|e| e.id == "type.mismatch"),
+        "append with wrong element type must refuse with type.mismatch: {r:#?}"
+    );
+
+    let bad_append_arity = r#"component App
+  state xs: number[] = [1]
+  action go
+    xs = append(xs)
+"#;
+    let r = support::refused(&[("main.pr", bad_append_arity)], "main");
+    assert!(
+        r.iter().any(|e| e.id == "syntax.expected" && e.message.contains("append(xs, val)")),
+        "append with wrong arity must refuse with syntax.expected: {r:#?}"
+    );
+
+    let bad_toggle_entry = r#"routes nav
+  home "/"
+component App
+  derive bad = toggle(stack(nav), top(nav) ?? first(stack(nav))!)
+"#;
+    let r = support::refused(&[("main.pr", bad_toggle_entry)], "main");
+    assert!(
+        !r.is_empty(),
+        "toggle on Entry list must be refused: {r:#?}"
+    );
+}
+
+#[test]
+fn wave_b1_tagged_enum_all_refusal_contracts() {
+    let base_panel = r#"enum Panel
+  closed
+  creating(draft: string)
+  searching(query: string)
+  running(label: string, seconds: number)
+"#;
+
+    // 1. Missing payload on bare & qualified payload constructor.
+    for (label, rhs) in [("bare", "creating"), ("qualified", "Panel.creating")] {
+        let src = format!("{base_panel}\ncomponent App\n  state panel: Panel = {rhs}\n");
+        let r = support::refused(&[("main.pr", src.as_str())], "main");
+        assert!(
+            r.iter().any(|e| e.id == "call.arguments"),
+            "missing payload ({label}) must refuse with call.arguments: {r:#?}"
+        );
+    }
+
+    // 2. Wrong payload type (`creating(42)`).
+    let wrong_ty = format!("{base_panel}\ncomponent App\n  state panel: Panel = creating(42)\n");
+    let r = support::refused(&[("main.pr", wrong_ty.as_str())], "main");
+    assert!(r.iter().any(|e| e.id == "type.mismatch"), "wrong payload type: {r:#?}");
+
+    // 3. Wrong payload arity (`searching("a", "b")`, `closed(1)`, `Panel.closed(1)`).
+    for rhs in ["searching(\"a\", \"b\")", "closed(1)", "Panel.closed(1)"] {
+        let src = format!("{base_panel}\ncomponent App\n  state panel: Panel = {rhs}\n");
+        let r = support::refused(&[("main.pr", src.as_str())], "main");
+        assert!(
+            r.iter().any(|e| e.id == "call.arguments"),
+            "wrong arity `{rhs}` must refuse with call.arguments: {r:#?}"
+        );
+    }
+
+    // 4. Declaration syntax/name refusals: empty parens `closed()`, 0 variants, duplicate variant,
+    //    duplicate field, component-local `enum`, reserved variant `none`, reserved field `case`.
+    let empty_parens = "enum Bad\n  closed()\ncomponent App\n";
+    assert!(support::refused(&[("main.pr", empty_parens)], "main").iter().any(|e| e.id == "syntax.expected"));
+
+    let zero_variants = "enum Empty\ncomponent App\n";
+    assert!(support::refused(&[("main.pr", zero_variants)], "main").iter().any(|e| e.id == "syntax.nothing_beneath"));
+
+    let dup_variant = "enum Dup\n  closed\n  closed\ncomponent App\n";
+    assert!(support::refused(&[("main.pr", dup_variant)], "main").iter().any(|e| e.id == "name.declared_twice"));
+
+    let dup_field = "enum DupF\n  creating(draft: string, draft: number)\ncomponent App\n";
+    assert!(support::refused(&[("main.pr", dup_field)], "main").iter().any(|e| e.id == "name.declared_twice"));
+
+    let local_enum = "component App\n  enum Local\n    a\n";
+    assert!(!support::refused(&[("main.pr", local_enum)], "main").is_empty());
+
+    let reserved_variant = "enum ResV\n  none\ncomponent App\n";
+    assert!(support::refused(&[("main.pr", reserved_variant)], "main").iter().any(|e| e.id == "name.reserved"));
+
+    let reserved_case_field = "enum ResF\n  open(case: string)\ncomponent App\n";
+    assert!(support::refused(&[("main.pr", reserved_case_field)], "main").iter().any(|e| e.id == "name.reserved"));
+
+    // 5. Bare payload case in match (`case creating => ...`) shows both `creating(draft)` and `creating(_)`.
+    let bare_match_case = format!(
+        "{base_panel}\ncomponent App\n  state panel: Panel = closed\n  derive s =\n    match panel\n      case closed => \"\"\n      case creating => \"\"\n      case searching(q) => q\n      case running(l, _) => l\n"
+    );
+    let r = support::refused(&[("main.pr", bare_match_case.as_str())], "main");
+    assert!(
+        r.iter().any(|e| e.message.contains("creating(draft)") && e.message.contains("creating(_)")),
+        "bare payload case must suggest both `creating(draft)` and `creating(_)`: {r:#?}"
+    );
+
+    // 6. Mismatched shared-arm binder names and types.
+    let mismatch_names = format!(
+        "{base_panel}\ncomponent App\n  state panel: Panel = closed\n  derive s = match panel {{ case searching(q), creating(d) => q, case closed => \"\", case running(l, _) => l }}\n"
+    );
+    let r = support::refused(&[("main.pr", mismatch_names.as_str())], "main");
+    assert!(!r.is_empty(), "mismatched shared-arm binder names must be refused");
+
+    let mismatch_types = format!(
+        "{base_panel}\ncomponent App\n  state panel: Panel = closed\n  derive s = match panel {{ case searching(x), running(_, x) => \"\", case closed => \"\", case creating(_) => \"\" }}\n"
+    );
+    let r = support::refused(&[("main.pr", mismatch_types.as_str())], "main");
+    assert!(
+        r.iter().any(|e| e.message.contains("shared `case` binding")),
+        "mismatched shared-arm binder types must be refused clearly: {r:#?}"
+    );
+
+    // 7. Top-level `case _` and `case else` on closed tagged enum list missing cases.
+    let wildcard_closed = format!(
+        "{base_panel}\ncomponent App\n  state panel: Panel = closed\n  derive s = match panel {{ case closed => \"a\", case _ => \"b\" }}\n"
+    );
+    let r = support::refused(&[("main.pr", wildcard_closed.as_str())], "main");
+    assert!(
+        r.iter().any(|e| e.message.contains("creating") && e.message.contains("searching") && e.message.contains("running")),
+        "top-level `case _` on closed tagged enum must list missing cases: {r:#?}"
+    );
+
+    // 8. Dot access `panel.draft` and `panel?.draft` names carrying variant(s) and suggests `if case` / `match`.
+    for expr in ["panel.draft", "panel?.draft"] {
+        let src = format!("{base_panel}\ncomponent App\n  state panel: Panel = closed\n  derive d = {expr}\n");
+        let r = support::refused(&[("main.pr", src.as_str())], "main");
+        assert!(
+            r.iter().any(|e| e.message.contains("creating") && e.message.contains("if case") && e.message.contains("match")),
+            "dot access `{expr}` must explain carrying variant and suggest `if case`/`match`: {r:#?}"
+        );
+    }
+
+    // 9. Duplicate case arm & cross-file missing case when new variant is added to imported enum.
+    let dup_case = format!(
+        "{base_panel}\ncomponent App\n  state panel: Panel = closed\n  derive s = match panel {{ case closed => \"a\", case closed => \"b\", case creating(d) => d, case searching(q) => q, case running(l, _) => l }}\n"
+    );
+    assert!(support::refused(&[("main.pr", dup_case.as_str())], "main").iter().any(|e| e.id == "match.duplicate_case"));
+
+    let imported_panel = "export enum Panel\n  closed\n  creating(draft: string)\n  extra_seventh\n";
+    let consumer = "use Panel from \"./panel\"\ncomponent App\n  state panel: Panel = closed\n  derive s = match panel { case closed => \"a\", case creating(d) => d }\n";
+    let r = support::refused(&[("panel.pr", imported_panel), ("main.pr", consumer)], "main");
+    assert!(
+        r.iter().any(|e| e.id == "match.not_exhaustive" && e.message.contains("extra_seventh")),
+        "missing newly added imported variant must refuse with match.not_exhaustive: {r:#?}"
+    );
+
+    // 10. `action.written_twice` across `match` / `if case` arms.
+    let written_twice = format!(
+        "{base_panel}\ncomponent App\n  state panel: Panel = closed\n  state count = 0\n  action bad\n    count = 1\n    if case creating(_) = panel\n      count = 2\n"
+    );
+    let r = support::refused(&[("main.pr", written_twice.as_str())], "main");
+    assert!(r.iter().any(|e| e.id == "action.written_twice"), "written twice across if case: {r:#?}");
+
+    // 11. Direct recursion (`type.recursive_enum`), mutual recursion (`shape S -> enum E -> shape S`),
+    //     and depth > MAX_VALUE_DEPTH.
+    let direct_rec = "enum Node\n  leaf\n  branch(child: Node)\ncomponent App\n";
+    let r = support::refused(&[("main.pr", direct_rec)], "main");
+    assert!(r.iter().any(|e| e.id == "type.recursive_enum"), "direct recursion: {r:#?}");
+
+    let mutual_rec = "shape Box\n  item: Node\nenum Node\n  leaf\n  wrap(box_val: Box)\ncomponent App\n";
+    let r = support::refused(&[("main.pr", mutual_rec)], "main");
+    assert!(
+        r.iter().any(|e| e.id == "type.recursive_enum" || e.id == "type.recursive_shape"),
+        "mutual Shape <-> Enum recursion must be refused: {r:#?}"
+    );
+
+    // 12. Retained `keep if case` with payload binder is refused; zero-binder & wildcard forms compile!
+    let keep_with_binder = format!(
+        "{base_panel}\nroutes nav\n  home \"/\"\ncomponent App\n  state panel: Panel = closed\n  view\n    for e in stack(nav) key=e.id\n      Screen(panel=panel)\ncomponent Screen\n  props\n    panel: Panel\n  view\n    column\n      keep if case creating(draft) = panel\n        text draft\n"
+    );
+    let r = support::refused(&[("main.pr", keep_with_binder.as_str())], "main");
+    assert!(
+        !r.is_empty() && r.iter().any(|e| e.message.contains("keep if")),
+        "keep if case with payload binder must be refused: {r:#?}"
+    );
+
+    // 13. Host-boundary refusal (`Handing::Sent` in send/source/resource/event and export operation
+    //     params/returns, both direct and nested inside shape/list/option/alias) + non-storable payloads.
+    let host_send = format!("{base_panel}\nsend server report(p: Panel)  needs server\ncomponent App\n");
+    assert!(!support::refused(&[("main.pr", host_send.as_str())], "main").is_empty());
+
+    let host_nested_shape = format!(
+        "{base_panel}\nshape Wrap\n  inner: option<Panel[]>\nsend server report(w: Wrap)  needs server\ncomponent App\n"
+    );
+    assert!(!support::refused(&[("main.pr", host_nested_shape.as_str())], "main").is_empty());
+
+    let host_resource = format!("{base_panel}\nresource cur: Panel  needs server\ncomponent App\n");
+    assert!(!support::refused(&[("main.pr", host_resource.as_str())], "main").is_empty());
+
+    let host_event = format!("{base_panel}\nevent client changed(p: Panel)\ncomponent App\n");
+    assert!(!support::refused(&[("main.pr", host_event.as_str())], "main").is_empty());
+
+    let host_op_param = format!(
+        "{base_panel}\nshape Out\n  ok: boolean\nexport operation bad_in(p: Panel): Out\n  Out(ok=p is closed)\ncomponent App\n"
+    );
+    assert!(!support::refused(&[("main.pr", host_op_param.as_str())], "main").is_empty());
+
+    let host_op_ret = format!(
+        "{base_panel}\nexport operation bad_out(): Panel\n  closed\ncomponent App\n"
+    );
+    assert!(!support::refused(&[("main.pr", host_op_ret.as_str())], "main").is_empty());
+
+    let non_storable_payload = "enum BadPay\n  cb(go: action)\ncomponent App\n";
+    assert!(!support::refused(&[("main.pr", non_storable_payload)], "main").is_empty());
+
+    // 14. Ordering operators refused; `panel is creating(d)` refused; nominal invariance across identical enums.
+    let ordering = format!("{base_panel}\ncomponent App\n  state a: Panel = closed\n  state b: Panel = closed\n  derive c = a < b\n");
+    assert!(!support::refused(&[("main.pr", ordering.as_str())], "main").is_empty());
+
+    let is_with_args = format!("{base_panel}\ncomponent App\n  state panel: Panel = closed\n  derive c = panel is creating(d)\n");
+    assert!(!support::refused(&[("main.pr", is_with_args.as_str())], "main").is_empty());
+
+    let nominal = r#"enum Left
+  closed
+  creating(draft: string)
+enum Right
+  closed
+  creating(draft: string)
+component App
+  state l: Left = Left.closed
+  state r: Right = l
+"#;
+    let r = support::refused(&[("main.pr", nominal)], "main");
+    assert!(r.iter().any(|e| e.id == "type.mismatch"), "nominally distinct enums must not assign: {r:#?}");
+}
+
+#[test]
+fn wave_b1_tagged_enum_all_five_match_sites_is_if_case_and_diff() {
+    use primer_compile::diff::diff_programs;
+
+    let panel_pr = r#"export enum Panel
+  closed
+  creating(draft: string)
+  searching(query: string)
+  running(label: string, seconds: number)
+"#;
+    let main_pr = r#"use Panel as Sheet from "./panel"
+
+type PanelAlias = Sheet
+
+send log_note(msg: string)  needs server
+
+routes nav
+  home "/"
+
+event client opened()
+
+shape OpOut
+  label: string
+
+// Site 5: `export operation` internal `let` + exhaustive match over tagged enum
+export operation summarize_flag(flag: boolean): OpOut
+  let p: PanelAlias = flag ? Sheet.creating("OpDraft") : closed
+  let label =
+    match p
+      case closed => "idle"
+      case creating(d) => d
+      case searching(q) => q
+      case running(l, _) => l
+  OpOut(label=label)
+
+fn describe(p: PanelAlias): string =
+  match p
+    case closed => "closed"
+    case creating(d), searching(d) => d
+    case running(l, _) => l
+
+component App
+  state panel: PanelAlias = Sheet.creating("Notes")  persist
+  state closed = "shadowed_state"
+  state is = true
+  state last = ""
+
+  // Site 1 (block expr) & Site 2 (inline braced expr) + `is` + `==`/`!=` + non-shadowing `closed`
+  derive is_open = not (panel is closed)
+  derive is_qual = panel is Sheet.creating
+  derive eq_test = panel == Sheet.creating("Notes") and panel != Sheet.closed
+  derive shadowed_val = closed
+  derive inline_desc = match panel { case searching(q), creating(q) => q, case closed => "", case running(l, _) => l }
+  derive block_desc =
+    match panel
+      case closed => "none"
+      case creating(d) => d
+      case searching(q) => q
+      case running(l, _) => l
+  derive fn_desc = describe(panel)
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  // Site 3: action step match + `if case` + `else if case` + server `send`
+  action step_panel
+    if case creating(draft) = panel
+      log_note(draft)
+      panel = searching(draft)
+    else if case searching(q) = panel
+      panel = running(q, 5)
+    else
+      panel = Sheet.closed
+    match panel
+      case closed
+        last = "closed"
+      case creating(d), searching(d)
+        last = d
+      case running(l, _)
+        last = l
+
+  view
+    for e in stack(nav) key=e.id
+      Screen(panel=panel, on_step=step_panel)
+
+component Screen
+  props
+    panel: PanelAlias
+    on_step: action
+  view
+    column
+      // Site 4: view match + `if case` + zero-binder / wildcard `keep if case`
+      if case creating(draft) = panel
+        text draft id="v_draft"
+      else if case searching(q) = panel
+        text q id="v_search"
+      else
+        text "other" id="v_other"
+      keep if case closed = panel
+        text "kept_closed" id="k_closed"
+      keep if case creating(_) = panel
+        text "kept_creating" id="k_creating"
+      match panel
+        case closed => text "Closed" id="m_closed"
+        case creating(d), searching(d) => text d id="m_text"
+        case running(l, _) => text l id="m_run"
+      button id="step" press=on_step
+        text "Step"
+"#;
+
+    let test_pr = r#"test "story state and saved tagged enum assertions"
+  event opened
+  expect state panel is creating
+  expect state panel is Sheet.creating
+  expect state panel == creating("Notes")
+  expect state panel == Sheet.creating("Notes")
+  expect saved panel is creating
+  expect saved panel == Sheet.creating("Notes")
+"#;
+    let files_before = [("panel.pr", panel_pr), ("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let checked_before = check(&files_before, "main")
+        .unwrap_or_else(|r| panic!("all 5 tagged enum match sites must compile:\n{r:#?}"));
+    // Also verify full plan emission, test emission, & loading succeed!
+    compile_with_server(&files_before, "main", &HEADER)
+        .unwrap_or_else(|r| panic!("all 5 tagged enum match sites must emit valid PRMP v43:\n{}", r.text(&files_before)));
+    primer_compile::emit_with_tests(&checked_before, &HEADER)
+        .unwrap_or_else(|r| panic!("story state/saved tagged enum assertions must emit tests:\n{r:#?}"));
+
+    // Semantic diff: renaming a match binder ONLY (`draft` -> `renamed_draft`, `q` -> `renamed_q`)
+    // MUST produce an empty SemanticDiff!
+    let main_renamed_binders = main_pr
+        .replace("if case creating(draft) = panel\n      log_note(draft)\n      panel = searching(draft)", "if case creating(renamed_draft) = panel\n      log_note(renamed_draft)\n      panel = searching(renamed_draft)");
+    assert_ne!(main_renamed_binders, main_pr);
+    let checked_binders = check(&[("panel.pr", panel_pr), ("main.pr", main_renamed_binders.as_str())], "main")
+        .expect("binder-renamed program must compile");
+    let diff_binders = diff_programs(&checked_before, &checked_binders);
+    assert!(
+        diff_binders.is_empty(),
+        "renaming an if-case payload binder must produce empty SemanticDiff, got:\n{diff_binders:#?}"
+    );
+
+    // Semantic diff: adding a new reachable server send inside a `case searching` arm MUST show up!
+    let main_new_send = main_pr.replace(
+        "else if case searching(q) = panel\n      panel = running(q, 5)",
+        "else if case searching(q) = panel\n      log_note(q)\n      panel = running(q, 5)",
+    );
+    let checked_new_send = check(&[("panel.pr", panel_pr), ("main.pr", main_new_send.as_str())], "main")
+        .expect("new-send program must compile");
+    let diff_send = diff_programs(&checked_before, &checked_new_send);
+    assert!(
+        !diff_send.is_empty(),
+        "adding a reachable send in `else if case searching(q)` must produce non-empty SemanticDiff"
+    );
+
+    // Semantic diff: changing a persisted enum's schema MUST show up in `schema.changed_persist`!
+    let panel_v2 = panel_pr.replace("searching(query: string)", "searching(query: string, limit: number)");
+    let main_v2 = main_pr
+        .replace("panel = searching(draft)", "panel = searching(draft, 10)")
+        .replace("case searching(q) => q", "case searching(q, _) => q")
+        .replace("case creating(d), searching(d) => d", "case creating(d), searching(d, _) => d")
+        .replace("case searching(q), creating(q) => q", "case searching(q, _), creating(q) => q")
+        .replace("else if case searching(q) = panel", "else if case searching(q, _) = panel")
+        .replace("case creating(d), searching(d)\n", "case creating(d), searching(d, _)\n")
+        .replace("case creating(d), searching(d) => text d", "case creating(d), searching(d, _) => text d");
+    let checked_v2 = check(&[("panel.pr", panel_v2.as_str()), ("main.pr", main_v2.as_str())], "main")
+        .expect("persisted enum v2 must compile");
+    let diff_schema = diff_programs(&checked_before, &checked_v2);
+    assert!(
+        !diff_schema.schema.changed_persist.is_empty(),
+        "changing a persisted tagged enum variant must appear in schema.changed_persist: {diff_schema:#?}"
+    );
 }

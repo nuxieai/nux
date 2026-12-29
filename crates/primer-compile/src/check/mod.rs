@@ -1117,6 +1117,7 @@ fn empty_starter_checked(
         enums: Vec::new(),
         sets: Vec::new(),
         shapes: Vec::new(),
+        tagged_enums: Vec::new(),
         resources: Vec::new(),
         externs: Vec::new(),
         sends: Vec::new(),
@@ -1141,6 +1142,7 @@ fn empty_starter_checked(
         previews: Vec::new(),
         people: Vec::new(),
         matched: Vec::new(),
+        matched_extract: Vec::new(),
         media_steps: Vec::new(),
         media_step_places: Vec::new(),
         used_media_steps: std::collections::BTreeSet::new(),
@@ -2108,6 +2110,7 @@ fn from_reader(file: usize, refused: syn::Refused) -> Raised {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Item {
     Shape(usize),
+    TaggedEnum(usize),
     TypeAlias(usize),
     Resource(usize),
     Extern(usize),
@@ -2132,6 +2135,7 @@ pub(super) enum Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     Shape,
+    TaggedEnum,
     TypeAlias,
     Resource,
     /// A send with an answer type, sent into a mutation.
@@ -2150,8 +2154,9 @@ enum Class {
 }
 
 /// Every class, each at its own position.
-const CLASSES: [Class; 12] = [
+const CLASSES: [Class; 13] = [
     Class::Shape,
+    Class::TaggedEnum,
     Class::TypeAlias,
     Class::Resource,
     Class::Extern,
@@ -2173,6 +2178,7 @@ fn declared_class(declaration: &syn::Declaration) -> Option<Class> {
     Some(match declaration {
         syn::Declaration::Component(_) => Class::Component,
         syn::Declaration::Shape(_) => Class::Shape,
+        syn::Declaration::Enum(_) => Class::TaggedEnum,
         syn::Declaration::TypeAlias(_) => Class::TypeAlias,
         syn::Declaration::Resource(_) => Class::Resource,
         syn::Declaration::Send(send) => send_class(send),
@@ -2206,6 +2212,7 @@ fn send_class(send: &syn::Send) -> Class {
 fn denotes_class(class: Class) -> &'static str {
     match class {
         Class::Shape => "a shape",
+        Class::TaggedEnum => "an enum",
         Class::TypeAlias => "a type",
         Class::Resource => "a resource",
         Class::Extern => "a send with an answer type",
@@ -2847,6 +2854,18 @@ struct TypeAliasInfo<'a> {
     state: AliasState,
 }
 
+pub(super) struct VariantInfo<'a> {
+    pub(super) syntax: &'a syn::EnumVariant,
+    pub(super) fields: Vec<out::FieldDecl>,
+}
+
+pub(super) struct TaggedEnumInfo<'a> {
+    pub(super) file: usize,
+    pub(super) syntax: &'a syn::EnumDecl,
+    pub(super) variants: Vec<VariantInfo<'a>>,
+    pub(super) by_name: HashMap<&'a str, usize>,
+}
+
 pub(crate) struct Checker<'a> {
     files: Vec<FileInfo<'a>>,
     enums: Vec<EnumInfo>,
@@ -2858,15 +2877,23 @@ pub(crate) struct Checker<'a> {
     /// ([`set_key`]): the sets that share it.
     set_of: HashMap<u64, Vec<usize>>,
     shapes: Vec<ShapeInfo<'a>>,
+    pub(super) tagged_enums: Vec<TaggedEnumInfo<'a>>,
     type_aliases: Vec<TypeAliasInfo<'a>>,
     /// Whether each shape holds an entry of the stack, in a field or in a
     /// shape a field holds, however deep; empty until the shapes are
     /// resolved ([`Self::shape_entries`]).
     shape_entries: Vec<bool>,
+    /// Whether each tagged enum holds an entry.
+    tagged_enum_entries: Vec<bool>,
+    /// Whether each shape directly or transitively holds a declared `enum Name`
+    /// (`Ty::TaggedEnum`), used to reject nested host-boundary escapes in v1.
+    pub(super) shape_tagged_enums: Vec<bool>,
     /// How deep each shape's deepest value is ([`types::depth`]); empty
     /// until the shapes are resolved ([`Self::shape_depths`]), and 1 for a
     /// shape refused for its depth, so what holds it is not refused again.
     shape_depths: Vec<u32>,
+    /// How deep each tagged enum's deepest value is ([`types::depth`]).
+    tagged_enum_depths: Vec<u32>,
     resources: Vec<ResourceInfo<'a>>,
     externs: Vec<ExternInfo<'a>>,
     sends: Vec<SendInfo<'a>>,
@@ -3255,6 +3282,8 @@ pub(crate) struct Checker<'a> {
     /// matched, for an id one of its cases gives, and none for the rest
     /// ([`out::Checked::matched`]).
     matched: Vec<Option<out::Expr>>,
+    matched_extract: Vec<Option<out::MatchedExtract>>,
+    next_matched_group: usize,
     /// The rules on shapes' fields, and which shapes `valid` and
     /// `problem` read ([`rules`]).
     rules: rules::Rules,
@@ -3432,7 +3461,7 @@ impl Allow {
     /// where an enum alias is valid); nothing inside a map's key where the
     /// key starts.
     fn takes(self, class: Class) -> bool {
-        !self.keyless && ((class == Class::Shape && !self.key) || class == Class::TypeAlias)
+        !self.keyless && (((class == Class::Shape || class == Class::TaggedEnum) && !self.key) || class == Class::TypeAlias)
     }
 
     /// Permissive top-level allow rules used while resolving a `type` alias
@@ -3526,9 +3555,13 @@ impl<'a> Checker<'a> {
             sets: Vec::new(),
             set_of: HashMap::new(),
             shapes: Vec::new(),
+            tagged_enums: Vec::new(),
             type_aliases: Vec::new(),
             shape_entries: Vec::new(),
+            tagged_enum_entries: Vec::new(),
+            shape_tagged_enums: Vec::new(),
             shape_depths: Vec::new(),
+            tagged_enum_depths: Vec::new(),
             resources: Vec::new(),
             externs: Vec::new(),
             sends: Vec::new(),
@@ -3675,6 +3708,8 @@ impl<'a> Checker<'a> {
             view_row_media: Vec::new(),
             view_row_sources: Vec::new(),
             matched: Vec::new(),
+            matched_extract: Vec::new(),
+            next_matched_group: 0,
             rules: rules::Rules::default(),
             responses: Vec::new(),
             assigned_names: HashMap::new(),
@@ -3710,6 +3745,7 @@ impl<'a> Checker<'a> {
         use crate::refs::SymbolId;
         match item {
             Item::Shape(id) => Some(SymbolId::Shape(ShapeId(id))),
+            Item::TaggedEnum(id) => Some(SymbolId::TaggedEnum(out::TaggedEnumId(id))),
             Item::TypeAlias(id) => Some(SymbolId::TypeAlias(id)),
             Item::Resource(id) => Some(SymbolId::HostResource(out::ResourceId(id))),
             Item::Extern(id) => Some(SymbolId::Extern(out::ExternId(id))),
@@ -3740,6 +3776,7 @@ impl<'a> Checker<'a> {
     fn item_declared_name(&self, item: Item) -> Option<&str> {
         match item {
             Item::Shape(id) => self.shapes.get(id).map(|s| s.syntax.name.text.as_str()),
+            Item::TaggedEnum(id) => self.tagged_enums.get(id).map(|e| e.syntax.name.text.as_str()),
             Item::TypeAlias(id) => self.type_aliases.get(id).map(|t| t.syntax.name.text.as_str()),
             Item::Resource(id) => self.resources.get(id).map(|r| r.syntax.name.text.as_str()),
             Item::Extern(id) => self.externs.get(id).map(|e| e.syntax.name.text.as_str()),
@@ -3833,6 +3870,28 @@ impl<'a> Checker<'a> {
         };
         let effective_kind = self.in_test_ref_kind.unwrap_or(kind);
         refs.record_ref(file, span, symbol, effective_kind, false, None, true);
+    }
+
+    #[inline(never)]
+    fn record_tagged_enum_qualifier(&mut self, cx: &Cx<'a>, span: Span, written: &str) {
+        if !self.collect_refs {
+            return;
+        }
+        let sym = match self.find(cx, written, Space::Type) {
+            Found::Item(Item::TaggedEnum(id)) => Some(crate::refs::SymbolId::TaggedEnum(out::TaggedEnumId(id))),
+            Found::Item(Item::TypeAlias(alias)) => Some(crate::refs::SymbolId::TypeAlias(alias)),
+            _ => None,
+        };
+        if let Some(sym) = sym {
+            self.record_ref_in_scope(
+                cx.file(),
+                cx.names(),
+                span,
+                sym,
+                crate::refs::RefKind::TypeRef,
+                Some(written),
+            );
+        }
     }
 
     fn collect_symbol_defs(&mut self) {
@@ -4012,6 +4071,40 @@ impl<'a> Checker<'a> {
                     file: FileId(shape.file),
                     name_span: field.name.span,
                     decl_span: field.span,
+                    is_library: lib,
+                    in_type_namespace: false,
+                    is_answered_send: false,
+                });
+            }
+        }
+
+        for (e_idx, decl) in self.meter.each(self.tagged_enums.iter().enumerate()) {
+            let tid = out::TaggedEnumId(e_idx);
+            let ename = decl.syntax.name.text.clone();
+            let lib = is_lib(&self.files, decl.file);
+            defs.push(SymbolDef {
+                id: SymbolId::TaggedEnum(tid),
+                kind: SymbolKind::TaggedEnum,
+                name: ename.clone(),
+                qualified_name: ename.clone(),
+                owner: None,
+                file: FileId(decl.file),
+                name_span: decl.syntax.name.span,
+                decl_span: decl.syntax.span,
+                is_library: lib,
+                in_type_namespace: true,
+                is_answered_send: false,
+            });
+            for (v_idx, variant) in self.meter.each(decl.syntax.variants.iter().enumerate()) {
+                defs.push(SymbolDef {
+                    id: SymbolId::EnumVariant { of: tid, index: v_idx },
+                    kind: SymbolKind::EnumVariant,
+                    name: variant.name.text.clone(),
+                    qualified_name: format!("{ename}.{}", variant.name.text),
+                    owner: Some(ename.clone()),
+                    file: FileId(decl.file),
+                    name_span: variant.name.span,
+                    decl_span: variant.span,
                     is_library: lib,
                     in_type_namespace: false,
                     is_answered_send: false,
@@ -4415,6 +4508,11 @@ impl<'a> Checker<'a> {
                         self.shapes.push(ShapeInfo { file, syntax: shape, label: None, fields: Vec::new(), defaults: Vec::new(), by_name: HashMap::new() });
                         (&shape.name, Item::Shape(id))
                     }
+                    syn::Declaration::Enum(decl) => {
+                        let id = self.tagged_enums.len();
+                        self.tagged_enums.push(TaggedEnumInfo { file, syntax: decl, variants: Vec::new(), by_name: HashMap::new() });
+                        (&decl.name, Item::TaggedEnum(id))
+                    }
                     syn::Declaration::TypeAlias(alias) => {
                         let id = self.type_aliases.len();
                         self.type_aliases.push(TypeAliasInfo { file, syntax: alias, state: AliasState::Pending });
@@ -4708,6 +4806,7 @@ impl<'a> Checker<'a> {
     fn class(&self, item: Item) -> Option<Class> {
         Some(match item {
             Item::Shape(_) => Class::Shape,
+            Item::TaggedEnum(_) => Class::TaggedEnum,
             Item::TypeAlias(_) => Class::TypeAlias,
             Item::Resource(_) => Class::Resource,
             Item::Extern(declared) if self.externs.get(declared).is_some_and(|info| info.source) => Class::Source,
@@ -5155,7 +5254,7 @@ impl<'a> Checker<'a> {
                     }
                     stack.extend(self.meter.each(&element.children));
                 }
-                syn::Node::If { then, otherwise, .. } => {
+                syn::Node::If { then, otherwise, .. } | syn::Node::IfCase { then, otherwise, .. } => {
                     stack.extend(self.meter.each(then));
                     if let Some(otherwise) = otherwise {
                         stack.extend(self.meter.each(&otherwise.nodes));
@@ -5703,6 +5802,7 @@ impl<'a> Checker<'a> {
             }
             self.shape_rules(shape);
         }
+        self.resolve_tagged_enums();
         self.judge_shapes();
         self.shape_loops();
         self.shape_entries();
@@ -6099,8 +6199,15 @@ impl<'a> Checker<'a> {
                         }
                     }
                     syn::ExprKind::Field { of, .. }
+                    | syn::ExprKind::Is { value: of, .. }
                     | syn::ExprKind::Not(of)
                     | syn::ExprKind::Negative(of) => work.push(Work::Expr(of)),
+                    syn::ExprKind::QualifiedCall { target, arguments, .. } => {
+                        for arg in self.meter.each(arguments) {
+                            work.push(Work::Expr(&arg.value));
+                        }
+                        work.push(Work::Expr(target));
+                    }
                     syn::ExprKind::Index { of, index, .. } => {
                         work.push(Work::Expr(index));
                         work.push(Work::Expr(of));
@@ -6121,12 +6228,14 @@ impl<'a> Checker<'a> {
                     }
                     syn::ExprKind::Match { value, cases, .. } => {
                         for case in self.meter.each(cases.iter().rev()) {
-                            if let syn::Pattern::Some(bind) = &case.pattern {
+                            let mut bound_names: Vec<&'a str> = Vec::new();
+                            collect_pattern_binders(self.meter, &case.pattern, &mut bound_names);
+                            for _ in self.meter.each(0..bound_names.len()) {
                                 work.push(Work::PopShadow);
-                                work.push(Work::Expr(&case.value));
-                                work.push(Work::PushShadow(bind.text.as_str()));
-                            } else {
-                                work.push(Work::Expr(&case.value));
+                            }
+                            work.push(Work::Expr(&case.value));
+                            for name in self.meter.each(bound_names.into_iter().rev()) {
+                                work.push(Work::PushShadow(name));
                             }
                         }
                         work.push(Work::Expr(value));
@@ -6246,11 +6355,13 @@ impl<'a> Checker<'a> {
             Negative { ty: Ty },
             As { ty: Ty },
             Given { ty: Ty, equal: bool },
+            IsVariant { ty: Ty, of: out::TaggedEnumId, variant: usize },
             Binary { ty: Ty, operator: syn::Operator },
             If { ty: Ty },
-            Match { ty: Ty, cases: Vec<(out::Pattern, Option<usize>)> },
+            Match { ty: Ty, cases: Vec<(out::Pattern, Option<usize>, Vec<(usize, Ty)>)> },
             FnCall { ty: Ty, function: out::FunctionId, tos: Vec<out::To> },
             ShapeCall { ty: Ty, shape: out::ShapeId, has_spread: bool, fields: Vec<Option<(out::ShapeId, usize, String)>> },
+            TaggedVariantCall { ty: Ty, of: out::TaggedEnumId, variant: usize, len: usize },
             Valid { ty: Ty, shape: out::ShapeId },
             Problem { ty: Ty, shape: out::ShapeId, field: usize },
             Since { ty: Ty },
@@ -6270,6 +6381,8 @@ impl<'a> Checker<'a> {
             BuiltinCount { ty: Ty, item_id: usize },
             BuiltinContains { ty: Ty },
             BuiltinRemove { ty: Ty },
+            BuiltinAppend { ty: Ty },
+            BuiltinToggle { ty: Ty },
             RouterPath { ty: Ty, route: usize, len: usize },
             RouterChange { ty: Ty, change: out::Change, has_place: bool },
             RouterTop { ty: Ty },
@@ -6393,6 +6506,10 @@ impl<'a> Checker<'a> {
                             work.push(Step::Given { ty, equal: *equal });
                             work.push(Step::Visit(value));
                         }
+                        out::ExprKind::IsVariant { value, of, variant } => {
+                            work.push(Step::IsVariant { ty, of: *of, variant: *variant });
+                            work.push(Step::Visit(value));
+                        }
                         out::ExprKind::Binary { operator, left, right } => {
                             work.push(Step::Binary { ty, operator: *operator });
                             work.push(Step::Visit(right));
@@ -6406,11 +6523,16 @@ impl<'a> Checker<'a> {
                         }
                         out::ExprKind::Match { value, cases } => {
                             let mut case_meta = Vec::new();
-                            let mut binders: Vec<Option<(usize, usize)>> = Vec::new();
+                            let mut binders: Vec<Vec<(usize, usize)>> = Vec::new();
                             for case in self.meter.each(cases) {
                                 match &case.pattern {
                                     out::Pattern::Enum { values, .. } => {
                                         if !self.meter.charge(values.len().max(1)) {
+                                            return None;
+                                        }
+                                    }
+                                    out::Pattern::TaggedVariant { alts, .. } => {
+                                        if !self.meter.charge(alts.len().max(1)) {
                                             return None;
                                         }
                                     }
@@ -6428,25 +6550,32 @@ impl<'a> Checker<'a> {
                                     }
                                     out::Pattern::None | out::Pattern::NotGiven | out::Pattern::Else => {}
                                 }
-                                let new_bind = case.declares.map(|old_id| {
-                                    let new_id = self.matched.len();
-                                    self.matched.push(None);
-                                    (old_id, new_id)
+                                let mut arm_remaps = Vec::new();
+                                let new_declares = case.declares.map(|old_id| {
+                                    let new_id = self.alloc_matched(None, None);
+                                    arm_remaps.push((old_id, new_id));
+                                    new_id
                                 });
-                                case_meta.push((case.pattern.clone(), new_bind.map(|(_, id)| id)));
-                                binders.push(new_bind);
+                                let mut new_bindings = Vec::new();
+                                for (old_id, bind_ty) in self.meter.each(&case.bindings) {
+                                    let new_id = self.alloc_matched(None, None);
+                                    arm_remaps.push((*old_id, new_id));
+                                    new_bindings.push((new_id, bind_ty.clone()));
+                                }
+                                case_meta.push((case.pattern.clone(), new_declares, new_bindings));
+                                binders.push(arm_remaps);
                             }
                             if self.meter.out() {
                                 return None;
                             }
                             work.push(Step::Match { ty, cases: case_meta });
-                            for (case, bind) in self.meter.each(cases.iter().zip(binders).rev()) {
-                                if let Some((old_id, new_id)) = bind {
+                            for (case, arm_remaps) in self.meter.each(cases.iter().zip(binders).rev()) {
+                                for _ in self.meter.each(0..arm_remaps.len()) {
                                     work.push(Step::PopBinder);
-                                    work.push(Step::Visit(&case.value));
+                                }
+                                work.push(Step::Visit(&case.value));
+                                for (old_id, new_id) in self.meter.each(arm_remaps.into_iter().rev()) {
                                     work.push(Step::PushBinder { old_id, new_id });
-                                } else {
-                                    work.push(Step::Visit(&case.value));
                                 }
                             }
                             work.push(Step::Visit(value));
@@ -6489,6 +6618,12 @@ impl<'a> Checker<'a> {
                                 }
                                 if let Some(base) = spread.as_deref() {
                                     work.push(Step::Visit(base));
+                                }
+                            }
+                            out::Call::TaggedVariant { of, variant, arguments } => {
+                                work.push(Step::TaggedVariantCall { ty, of: *of, variant: *variant, len: arguments.len() });
+                                for arg in self.meter.each(arguments.iter().rev()) {
+                                    work.push(Step::Visit(arg));
                                 }
                             }
                             out::Call::Valid { shape, of } => {
@@ -6608,6 +6743,16 @@ impl<'a> Checker<'a> {
                                 work.push(Step::Visit(value));
                                 work.push(Step::Visit(list));
                             }
+                            out::Call::BuiltinAppend { list, value } => {
+                                work.push(Step::BuiltinAppend { ty });
+                                work.push(Step::Visit(value));
+                                work.push(Step::Visit(list));
+                            }
+                            out::Call::BuiltinToggle { list, value } => {
+                                work.push(Step::BuiltinToggle { ty });
+                                work.push(Step::Visit(value));
+                                work.push(Step::Visit(list));
+                            }
                             out::Call::Router(out::RouterCall::Path { route, values }) => {
                                 work.push(Step::RouterPath { ty, route: *route, len: values.len() });
                                 for v in self.meter.each(values.iter().rev()) {
@@ -6688,6 +6833,10 @@ impl<'a> Checker<'a> {
                     let value = Box::new(vals.pop()?);
                     vals.push(out::Expr { span, ty, kind: out::ExprKind::Given { value, equal } });
                 }
+                Step::IsVariant { ty, of, variant } => {
+                    let value = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::IsVariant { value, of, variant } });
+                }
                 Step::Binary { ty, operator } => {
                     let right = Box::new(vals.pop()?);
                     let left = Box::new(vals.pop()?);
@@ -6704,8 +6853,8 @@ impl<'a> Checker<'a> {
                     let case_vals: Vec<out::Expr> = vals.drain(start..).collect(); // unmetered: drained slice bounded by cases.len() already charged on Visit
                     let subject = Box::new(vals.pop()?);
                     let mut out_cases = Vec::new();
-                    for ((pattern, declares), value) in self.meter.each(cases.into_iter().zip(case_vals)) {
-                        out_cases.push(out::Case { span, pattern, value, declares });
+                    for ((pattern, declares, bindings), value) in self.meter.each(cases.into_iter().zip(case_vals)) {
+                        out_cases.push(out::Case { span, pattern, value, declares, bindings });
                     }
                     vals.push(out::Expr { span, ty, kind: out::ExprKind::Match { value: subject, cases: out_cases } });
                 }
@@ -6732,6 +6881,11 @@ impl<'a> Checker<'a> {
                     drop(exp_iter);
                     let spread = if has_spread { Some(Box::new(vals.pop()?)) } else { None };
                     vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Shape { shape, spread, fields: out_fields }) });
+                }
+                Step::TaggedVariantCall { ty, of, variant, len } => {
+                    let start = vals.len().checked_sub(len)?;
+                    let arguments: Vec<out::Expr> = vals.drain(start..).collect(); // unmetered: drained slice bounded by len already charged on Visit
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::TaggedVariant { of, variant, arguments }) });
                 }
                 Step::Valid { ty, shape } => {
                     let of = Box::new(vals.pop()?);
@@ -6817,6 +6971,16 @@ impl<'a> Checker<'a> {
                     let value = Box::new(vals.pop()?);
                     let list = Box::new(vals.pop()?);
                     vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinRemove { list, value }) });
+                }
+                Step::BuiltinAppend { ty } => {
+                    let value = Box::new(vals.pop()?);
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinAppend { list, value }) });
+                }
+                Step::BuiltinToggle { ty } => {
+                    let value = Box::new(vals.pop()?);
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinToggle { list, value }) });
                 }
                 Step::RouterPath { ty, route, len } => {
                     let start = vals.len().checked_sub(len)?;
@@ -7737,6 +7901,7 @@ impl<'a> Checker<'a> {
             | out::ExprKind::Unwrap(of)
             | out::ExprKind::Not(of)
             | out::ExprKind::Negative(of)
+            | out::ExprKind::IsVariant { value: of, .. }
             | out::ExprKind::As(of)
             | out::ExprKind::Given { value: of, .. } => {
                 self.reads_device(component, of, walk)
@@ -7756,6 +7921,7 @@ impl<'a> Checker<'a> {
                     spread.as_deref().into_iter().chain(self.meter.each(fields.iter()).filter_map(out::ShapeField::explicit)),
                     walk,
                 ),
+                out::Call::TaggedVariant { arguments, .. } => self.any_reads_device(component, self.meter.each(arguments.iter()), walk),
                 out::Call::Valid { of, .. }
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
@@ -7776,7 +7942,10 @@ impl<'a> Checker<'a> {
                 | out::Call::BuiltinCount { list, body, .. } => {
                     self.reads_device(component, list, walk) || self.reads_device(component, body, walk)
                 }
-                out::Call::BuiltinContains { list, value } | out::Call::BuiltinRemove { list, value } => {
+                out::Call::BuiltinContains { list, value }
+                | out::Call::BuiltinRemove { list, value }
+                | out::Call::BuiltinAppend { list, value }
+                | out::Call::BuiltinToggle { list, value } => {
                     self.reads_device(component, list, walk) || self.reads_device(component, value, walk)
                 }
                 out::Call::Function { function, arguments } => {
@@ -7894,6 +8063,31 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Allocates a new `Read::Matched(id)` slot along with its optional
+    /// hoisted subject expression and optional tagged-enum extraction metadata.
+    pub(super) fn alloc_matched(
+        &mut self,
+        subject: Option<out::Expr>,
+        extract: Option<out::MatchedExtract>,
+    ) -> usize {
+        let id = self.matched.len();
+        self.matched.push(subject);
+        if self.matched_extract.len() < id {
+            self.meter.charge(id.saturating_sub(self.matched_extract.len()));
+            self.matched_extract.resize(id, None);
+        }
+        self.matched_extract.push(extract);
+        id
+    }
+
+    /// Allocates a fresh shared `subject_group` id for hoisting a single
+    /// view `match` / `if case` subject across multiple payload binders.
+    pub(super) fn alloc_matched_group(&mut self) -> usize {
+        let group = self.next_matched_group;
+        self.next_matched_group = self.next_matched_group.saturating_add(1);
+        group
+    }
+
     /// Lends `matched`, what a walk found in the value a `match` written
     /// in a value matched, to the name each of its `cases` gives: a read
     /// of that name in the case reads it ([`Self::walked_matched`]). Lent
@@ -7902,6 +8096,9 @@ impl<'a> Checker<'a> {
     fn lend_matched<V: Settles>(&self, cases: &[out::Case], matched: &V, walk: &mut Prepared<V>) {
         for case in self.meter.each(cases.iter()) {
             if let Some(id) = case.declares {
+                walk.known.insert(Walked::Matched(id), matched.clone());
+            }
+            for &(id, _) in self.meter.each(&case.bindings) {
                 walk.known.insert(Walked::Matched(id), matched.clone());
             }
         }
@@ -7917,7 +8114,10 @@ impl<'a> Checker<'a> {
         self.meter.each(cases.iter()).any(|case| match &case.pattern {
             out::Pattern::None | out::Pattern::NotGiven => false,
             out::Pattern::Else => case.declares.is_none_or(|id| !self.reads_case_name(&case.value, id)),
-            out::Pattern::Enum { .. } | out::Pattern::Text(_) | out::Pattern::Number(_) => true,
+            out::Pattern::Enum { .. }
+            | out::Pattern::TaggedVariant { .. }
+            | out::Pattern::Text(_)
+            | out::Pattern::Number(_) => true,
         })
     }
 
@@ -8081,7 +8281,7 @@ impl<'a> Checker<'a> {
                 | out::Read::Let(_) => V::of(false),
                 out::Read::Matched(id) => self.walked_matched(*id, walk),
             },
-            out::ExprKind::Field { of, .. } | out::ExprKind::Unwrap(of) | out::ExprKind::Not(of) | out::ExprKind::Negative(of) | out::ExprKind::As(of) => {
+            out::ExprKind::Field { of, .. } | out::ExprKind::Unwrap(of) | out::ExprKind::Not(of) | out::ExprKind::Negative(of) | out::ExprKind::IsVariant { value: of, .. } | out::ExprKind::As(of) => {
                 self.outside_read(component, of, walk)
             }
             out::ExprKind::Index { of: first, index: second } | out::ExprKind::Binary { left: first, right: second, .. } => {
@@ -8109,6 +8309,7 @@ impl<'a> Checker<'a> {
                     let mut exprs = spread.as_deref().into_iter().chain(self.meter.each(fields.iter()).filter_map(out::ShapeField::explicit));
                     any(self, &mut exprs, walk)
                 }
+                out::Call::TaggedVariant { arguments, .. } => any(self, &mut self.meter.each(arguments.iter()), walk),
                 out::Call::Function { function, arguments } => {
                     let body = Self::walked(Walked::Function(function.0), walk);
                     if body.found() {
@@ -8140,7 +8341,10 @@ impl<'a> Checker<'a> {
                     let first = self.outside_read(component, list, walk);
                     if first.found() { first } else { self.outside_read(component, body, walk) }
                 }
-                out::Call::BuiltinContains { list, value } | out::Call::BuiltinRemove { list, value } => {
+                out::Call::BuiltinContains { list, value }
+                | out::Call::BuiltinRemove { list, value }
+                | out::Call::BuiltinAppend { list, value }
+                | out::Call::BuiltinToggle { list, value } => {
                     let first = self.outside_read(component, list, walk);
                     if first.found() { first } else { self.outside_read(component, value, walk) }
                 }
@@ -8292,7 +8496,7 @@ impl<'a> Checker<'a> {
             out::ExprKind::Index { of, index } => {
                 through(self.phone_read(component, of, walk)).or_else(|| self.phone_read(component, index, walk))
             }
-            out::ExprKind::Not(of) | out::ExprKind::Negative(of) | out::ExprKind::As(of) | out::ExprKind::Given { value: of, .. } => {
+            out::ExprKind::Not(of) | out::ExprKind::Negative(of) | out::ExprKind::IsVariant { value: of, .. } | out::ExprKind::As(of) | out::ExprKind::Given { value: of, .. } => {
                 self.phone_read(component, of, walk)
             }
             out::ExprKind::Binary { left, right, .. } => self.first_phone_read(component, [left.as_ref(), right.as_ref()], walk),
@@ -8309,6 +8513,7 @@ impl<'a> Checker<'a> {
                     spread.as_deref().into_iter().chain(self.meter.each(fields.iter()).filter_map(out::ShapeField::explicit)),
                     walk,
                 ),
+                out::Call::TaggedVariant { arguments, .. } => self.first_phone_read(component, self.meter.each(arguments.iter()), walk),
                 out::Call::Function { function, arguments } => {
                     let body = through(Self::walked(Walked::Function(function.0), walk));
                     body.or_else(|| self.first_phone_read(component, self.meter.each(arguments.iter()).map(|argument| &argument.value), walk))
@@ -8334,7 +8539,10 @@ impl<'a> Checker<'a> {
                 | out::Call::BuiltinCount { list, body, .. } => {
                     self.phone_read(component, list, walk).or_else(|| self.phone_read(component, body, walk))
                 }
-                out::Call::BuiltinContains { list, value } | out::Call::BuiltinRemove { list, value } => {
+                out::Call::BuiltinContains { list, value }
+                | out::Call::BuiltinRemove { list, value }
+                | out::Call::BuiltinAppend { list, value }
+                | out::Call::BuiltinToggle { list, value } => {
                     self.phone_read(component, list, walk).or_else(|| self.phone_read(component, value, walk))
                 }
                 out::Call::Pending(_)
@@ -9000,6 +9208,16 @@ impl<'a> Checker<'a> {
                         );
                         Some(Ty::Shape(ShapeId(shape)))
                     }
+                    Found::Item(Item::TaggedEnum(decl)) => {
+                        self.record_ref(
+                            file,
+                            ty.span,
+                            crate::refs::SymbolId::TaggedEnum(out::TaggedEnumId(decl)),
+                            crate::refs::RefKind::TypeRef,
+                            Some(name),
+                        );
+                        Some(Ty::TaggedEnum(out::TaggedEnumId(decl)))
+                    }
                     Found::Item(Item::TypeAlias(alias)) => {
                         self.record_ref(
                             file,
@@ -9210,6 +9428,13 @@ impl<'a> Checker<'a> {
                 }
                 true
             }
+            Ty::TaggedEnum(decl) => {
+                if let near::Verdict::Refused(said) = self.type_verdict(mark, Found::Item(Item::TaggedEnum(decl.0)), allow) {
+                    self.refuse(file, said.at, said.kind, said.message, said.fix);
+                    return false;
+                }
+                true
+            }
             Ty::List(inner) => self.validate_alias_ty(file, mark, inner, allow.held(false)),
             Ty::Optional(inner) => self.validate_alias_ty(file, mark, inner, allow.held(true)),
             Ty::Map { value, .. } => self.validate_alias_ty(file, mark, value, allow.within()),
@@ -9272,14 +9497,45 @@ impl<'a> Checker<'a> {
     /// all (an enum alone at a map's key) is [`Allow::takes`], which the
     /// names [`Self::type_names`] hands are walked by.
     fn type_verdict(&self, at: Span, found: Found, allow: Allow) -> near::Verdict {
-        let Found::Item(Item::Shape(shape)) = found else { return near::Verdict::Takes };
-        let why = match allow.handing {
-            Handing::Whole | Handing::Inside => None,
-            Handing::Held => Some(Handed::Held),
-            Handing::Sent => Some(Handed::Host),
-        };
-        match why {
-            Some(why) if self.shape_entries.get(shape).copied().unwrap_or(false) => near::Verdict::Refused(self.handed_said(at, false, why)),
+        match found {
+            Found::Item(Item::TaggedEnum(decl)) => {
+                if allow.handing == Handing::Sent {
+                    let name = self.tagged_enums.get(decl).map_or("enum", |info| info.syntax.name.text.as_str());
+                    let message = format!(
+                        "`{name}` is a named `{}`, which cannot cross a host boundary (`{}`, `{}`, `{}`, `{}`) yet; use a plain `enum<\"…\">` or a `shape` on host boundaries",
+                        words::ENUM,
+                        words::SEND,
+                        words::SOURCE,
+                        words::RESOURCE,
+                        words::EVENT,
+                    );
+                    return near::Verdict::Refused(near::Said { at, kind: ids::TYPE_MISMATCH, message, fix: ids::TYPE_MISMATCH.remedy() });
+                }
+                near::Verdict::Takes
+            }
+            Found::Item(Item::Shape(shape)) => {
+                if allow.handing == Handing::Sent && self.shape_tagged_enums.get(shape).copied().unwrap_or(false) {
+                    let name = self.shapes.get(shape).map_or("shape", |info| info.syntax.name.text.as_str());
+                    let message = format!(
+                        "`{name}` holds a named `{}`, which cannot cross a host boundary (`{}`, `{}`, `{}`, `{}`) yet; use a plain `enum<\"…\">` or a `shape` without named enums on host boundaries",
+                        words::ENUM,
+                        words::SEND,
+                        words::SOURCE,
+                        words::RESOURCE,
+                        words::EVENT,
+                    );
+                    return near::Verdict::Refused(near::Said { at, kind: ids::TYPE_MISMATCH, message, fix: ids::TYPE_MISMATCH.remedy() });
+                }
+                let why = match allow.handing {
+                    Handing::Whole | Handing::Inside => None,
+                    Handing::Held => Some(Handed::Held),
+                    Handing::Sent => Some(Handed::Host),
+                };
+                match why {
+                    Some(why) if self.shape_entries.get(shape).copied().unwrap_or(false) => near::Verdict::Refused(self.handed_said(at, false, why)),
+                    _ => near::Verdict::Takes,
+                }
+            }
             _ => near::Verdict::Takes,
         }
     }
@@ -9322,7 +9578,7 @@ impl<'a> Checker<'a> {
     /// deeper value holds none deeper than the machine holds, so no value
     /// of it trips the machine's own bound.
     pub(super) fn too_deep(&self, ty: &Ty) -> Option<String> {
-        let levels = depth(ty, &self.shape_depths);
+        let levels = depth(ty, &self.shape_depths, &self.tagged_enum_depths);
         if levels <= MAX_VALUE_DEPTH {
             return None;
         }
@@ -9335,137 +9591,319 @@ impl<'a> Checker<'a> {
         Some(message)
     }
 
-    /// How deep each shape's deepest value is ([`Self::shape_depths`]),
-    /// each worked out after every shape its fields hold, and
-    /// `limit.type_nesting` where one is too deep: at a field whose own
-    /// type is, or else at the shape's name. A shape refused, and every
-    /// shape that holds one, counts as 1 from then on, so neither it nor a
-    /// type that holds it is refused for it again. A shape that holds
-    /// itself was refused first, and the field that closes the loop counts
-    /// its shape as 1.
-    fn shape_depths(&mut self) {
-        let count = self.shapes.len();
-        self.meter.charge(count);
-        self.shape_depths = vec![1; count]; // unmetered: charged above, a slot for each shape
-        let edges: Vec<Vec<Edge>> = self
-            .meter
-            .each(self.shapes.iter())
-            .map(|shape| {
-                let mut edges = Vec::new();
-                for field in self.meter.each(&shape.fields) {
-                    shapes_in(&field.ty, field.span, &mut edges);
+    /// Resolves variants and payload fields of every declared `enum Name`.
+    #[inline(never)]
+    fn resolve_tagged_enums(&mut self) {
+        let count = self.tagged_enums.len();
+        for decl_idx in self.meter.each(0..count) {
+            let Some((file, syntax)) = self.tagged_enums.get(decl_idx).map(|info| (info.file, info.syntax)) else { continue };
+            let enum_name = syntax.name.text.as_str();
+            let mut variants = Vec::new();
+            let mut by_name: HashMap<&'a str, usize> = HashMap::new();
+            let mut first_variant: HashMap<&'a str, Span> = HashMap::new();
+            for variant in self.meter.each(&syntax.variants) {
+                let vname = variant.name.text.as_str();
+                if vname == "_" {
+                    self.refuse(file, variant.name.span, ids::NAME_RESERVED, format!("`{vname}` is a word of the language."), ids::NAME_RESERVED.remedy());
+                } else {
+                    self.not_reserved(file, &variant.name, Declares::Value);
                 }
-                edges
-            })
-            .collect();
-        // Whether each shape was refused for its depth, or holds one that
-        // was: such a shape counts as 1 and is not refused again.
-        let mut refused_within = vec![false; count]; // unmetered: charged above, a slot for each shape
-        for shape in self.meter.each(graph::walk(&edges, self.meter).order) {
-            let holds_refused = edges.get(shape).is_some_and(|out| out.iter().any(|edge| refused_within.get(edge.to) == Some(&true))); // unmetered: its edges, charged as they were found
+                if let Some(&prev) = first_variant.get(vname) {
+                    let message = format!("`{vname}` is declared twice in `{enum_name}`");
+                    let also = vec![Seen { file, at: prev, note: format!("`{vname}` is declared here first") }];
+                    self.raise(Raised { also, ..Raised::new(file, variant.name.span, ids::NAME_DECLARED_TWICE, message, ids::NAME_DECLARED_TWICE.remedy()) });
+                    continue;
+                }
+                first_variant.insert(vname, variant.name.span);
+                let mut fields = Vec::new();
+                let mut first_field: HashMap<&'a str, Span> = HashMap::new();
+                for field in self.meter.each(&variant.fields) {
+                    let fname = field.name.text.as_str();
+                    if fname == words::CASE || fname == "_" {
+                        self.refuse(
+                            file,
+                            field.name.span,
+                            ids::NAME_RESERVED,
+                            format!("`{fname}` cannot be used as an enum payload field name."),
+                            ids::NAME_RESERVED.remedy(),
+                        );
+                    }
+                    if let Some(&prev) = first_field.get(fname) {
+                        let message = format!("`{fname}` is declared twice in `{enum_name}.{vname}`");
+                        let also = vec![Seen { file, at: prev, note: format!("`{fname}` is declared here first") }];
+                        self.raise(Raised { also, ..Raised::new(file, field.name.span, ids::NAME_DECLARED_TWICE, message, ids::NAME_DECLARED_TWICE.remedy()) });
+                        continue;
+                    }
+                    first_field.insert(fname, field.name.span);
+                    let mut ty = self.declared_top(Site::File(file), &field.is, TypeAt::Field).unwrap_or_else(poison);
+                    if holds_entry(&ty) {
+                        self.handed_refused(file, field.is.span, false, Handed::Held);
+                        ty = poison();
+                    }
+                    fields.push(out::FieldDecl {
+                        span: field.span,
+                        name: field.name.clone(),
+                        ty,
+                        label: None,
+                        rules: Vec::new(),
+                    });
+                }
+                let vid = variants.len();
+                by_name.insert(vname, vid);
+                variants.push(VariantInfo { syntax: variant, fields });
+            }
+            if let Some(info) = self.tagged_enums.get_mut(decl_idx) {
+                info.variants = variants;
+                info.by_name = by_name;
+            }
+        }
+    }
+
+    /// How deep each shape's and tagged enum's deepest value is, computed over
+    /// the unified nominal graph `Shape ∪ TaggedEnum`.
+    fn shape_depths(&mut self) {
+        let shape_count = self.shapes.len();
+        let enum_count = self.tagged_enums.len();
+        let total = shape_count.saturating_add(enum_count);
+        self.meter.charge(total);
+        self.shape_depths = vec![1; shape_count]; // unmetered: charged above, a slot for each shape
+        self.tagged_enum_depths = vec![primer_plan::Measure::holding([primer_plan::Measure::LEAF]).depth; enum_count]; // unmetered: charged above, a slot for each tagged enum
+        let mut edges: Vec<Vec<Edge>> = Vec::with_capacity(total);
+        for shape in self.meter.each(&self.shapes) {
+            let mut out = Vec::new();
+            for field in self.meter.each(&shape.fields) {
+                nominal_types_in(&field.ty, field.span, shape_count, &mut out);
+            }
+            edges.push(out);
+        }
+        for decl in self.meter.each(&self.tagged_enums) {
+            let mut out = Vec::new();
+            for variant in self.meter.each(&decl.variants) {
+                for field in self.meter.each(&variant.fields) {
+                    nominal_types_in(&field.ty, field.span, shape_count, &mut out);
+                }
+            }
+            edges.push(out);
+        }
+        let mut refused_within = vec![false; total]; // unmetered: charged above, a slot for each nominal type
+        for node in self.meter.each(graph::walk(&edges, self.meter).order) {
+            let holds_refused = edges.get(node).is_some_and(|out| out.iter().any(|edge| refused_within.get(edge.to) == Some(&true))); // unmetered: its edges, charged as they were found
             if holds_refused {
-                if let Some(slot) = refused_within.get_mut(shape) {
+                if let Some(slot) = refused_within.get_mut(node) {
                     *slot = true;
                 }
                 continue;
             }
-            let Some(info) = self.shapes.get(shape) else { continue };
-            let file = info.file;
-            let mut fields: Vec<primer_plan::Measure> = Vec::new();
-            let mut refused: Option<(Span, String)> = None;
-            for (field, syntax) in self.meter.each(info.fields.iter().zip(&info.syntax.fields)) {
-                if refused.is_none() {
-                    refused = self.too_deep(&field.ty).map(|message| (syntax.is.span, message));
+            if node < shape_count {
+                let Some(info) = self.shapes.get(node) else { continue };
+                let file = info.file;
+                let mut fields: Vec<primer_plan::Measure> = Vec::new();
+                let mut refused: Option<(Span, String)> = None;
+                for (field, syntax) in self.meter.each(info.fields.iter().zip(&info.syntax.fields)) {
+                    if refused.is_none() {
+                        refused = self.too_deep(&field.ty).map(|message| (syntax.is.span, message));
+                    }
+                    fields.push(primer_plan::Measure { size: 1, depth: depth(&field.ty, &self.shape_depths, &self.tagged_enum_depths) });
                 }
-                fields.push(primer_plan::Measure { size: 1, depth: depth(&field.ty, &self.shape_depths) });
+                let name = info.syntax.name.span;
+                if let Some(slot) = self.shape_depths.get_mut(node) {
+                    *slot = primer_plan::Measure::holding(fields).depth;
+                }
+                let refused = refused.or_else(|| self.too_deep(&Ty::Shape(ShapeId(node))).map(|message| (name, message)));
+                let Some((at, message)) = refused else { continue };
+                if let Some(slot) = self.shape_depths.get_mut(node) {
+                    *slot = 1;
+                }
+                if let Some(slot) = refused_within.get_mut(node) {
+                    *slot = true;
+                }
+                self.refuse(file, at, ids::LIMIT_TYPE_NESTING, message, ids::LIMIT_TYPE_NESTING.remedy());
+            } else {
+                let enum_idx = node.saturating_sub(shape_count);
+                let Some(info) = self.tagged_enums.get(enum_idx) else { continue };
+                let file = info.file;
+                let name = info.syntax.name.span;
+                let mut max_depth = primer_plan::Measure::holding([primer_plan::Measure::LEAF]).depth;
+                let mut refused: Option<(Span, String)> = None;
+                for variant in self.meter.each(&info.variants) {
+                    let mut parts = vec![primer_plan::Measure::LEAF];
+                    for (field, syntax) in self.meter.each(variant.fields.iter().zip(&variant.syntax.fields)) {
+                        if refused.is_none() {
+                            refused = self.too_deep(&field.ty).map(|message| (syntax.is.span, message));
+                        }
+                        parts.push(primer_plan::Measure { size: 1, depth: depth(&field.ty, &self.shape_depths, &self.tagged_enum_depths) });
+                    }
+                    max_depth = max_depth.max(primer_plan::Measure::holding(parts).depth);
+                }
+                if let Some(slot) = self.tagged_enum_depths.get_mut(enum_idx) {
+                    *slot = max_depth;
+                }
+                let refused = refused.or_else(|| self.too_deep(&Ty::TaggedEnum(out::TaggedEnumId(enum_idx))).map(|message| (name, message)));
+                let Some((at, message)) = refused else { continue };
+                if let Some(slot) = self.tagged_enum_depths.get_mut(enum_idx) {
+                    *slot = primer_plan::Measure::holding([primer_plan::Measure::LEAF]).depth;
+                }
+                if let Some(slot) = refused_within.get_mut(node) {
+                    *slot = true;
+                }
+                self.refuse(file, at, ids::LIMIT_TYPE_NESTING, message, ids::LIMIT_TYPE_NESTING.remedy());
             }
-            let name = info.syntax.name.span;
-            if let Some(slot) = self.shape_depths.get_mut(shape) {
-                *slot = primer_plan::Measure::holding(fields).depth;
+        }
+    }
+
+    /// `type.recursive_shape` and `type.recursive_enum`: unified cycle detection
+    /// across `Shape ∪ TaggedEnum`.
+    fn shape_loops(&mut self) {
+        let shape_count = self.shapes.len();
+        let total = shape_count.saturating_add(self.tagged_enums.len());
+        self.meter.charge(total);
+        let mut edges: Vec<Vec<Edge>> = Vec::with_capacity(total); // unmetered: charged above
+        for shape in self.meter.each(&self.shapes) {
+            let mut out = Vec::new();
+            for field in self.meter.each(&shape.fields) {
+                nominal_types_in(&field.ty, field.span, shape_count, &mut out);
             }
-            let refused = refused.or_else(|| self.too_deep(&Ty::Shape(ShapeId(shape))).map(|message| (name, message)));
-            let Some((at, message)) = refused else { continue };
-            if let Some(slot) = self.shape_depths.get_mut(shape) {
-                *slot = 1;
+            edges.push(out);
+        }
+        for decl in self.meter.each(&self.tagged_enums) {
+            let mut out = Vec::new();
+            for variant in self.meter.each(&decl.variants) {
+                for field in self.meter.each(&variant.fields) {
+                    nominal_types_in(&field.ty, field.span, shape_count, &mut out);
+                }
             }
-            if let Some(slot) = refused_within.get_mut(shape) {
+            edges.push(out);
+        }
+        for (from, edge) in self.meter.each(graph::walk(&edges, self.meter).loops) {
+            if from < shape_count {
+                let Some((file, name)) = self.shapes.get(from).map(|shape| (shape.file, shape.syntax.name.text.clone())) else {
+                    continue;
+                };
+                let message = format!("`{name}` holds itself, through this field");
+                self.refuse(file, edge.at, ids::TYPE_RECURSIVE_SHAPE, message, ids::TYPE_RECURSIVE_SHAPE.remedy());
+            } else {
+                let enum_idx = from.saturating_sub(shape_count);
+                let Some((file, name)) = self.tagged_enums.get(enum_idx).map(|decl| (decl.file, decl.syntax.name.text.clone())) else {
+                    continue;
+                };
+                let message = format!("`{name}` holds itself, through this case field");
+                self.refuse(file, edge.at, ids::TYPE_RECURSIVE_ENUM, message, ids::TYPE_RECURSIVE_ENUM.remedy());
+            }
+        }
+    }
+
+    /// Computes which shapes transitively hold a `TaggedEnum` (always, for v1
+    /// host-boundary enforcement), and in table programs which shapes and
+    /// tagged enums hold an `Entry`, refusing `entry.value` on map values and
+    /// enum variant payloads.
+    fn shape_entries(&mut self) {
+        let shape_count = self.shapes.len();
+        let enum_count = self.tagged_enums.len();
+        let total = shape_count.saturating_add(enum_count);
+        self.meter.charge(total);
+        let mut within: Vec<Vec<usize>> = vec![Vec::new(); total]; // unmetered: charged above
+        let mut holds_enum = vec![false; total]; // unmetered: charged above
+        let mut enum_work = Vec::new();
+        for enum_idx in self.meter.each(0..enum_count) {
+            let node = shape_count.saturating_add(enum_idx);
+            if let Some(slot) = holds_enum.get_mut(node) {
                 *slot = true;
             }
-            self.refuse(file, at, ids::LIMIT_TYPE_NESTING, message, ids::LIMIT_TYPE_NESTING.remedy());
+            enum_work.push(node);
         }
-    }
-
-    /// `type.recursive_shape`: a shape that holds itself.
-    fn shape_loops(&mut self) {
-        let edges: Vec<Vec<Edge>> = self
-            .meter
-            .each(self.shapes.iter())
-            .map(|shape| {
-                let mut edges = Vec::new();
-                for field in self.meter.each(&shape.fields) {
-                    shapes_in(&field.ty, field.span, &mut edges);
-                }
-                edges
-            })
-            .collect();
-        for (from, edge) in self.meter.each(graph::walk(&edges, self.meter).loops) {
-            let Some((file, name)) = self.shapes.get(from).map(|shape| (shape.file, shape.syntax.name.text.clone())) else {
-                continue;
-            };
-            let message = format!("`{name}` holds itself, through this field");
-            self.refuse(file, edge.at, ids::TYPE_RECURSIVE_SHAPE, message, ids::TYPE_RECURSIVE_SHAPE.remedy());
-        }
-    }
-
-    /// Which shapes hold an entry ([`Self::shape_entries`]), then
-    /// `entry.value` at each map's value in a shape's field that holds
-    /// one: the fields are resolved before it is known which shapes do.
-    /// Only a table program has entries, so no other program spends work
-    /// on this.
-    fn shape_entries(&mut self) {
-        if self.table.is_none() {
-            return;
-        }
-        let count = self.shapes.len();
-        self.meter.charge(count);
-        let mut holds = vec![false; count]; // unmetered: charged above, a slot for each shape
-        let mut within: Vec<Vec<usize>> = vec![Vec::new(); count]; // unmetered: charged above
-        let mut next = Vec::new();
+        let mut holds = vec![false; total]; // unmetered: charged above
+        let mut entry_work = Vec::new();
         for (index, shape) in self.meter.each(self.shapes.iter().enumerate()) {
             for field in self.meter.each(&shape.fields) {
                 let mut edges = Vec::new();
-                shapes_in(&field.ty, field.span, &mut edges);
+                nominal_types_in(&field.ty, field.span, shape_count, &mut edges);
                 for edge in self.meter.each(edges) {
                     if let Some(slot) = within.get_mut(edge.to) {
                         slot.push(index);
                     }
                 }
-                if holds_entry(&field.ty) && holds.get(index) == Some(&false) {
+                if self.table.is_some() && holds_entry(&field.ty) && holds.get(index) == Some(&false) {
                     if let Some(slot) = holds.get_mut(index) {
                         *slot = true;
                     }
-                    next.push(index);
+                    entry_work.push(index);
                 }
             }
         }
-        while let Some(held) = next.pop() {
+        for (enum_idx, decl) in self.meter.each(self.tagged_enums.iter().enumerate()) {
+            let node = shape_count.saturating_add(enum_idx);
+            for variant in self.meter.each(&decl.variants) {
+                for field in self.meter.each(&variant.fields) {
+                    let mut edges = Vec::new();
+                    nominal_types_in(&field.ty, field.span, shape_count, &mut edges);
+                    for edge in self.meter.each(edges) {
+                        if let Some(slot) = within.get_mut(edge.to) {
+                            slot.push(node);
+                        }
+                    }
+                    if self.table.is_some() && holds_entry(&field.ty) && holds.get(node) == Some(&false) {
+                        if let Some(slot) = holds.get_mut(node) {
+                            *slot = true;
+                        }
+                        entry_work.push(node);
+                    }
+                }
+            }
+        }
+        while let Some(held) = enum_work.pop() {
+            self.meter.charge(1);
+            for &outer in self.meter.each(within.get(held).map(Vec::as_slice).unwrap_or_default()) {
+                if let Some(slot) = holds_enum.get_mut(outer) {
+                    if !*slot {
+                        *slot = true;
+                        enum_work.push(outer);
+                    }
+                }
+            }
+        }
+        holds_enum.truncate(shape_count);
+        self.shape_tagged_enums = holds_enum;
+
+        if self.table.is_none() {
+            self.shape_entries = Vec::new();
+            self.tagged_enum_entries = Vec::new();
+            return;
+        }
+        while let Some(held) = entry_work.pop() {
             self.meter.charge(1);
             for &outer in self.meter.each(within.get(held).map(Vec::as_slice).unwrap_or_default()) {
                 if let Some(slot) = holds.get_mut(outer) {
                     if !*slot {
                         *slot = true;
-                        next.push(outer);
+                        entry_work.push(outer);
                     }
                 }
             }
         }
+        let enum_entries = holds.split_off(shape_count.min(holds.len()));
         self.shape_entries = holds;
-        for shape in self.meter.each(0..count) {
+        self.tagged_enum_entries = enum_entries;
+        for shape in self.meter.each(0..shape_count) {
             let Some(info) = self.shapes.get(shape) else { continue };
             let file = info.file;
             let mut found = Vec::new();
             for (field, syntax) in self.meter.each(info.fields.iter().zip(&info.syntax.fields)) {
                 self.entry_mapped(&field.ty, Some(&syntax.is), syntax.is.span, false, &mut found);
+            }
+            for at in self.meter.each(found) {
+                self.handed_refused(file, at, false, Handed::Held);
+            }
+        }
+        for enum_idx in self.meter.each(0..enum_count) {
+            let Some(info) = self.tagged_enums.get(enum_idx) else { continue };
+            let file = info.file;
+            let mut found = Vec::new();
+            for variant in self.meter.each(&info.variants) {
+                for (field, syntax) in self.meter.each(variant.fields.iter().zip(&variant.syntax.fields)) {
+                    if self.holds_entry(&field.ty) && !holds_entry(&field.ty) {
+                        found.push(syntax.is.span);
+                    }
+                }
             }
             for at in self.meter.each(found) {
                 self.handed_refused(file, at, false, Handed::Held);
@@ -9883,6 +10321,7 @@ impl<'a> Checker<'a> {
             .collect();
         let mut files = Vec::new();
         let mut shape_in_files: Vec<Vec<FileId>> = meter.each(0..self.shapes.len()).map(|_| Vec::new()).collect();
+        let mut enum_in_files: Vec<Vec<FileId>> = meter.each(0..self.tagged_enums.len()).map(|_| Vec::new()).collect();
         let mut file_styles: Vec<Vec<(String, usize)>> = Vec::new();
         for (file_index, info) in meter.each(self.files.into_iter().enumerate()) {
             let is_lib = info.is_library();
@@ -9903,6 +10342,13 @@ impl<'a> Checker<'a> {
                             slot.push(fid);
                         }
                     }
+                    Item::TaggedEnum(enum_idx) => {
+                        if let Some(slot) = enum_in_files.get_mut(enum_idx)
+                            && slot.last() != Some(&fid)
+                        {
+                            slot.push(fid);
+                        }
+                    }
                     Item::Style(style_idx) => {
                         meter.charge(local_name.len());
                         styles_here.push((local_name.to_owned(), style_idx));
@@ -9916,6 +10362,8 @@ impl<'a> Checker<'a> {
         let sets = meter.each(self.sets).map(|info| out::EnumSet { values: info.members, positions: info.values }).collect();
         let shape_entries = self.shape_entries;
         let shape_depths = self.shape_depths;
+        let tagged_enum_entries = self.tagged_enum_entries;
+        let tagged_enum_depths = self.tagged_enum_depths;
         let shapes = meter
             .each(self.shapes.into_iter().enumerate())
             .map(|(index, info)| {
@@ -9938,6 +10386,28 @@ impl<'a> Checker<'a> {
                     holds_entry: shape_entries.get(index).copied().unwrap_or(false),
                     depth: shape_depths.get(index).copied().unwrap_or(1),
                     in_files: shape_in_files.get_mut(index).map(std::mem::take).unwrap_or_default(),
+                }
+            })
+            .collect();
+        let tagged_enums = meter
+            .each(self.tagged_enums.into_iter().enumerate())
+            .map(|(index, info)| {
+                let variants = meter
+                    .each(info.variants)
+                    .map(|variant| out::VariantDecl {
+                        span: variant.syntax.span,
+                        name: variant.syntax.name.clone(),
+                        fields: variant.fields,
+                    })
+                    .collect();
+                out::TaggedEnumDecl {
+                    file: FileId(info.file),
+                    span: info.syntax.span,
+                    name: info.syntax.name.clone(),
+                    variants,
+                    holds_entry: tagged_enum_entries.get(index).copied().unwrap_or(false),
+                    depth: tagged_enum_depths.get(index).copied().unwrap_or(2),
+                    in_files: enum_in_files.get_mut(index).map(std::mem::take).unwrap_or_default(),
                 }
             })
             .collect();
@@ -10030,12 +10500,17 @@ impl<'a> Checker<'a> {
                 })
                 .collect()
         };
+        if self.matched_extract.len() < self.matched.len() {
+            meter.charge(self.matched.len().saturating_sub(self.matched_extract.len()));
+            self.matched_extract.resize(self.matched.len(), None);
+        }
         Checked {
             files,
             root: ComponentId(self.root),
             enums,
             sets,
             shapes,
+            tagged_enums,
             resources,
             externs,
             sends,
@@ -10075,6 +10550,7 @@ impl<'a> Checker<'a> {
             previews: self.previews,
             people: self.people,
             matched: self.matched,
+            matched_extract: self.matched_extract,
             media_steps: self.media_steps,
             media_step_places: self.media_step_places,
             used_media_steps: self.used_media_steps,
@@ -10482,7 +10958,52 @@ fn held_mark(outer: &syn::Type, mark: Span, inner: &syn::Type) -> Span {
     if matches!(outer.kind, syn::TypeKind::Optional(_)) { mark } else { inner.span }
 }
 
+/// Every nominal type (`Shape` at `0..shape_count`, `TaggedEnum` at
+/// `shape_count..`) referenced by `ty`, with `at`.
+fn nominal_types_in(ty: &Ty, at: Span, shape_count: usize, edges: &mut Vec<Edge>) {
+    match ty {
+        Ty::Shape(shape) => edges.push(Edge { to: shape.0, at }),
+        Ty::TaggedEnum(decl) => edges.push(Edge { to: shape_count.saturating_add(decl.0), at }),
+        Ty::List(inner) | Ty::Optional(inner) => nominal_types_in(inner, at, shape_count, edges),
+        Ty::Map { value, .. } => nominal_types_in(value, at, shape_count, edges),
+        Ty::Action(takes) => {
+            for take in takes { // unmetered: an action takes at most one value
+                nominal_types_in(take, at, shape_count, edges);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects every non-discard binder name introduced by `pattern`.
+pub(super) fn collect_pattern_binders<'a>(meter: &Meter, pattern: &'a syn::Pattern, out: &mut Vec<&'a str>) {
+    if !meter.charge(1) {
+        return;
+    }
+    match pattern {
+        syn::Pattern::Some(bound) => {
+            if bound.text != "_" {
+                out.push(bound.text.as_str());
+            }
+        }
+        syn::Pattern::Variant { binders: Some(binders), .. } => {
+            for b in meter.each(binders) {
+                if b.text != "_" {
+                    out.push(b.text.as_str());
+                }
+            }
+        }
+        syn::Pattern::Or(items) => {
+            if let Some((_, first)) = items.first() {
+                collect_pattern_binders(meter, first, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Each shape a type holds, as an edge from the field at `at`.
+#[allow(dead_code)]
 fn shapes_in(ty: &Ty, at: Span, edges: &mut Vec<Edge>) {
     match ty {
         Ty::Shape(shape) => edges.push(Edge { to: shape.0, at }),
@@ -10538,7 +11059,13 @@ fn calls_in<'a>(meter: &Meter, expr: &'a syn::Expr, out: &mut Vec<(&'a str, Span
                 calls_in(meter, item, out);
             }
         }
-        syn::ExprKind::Field { of, .. } => calls_in(meter, of, out),
+        syn::ExprKind::Field { of, .. } | syn::ExprKind::Is { value: of, .. } => calls_in(meter, of, out),
+        syn::ExprKind::QualifiedCall { target, arguments, .. } => {
+            calls_in(meter, target, out);
+            for argument in meter.each(arguments) {
+                calls_in(meter, &argument.value, out);
+            }
+        }
         syn::ExprKind::Index { of, index, .. } => {
             calls_in(meter, of, out);
             calls_in(meter, index, out);
@@ -10596,7 +11123,13 @@ fn names_read<'a>(meter: &Meter, expr: &'a syn::Expr, out: &mut Vec<(&'a str, Sp
                 names_read(meter, item, out);
             }
         }
-        syn::ExprKind::Field { of, .. } => names_read(meter, of, out),
+        syn::ExprKind::Field { of, .. } | syn::ExprKind::Is { value: of, .. } => names_read(meter, of, out),
+        syn::ExprKind::QualifiedCall { target, arguments, .. } => {
+            names_read(meter, target, out);
+            for argument in meter.each(arguments) {
+                names_read(meter, &argument.value, out);
+            }
+        }
         syn::ExprKind::Index { of, index, .. } => {
             names_read(meter, of, out);
             names_read(meter, index, out);
@@ -10627,11 +11160,11 @@ fn names_read<'a>(meter: &Meter, expr: &'a syn::Expr, out: &mut Vec<(&'a str, Sp
             for case in meter.each(cases) {
                 let from = out.len();
                 names_read(meter, &case.value, out);
-                // The name a `case some(v)` gives is a local of its case,
-                // hiding what else has it: a read of it there reads none.
-                if let syn::Pattern::Some(bound) = &case.pattern {
+                let mut bound_names: Vec<&'a str> = Vec::new();
+                collect_pattern_binders(meter, &case.pattern, &mut bound_names);
+                if !bound_names.is_empty() {
                     let read = out.split_off(from.min(out.len()));
-                    out.extend(read.into_iter().filter(|(name, _)| *name != bound.text)); // unmetered: the reads just found, each charged as it was walked
+                    out.extend(read.into_iter().filter(|(name, _)| !bound_names.contains(name))); // unmetered: the reads just found, each charged as it was walked
                 }
             }
         }

@@ -232,6 +232,7 @@ fn shipped(site: Site, kind: Kind) -> Option<(Kind, String)> {
             let (name, declared) = match declaration {
                 Declaration::Component(declared) => (&declared.name, Kind::Component),
                 Declaration::Shape(declared) => (&declared.name, Kind::Shape),
+                Declaration::Enum(declared) => (&declared.name, Kind::Shape),
                 Declaration::TypeAlias(declared) => (&declared.name, Kind::Shape),
                 Declaration::Resource(declared) => (&declared.name, Kind::Resource),
                 Declaration::Send(declared) => (&declared.name, if declared.answer.is_some() { Kind::Answered } else { Kind::Told }),
@@ -576,6 +577,7 @@ fn type_written(program: &Checked, ty: &Ty) -> String {
             format!("enum<{}>", values.join(", "))
         }
         Ty::Shape(id) => format!("shape:{}", program.shapes[id.0].name.text),
+        Ty::TaggedEnum(id) => format!("enum:{}", program.tagged_enums[id.0].name.text),
         Ty::Number => "number".to_string(),
         Ty::Boolean => "boolean".to_string(),
         Ty::Text => "string".to_string(),

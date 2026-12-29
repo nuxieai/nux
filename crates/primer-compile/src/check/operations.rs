@@ -72,6 +72,11 @@ pub(crate) enum CheckedOpStep {
         subject: Expr,
         cases: Vec<(Vec<String>, Vec<CheckedOpStep>)>,
     },
+    MatchTaggedEnum {
+        subject: Expr,
+        /// `(alts, binding_locals, steps)`; empty `alts` is a trailing `else` (from `if case`).
+        cases: Vec<(Vec<out::TaggedVariantAlt>, Vec<usize>, Vec<CheckedOpStep>)>,
+    },
     MatchOpen {
         subject: Expr,
         cases: Vec<(OpenCaseKey, Vec<CheckedOpStep>)>,
@@ -195,6 +200,56 @@ impl<'c, 'a> LowerState<'c, 'a> {
             name: tmp,
             path: None,
         })
+    }
+
+    /// Builds the `OperationExpr` that extracts binder `b_idx` from a tagged-enum
+    /// object `subj` across `alts` (single field access when every alternative
+    /// uses the same slot, or a conditional dispatch on `tag_expr`).
+    fn tagged_extract_expr(
+        &mut self,
+        span: Span,
+        subj: &OperationExpr,
+        tag_expr: &OperationExpr,
+        alts: &[out::TaggedVariantAlt],
+        b_idx: usize,
+    ) -> Option<OperationExpr> {
+        let first_idx = alts.first().and_then(|a| a.field_indices.get(b_idx)).copied()?;
+        let same_slot = self
+            .checker
+            .meter
+            .each(alts)
+            .all(|a| a.field_indices.get(b_idx).copied() == Some(first_idx));
+        if same_slot {
+            let field = format!("__f{first_idx}");
+            if !self.charge_expr_budget(span, 1, 16) {
+                return None;
+            }
+            return append_path(subj.clone(), &field);
+        }
+        let mut acc: Option<OperationExpr> = None;
+        for alt in self.checker.meter.each(alts.iter().rev()) {
+            let fidx = alt.field_indices.get(b_idx).copied()?;
+            let field_expr = append_path(subj.clone(), &format!("__f{fidx}"))?;
+            acc = match acc {
+                None => Some(field_expr),
+                Some(other) => {
+                    if !self.charge_expr_budget(span, 4, 48) {
+                        return None;
+                    }
+                    let tag_num = f64::from(u32::try_from(alt.variant).unwrap_or(u32::MAX));
+                    Some(OperationExpr::If {
+                        cond: Box::new(OperationExpr::Binary {
+                            op: OperationBinOp::Eq,
+                            left: Box::new(tag_expr.clone()),
+                            right: Box::new(OperationExpr::Number(tag_num)),
+                        }),
+                        then_expr: Box::new(field_expr),
+                        else_expr: Box::new(other),
+                    })
+                }
+            };
+        }
+        acc
     }
 
     /// Builds a budgeted condition expression for one open-value `match` arm in an
@@ -932,6 +987,169 @@ impl<'c, 'a> LowerState<'c, 'a> {
                         }
                     }
                 }
+                CheckedOpStep::MatchTaggedEnum { subject, cases } => {
+                    let Some(subj_expr) =
+                        self.lower_expr(subject, &LowerCtx::root(), Some(out_steps))
+                    else {
+                        return;
+                    };
+                    let subj_ref = if append_path(subj_expr.clone(), "__case").is_some() {
+                        subj_expr
+                    } else {
+                        let Some(hoisted) =
+                            self.hoist_let(subject.span, "op_enum", subj_expr, out_steps)
+                        else {
+                            return;
+                        };
+                        hoisted
+                    };
+                    let Some(tag_expr) = append_path(subj_ref.clone(), "__case") else {
+                        self.fail(
+                            subject.span,
+                            "cannot inspect declared `enum` case on a computed expression in an `export operation`; bind it to a `let` first".to_owned(),
+                        );
+                        return;
+                    };
+                    let mut lowered_cases: Vec<(Vec<usize>, Vec<OperationStep>)> = Vec::new();
+                    for (alts, binding_locals, branch_steps) in self.checker.meter.each(cases) {
+                        let mut lowered_branch = Vec::new();
+                        for (b_idx, &local) in self.checker.meter.each(binding_locals.iter().enumerate()) {
+                            let Some(bind_name) = self.local_vars.get(local).cloned() else {
+                                return;
+                            };
+                            let Some(extract_expr) = self.tagged_extract_expr(
+                                subject.span,
+                                &subj_ref,
+                                &tag_expr,
+                                alts,
+                                b_idx,
+                            ) else {
+                                return;
+                            };
+                            self.steps_emitted = self.steps_emitted.saturating_add(1);
+                            if self.steps_emitted > MAX_OPERATION_STEPS {
+                                self.fail(
+                                    subject.span,
+                                    format!(
+                                        "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
+                                    ),
+                                );
+                                return;
+                            }
+                            lowered_branch.push(OperationStep::Let {
+                                bind: bind_name,
+                                value: extract_expr,
+                            });
+                        }
+                        self.lower_steps(branch_steps, &mut lowered_branch);
+                        if self.failed {
+                            return;
+                        }
+                        let ordinals: Vec<usize> = self
+                            .checker
+                            .meter
+                            .each(alts)
+                            .map(|alt| alt.variant)
+                            .collect();
+                        lowered_cases.push((ordinals, lowered_branch));
+                    }
+                    let tag_cond = |meter: &super::meter::Meter, tag: &OperationExpr, variants: &[usize]| -> OperationExpr {
+                        if variants.len() == 1 {
+                            let tag_num = f64::from(u32::try_from(variants[0]).unwrap_or(u32::MAX));
+                            OperationExpr::Binary {
+                                op: OperationBinOp::Eq,
+                                left: Box::new(tag.clone()),
+                                right: Box::new(OperationExpr::Number(tag_num)),
+                            }
+                        } else {
+                            let args = meter
+                                .each(variants)
+                                .map(|&v| {
+                                    let tag_num = f64::from(u32::try_from(v).unwrap_or(u32::MAX));
+                                    OperationExpr::Binary {
+                                        op: OperationBinOp::Eq,
+                                        left: Box::new(tag.clone()),
+                                        right: Box::new(OperationExpr::Number(tag_num)),
+                                    }
+                                })
+                                .collect();
+                            OperationExpr::Logic {
+                                op: OperationLogicOp::Or,
+                                args,
+                            }
+                        }
+                    };
+                    let all_non_final_return = lowered_cases.len() > 1
+                        && self
+                            .checker
+                            .meter
+                            .each(&lowered_cases[..lowered_cases.len().saturating_sub(1)])
+                            .all(|(variants, branch)| {
+                                !variants.is_empty() && steps_always_return(branch)
+                            });
+                    if all_non_final_return {
+                        let last_idx = lowered_cases.len().saturating_sub(1);
+                        for (idx, (variants, branch)) in
+                            self.checker.meter.each(lowered_cases.into_iter().enumerate())
+                        {
+                            if idx == last_idx || variants.is_empty() {
+                                for step in self.checker.meter.each(branch) {
+                                    out_steps.push(step);
+                                }
+                            } else {
+                                self.steps_emitted = self.steps_emitted.saturating_add(1);
+                                if self.steps_emitted > MAX_OPERATION_STEPS {
+                                    self.fail(
+                                        subject.span,
+                                        format!(
+                                            "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
+                                        ),
+                                    );
+                                    return;
+                                }
+                                out_steps.push(OperationStep::If {
+                                    cond: tag_cond(&self.checker.meter, &tag_expr, &variants),
+                                    then_steps: branch,
+                                    else_steps: None,
+                                });
+                            }
+                        }
+                    } else {
+                        let mut built_else: Option<Vec<OperationStep>> = None;
+                        for (variants, branch) in
+                            self.checker.meter.each(lowered_cases.into_iter().rev())
+                        {
+                            if built_else.is_none() && variants.is_empty() {
+                                if !branch.is_empty() {
+                                    built_else = Some(branch);
+                                }
+                            } else if built_else.is_none() {
+                                built_else = Some(branch);
+                            } else {
+                                self.steps_emitted = self.steps_emitted.saturating_add(1);
+                                if self.steps_emitted > MAX_OPERATION_STEPS {
+                                    self.fail(
+                                        subject.span,
+                                        format!(
+                                            "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
+                                        ),
+                                    );
+                                    return;
+                                }
+                                built_else = Some(vec![OperationStep::If {
+                                    cond: tag_cond(&self.checker.meter, &tag_expr, &variants),
+                                    then_steps: branch,
+                                    else_steps: built_else,
+                                }]);
+                            }
+                        }
+                        if let Some(top) = built_else {
+                            for step in self.checker.meter.each(top) {
+                                out_steps.push(step);
+                            }
+                        }
+                    }
+                }
                 CheckedOpStep::MatchOpen { subject, cases } => {
                     let Some(subj_expr) =
                         self.lower_expr(subject, &LowerCtx::root(), Some(out_steps))
@@ -1287,6 +1505,37 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     right: Box::new(OperationExpr::Null),
                 })
             }
+            ExprKind::IsVariant { value, of, variant } => {
+                let mut base = self.lower_expr(value, &next_ctx, hoist.as_deref_mut())?;
+                if append_path(base.clone(), "__case").is_none() {
+                    if let Some(steps) = hoist.as_deref_mut() {
+                        base = self.hoist_let(value.span, "op_enum", base, steps)?;
+                    } else {
+                        self.fail_with_fix(
+                            value.span,
+                            "cannot test `is` on a computed expression inside a lazy expression or collection lambda in an `export operation`".to_owned(),
+                            "Bind the expression with `let v = …` before the expression, then test `v is …`.".to_owned(),
+                        );
+                        return None;
+                    }
+                }
+                let Some(tag_expr) = append_path(base, "__case") else {
+                    self.fail(value.span, "cannot read enum tag in `export operation`".to_owned());
+                    return None;
+                };
+                if self.checker.tagged_enums.get(of.0).and_then(|info| info.variants.get(*variant)).is_none() {
+                    return None;
+                }
+                if !self.charge_expr_budget(expr.span, 3, 24) {
+                    return None;
+                }
+                let tag_num = f64::from(u32::try_from(*variant).unwrap_or(u32::MAX));
+                Some(OperationExpr::Binary {
+                    op: OperationBinOp::Eq,
+                    left: Box::new(tag_expr),
+                    right: Box::new(OperationExpr::Number(tag_num)),
+                })
+            }
             ExprKind::Binary {
                 operator,
                 left,
@@ -1389,6 +1638,7 @@ impl<'c, 'a> LowerState<'c, 'a> {
             ExprKind::Match { value, cases } => {
                 let mut subj = self.lower_expr(value, &next_ctx, hoist.as_deref_mut())?;
                 let is_open = matches!(value.ty, Ty::Text | Ty::Number);
+                let is_tagged = matches!(value.ty, Ty::TaggedEnum(_));
                 let total_lits: usize = self
                     .checker
                     .meter
@@ -1397,15 +1647,17 @@ impl<'c, 'a> LowerState<'c, 'a> {
                         out::Pattern::Text(vs) => vs.len(),
                         out::Pattern::Number(vs) => vs.len(),
                         out::Pattern::Enum { values, .. } => values.len(),
+                        out::Pattern::TaggedVariant { alts, .. } => alts.len(),
                         _ => 0,
                     })
                     .sum();
                 let large_str_subj =
                     total_lits > 1 && matches!(&subj, OperationExpr::String(s) if s.len() > 32);
-                if !is_trivial_match_subject(&subj) || (large_str_subj && hoist.is_some()) {
+                let needs_tag_hoist = is_tagged && append_path(subj.clone(), "__case").is_none();
+                if needs_tag_hoist || !is_trivial_match_subject(&subj) || (large_str_subj && hoist.is_some()) {
                     if let Some(steps) = hoist.as_deref_mut() {
                         subj = self.hoist_let(value.span, "op_match", subj, steps)?;
-                    } else if is_open {
+                    } else if is_open || needs_tag_hoist {
                         self.fail_with_fix(
                             value.span,
                             "computed `match` subject cannot be evaluated inside a lazy expression (`and`/`or`/`? :`/`??`), nested `match` arm, or collection lambda in an `export operation`".to_owned(),
@@ -1414,6 +1666,11 @@ impl<'c, 'a> LowerState<'c, 'a> {
                         return None;
                     }
                 }
+                let tagged_tag = if is_tagged {
+                    append_path(subj.clone(), "__case")
+                } else {
+                    None
+                };
                 let mut acc: Option<OperationExpr> = None;
                 for case in self.checker.meter.each(cases.iter().rev()) {
                     let mut extended: Vec<(usize, OperationExpr, usize)> = Vec::new();
@@ -1422,6 +1679,24 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     }
                     if let Some(id) = case.declares {
                         extended.push((id, subj.clone(), ctx.collection_depth));
+                    }
+                    if let out::Pattern::TaggedVariant { alts, .. } = &case.pattern
+                        && !case.bindings.is_empty()
+                    {
+                        let Some(ref tag_expr) = tagged_tag else {
+                            self.fail(case.span, "cannot extract enum payload from computed subject in `export operation`".to_owned());
+                            return None;
+                        };
+                        for (b_idx, &(mid, _)) in self.checker.meter.each(case.bindings.iter().enumerate()) {
+                            let extracted = self.tagged_extract_expr(
+                                case.span,
+                                &subj,
+                                tag_expr,
+                                alts,
+                                b_idx,
+                            )?;
+                            extended.push((mid, extracted, ctx.collection_depth));
+                        }
                     }
                     let case_ctx = LowerCtx {
                         depth: next_ctx.depth,
@@ -1454,8 +1729,49 @@ impl<'c, 'a> LowerState<'c, 'a> {
                             })
                         }
                         (out::Pattern::None | out::Pattern::NotGiven, None) => Some(val_expr),
-                        (out::Pattern::Enum { .. } | out::Pattern::Text(_) | out::Pattern::Number(_), None) => {
-                            Some(val_expr)
+                        (
+                            out::Pattern::Enum { .. }
+                            | out::Pattern::TaggedVariant { .. }
+                            | out::Pattern::Text(_)
+                            | out::Pattern::Number(_),
+                            None,
+                        ) => Some(val_expr),
+                        (out::Pattern::TaggedVariant { alts, .. }, Some(other)) => {
+                            let Some(ref tag_expr) = tagged_tag else {
+                                self.fail(case.span, "cannot match enum tag in `export operation`".to_owned());
+                                return None;
+                            };
+                            let mut checks = Vec::new();
+                            for alt in self.checker.meter.each(alts) {
+                                let cond_tag = self.clone_subst_bounded(
+                                    case.span,
+                                    tag_expr,
+                                    ctx.collection_depth,
+                                    &next_ctx,
+                                )?;
+                                if !self.charge_expr_budget(case.span, 3, 48) {
+                                    return None;
+                                }
+                                let tag_num = f64::from(u32::try_from(alt.variant).unwrap_or(u32::MAX));
+                                checks.push(OperationExpr::Binary {
+                                    op: OperationBinOp::Eq,
+                                    left: Box::new(cond_tag),
+                                    right: Box::new(OperationExpr::Number(tag_num)),
+                                });
+                            }
+                            let cond = match checks.len() {
+                                0 => OperationExpr::Bool(false),
+                                1 => checks.pop().unwrap_or(OperationExpr::Bool(false)),
+                                _ => OperationExpr::Logic {
+                                    op: OperationLogicOp::Or,
+                                    args: checks,
+                                },
+                            };
+                            Some(OperationExpr::If {
+                                cond: Box::new(cond),
+                                then_expr: Box::new(val_expr),
+                                else_expr: Box::new(other),
+                            })
                         }
                         (out::Pattern::Enum { of, values }, Some(other)) => {
                             let matched_names: Vec<String> = self
@@ -1570,6 +1886,23 @@ impl<'c, 'a> LowerState<'c, 'a> {
                 acc
             }
             ExprKind::Call(call) => match call {
+                Call::TaggedVariant { of, variant, arguments } => {
+                    if self.checker.tagged_enums.get(of.0).and_then(|info| info.variants.get(*variant)).is_none() {
+                        return None;
+                    }
+                    if !self.charge_expr_budget(expr.span, 2, 16) {
+                        return None;
+                    }
+                    self.checker.meter.charge(arguments.len().saturating_add(1));
+                    let mut pairs = Vec::with_capacity(arguments.len().saturating_add(1)); // unmetered: charged above
+                    let tag_num = f64::from(u32::try_from(*variant).unwrap_or(u32::MAX));
+                    pairs.push(("__case".to_owned(), OperationExpr::Number(tag_num)));
+                    for (idx, arg) in self.checker.meter.each(arguments.iter().enumerate()) {
+                        let lowered = self.lower_expr(arg, &next_ctx, hoist.as_deref_mut())?;
+                        pairs.push((format!("__f{idx}"), lowered));
+                    }
+                    Some(OperationExpr::Object(pairs))
+                }
                 Call::Shape { shape, spread, fields } => {
                     let base_op = if let Some(base) = spread {
                         let lowered = self.lower_expr(base, &next_ctx, hoist.as_deref_mut())?;
@@ -1921,6 +2254,20 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     self.fail(
                         expr.span,
                         "`find` is not supported inside an `export operation`".to_owned(),
+                    );
+                    None
+                }
+                Call::BuiltinAppend { .. } => {
+                    self.fail(
+                        expr.span,
+                        "`append` is not supported inside an `export operation`".to_owned(),
+                    );
+                    None
+                }
+                Call::BuiltinToggle { .. } => {
+                    self.fail(
+                        expr.span,
+                        "`toggle` is not supported inside an `export operation`".to_owned(),
                     );
                     None
                 }
@@ -3136,9 +3483,9 @@ impl<'a> Checker<'a> {
                         }
                     }
 
-                    // Pure `let` binding.
+                    // Pure `let` binding (internal to the operation, not crossing a host boundary).
                     let annotated = is.as_ref().and_then(|t| {
-                        self.declared_type(Site::File(cx.file()), t, super::TypeAt::Parameter)
+                        self.declared_type(Site::File(cx.file()), t, super::TypeAt::Field)
                     });
                     let checked_val = match &annotated {
                         Some(ann_ty) => {
@@ -3195,6 +3542,51 @@ impl<'a> Checker<'a> {
                         then: then_steps,
                         otherwise: else_steps,
                     });
+                }
+                syn::OperationStep::IfCase {
+                    head,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    let checked_head = self.check_if_case_head(cx, head);
+                    let mut binding_locals = Vec::new();
+                    let mut field_indices = Vec::new();
+                    for (bname, field_idx, fty) in self.meter.each(&checked_head.binders) {
+                        let local = cx.declare_case_slot(bname.text.as_str(), fty.clone());
+                        stats.local_names.push(bname.text.clone());
+                        binding_locals.push(local);
+                        field_indices.push(*field_idx);
+                    }
+                    let (then_steps, then_returns) =
+                        self.check_operation_block(cx, then, returns, stats);
+                    for _ in self.meter.each(0..binding_locals.len()) {
+                        cx.leave_case_slot();
+                    }
+                    let (else_steps, else_returns) = match otherwise {
+                        Some(other) => {
+                            let (steps, ret) =
+                                self.check_operation_block(cx, &other.steps, returns, stats);
+                            (steps, ret)
+                        }
+                        None => (Vec::new(), false),
+                    };
+                    if then_returns && else_returns {
+                        returned = true;
+                    }
+                    if !checked_head.refused {
+                        let alt = out::TaggedVariantAlt {
+                            variant: checked_head.variant,
+                            field_indices,
+                        };
+                        out_steps.push(CheckedOpStep::MatchTaggedEnum {
+                            subject: checked_head.subject,
+                            cases: vec![
+                                (vec![alt], binding_locals, then_steps),
+                                (Vec::new(), Vec::new(), else_steps),
+                            ],
+                        });
+                    }
                 }
                 syn::OperationStep::Match {
                     span,
@@ -3457,6 +3849,270 @@ impl<'a> Checker<'a> {
                                     returned = true;
                                 }
                                 out_steps.push(CheckedOpStep::MatchEnum {
+                                    subject: subj,
+                                    cases: checked_cases,
+                                });
+                            }
+                        }
+                        Ty::TaggedEnum(enum_id) => {
+                            let enum_name = self
+                                .tagged_enums
+                                .get(enum_id.0)
+                                .map_or("enum", |info| info.syntax.name.text.as_str())
+                                .to_string();
+                            let variant_count = self
+                                .tagged_enums
+                                .get(enum_id.0)
+                                .map_or(0, |info| info.variants.len());
+                            let mut covered: HashSet<usize> = HashSet::new();
+                            let mut first_seen: HashMap<usize, Span> = HashMap::new();
+                            let mut checked_cases: Vec<(Vec<out::TaggedVariantAlt>, Vec<usize>, Vec<CheckedOpStep>)> = Vec::new();
+                            let mut all_return = true;
+                            let mut refused_case = false;
+                            let mut wildcard_spans: Vec<(Span, bool)> = Vec::new();
+                            for case in self.meter.each(cases) {
+                                let header_ok = case.word
+                                    && ((case.one_line && case.mark == syn::CaseMark::Lambda)
+                                        || (!case.one_line && case.mark == syn::CaseMark::None));
+                                if !header_ok {
+                                    refused_case = true;
+                                    let expected_form = if case.one_line {
+                                        format!("`{} … {}`", words::CASE, words::LAMBDA)
+                                    } else {
+                                        format!("`{} …`", words::CASE)
+                                    };
+                                    self.refuse(
+                                        cx.file(),
+                                        case.at,
+                                        ids::MATCH_CASE_FORM,
+                                        format!("a case of a `{}` on `{enum_name}` must be written {expected_form}", words::MATCH),
+                                        Remedy::of_form(format!("Write each case starting with `{}` (with `{}` for one-line arms).", words::CASE, words::LAMBDA)),
+                                    );
+                                }
+                                let items: Vec<(Span, &'a syn::Pattern)> = match &case.pattern {
+                                    syn::Pattern::Or(items) => self.meter.each(items.iter()).map(|(s, p)| (*s, p)).collect(),
+                                    _ => vec![(case.at, &case.pattern)],
+                                };
+                                let mut alts: Vec<out::TaggedVariantAlt> = Vec::new();
+                                let mut canonical: Option<Vec<(&'a syn::Name, Ty)>> = None;
+                                for (item_span, item_pat) in self.meter.each(items) {
+                                    match item_pat {
+                                        syn::Pattern::Name(name) if name == "_" => {
+                                            refused_case = true;
+                                            wildcard_spans.push((item_span, false));
+                                        }
+                                        syn::Pattern::Else => {
+                                            refused_case = true;
+                                            wildcard_spans.push((item_span, true));
+                                        }
+                                        syn::Pattern::Name(name) => {
+                                            match self.check_tagged_variant_pattern(cx, enum_id, item_span, None, name.as_str(), item_span, &[], false) {
+                                                Some((vid, _)) => {
+                                                    if !covered.insert(vid) {
+                                                        refused_case = true;
+                                                        let also = first_seen
+                                                            .get(&vid)
+                                                            .map(|&at| vec![Seen { file: cx.file(), at, note: format!("`{name}` is first handled here") }])
+                                                            .unwrap_or_default();
+                                                        self.raise(Raised {
+                                                            also,
+                                                            ..Raised::new(
+                                                                cx.file(),
+                                                                item_span,
+                                                                ids::MATCH_DUPLICATE_CASE,
+                                                                format!("`{name}` is already handled by an earlier case in this `{}`", words::MATCH),
+                                                                ids::MATCH_DUPLICATE_CASE.remedy(),
+                                                            )
+                                                        });
+                                                    } else {
+                                                        first_seen.insert(vid, item_span);
+                                                    }
+                                                    if let Some(canon) = &canonical {
+                                                        if !canon.is_empty() {
+                                                            refused_case = true;
+                                                            self.refuse(
+                                                                cx.file(),
+                                                                item_span,
+                                                                ids::MATCH_CASE_FORM,
+                                                                format!("every case in a shared `{}` arm must bind the same names with matching types", words::CASE),
+                                                                ids::MATCH_CASE_FORM.remedy(),
+                                                            );
+                                                        } else {
+                                                            alts.push(out::TaggedVariantAlt { variant: vid, field_indices: Vec::new() });
+                                                        }
+                                                    } else {
+                                                        canonical = Some(Vec::new());
+                                                        alts.push(out::TaggedVariantAlt { variant: vid, field_indices: Vec::new() });
+                                                    }
+                                                }
+                                                None => refused_case = true,
+                                            }
+                                        }
+                                        syn::Pattern::Variant { qualifier, name, binders } => {
+                                            match self.check_tagged_variant_pattern(cx, enum_id, item_span, qualifier.as_deref(), name.text.as_str(), name.span, binders.as_deref().unwrap_or(&[]), false) {
+                                                Some((vid, bound)) => {
+                                                    if !covered.insert(vid) {
+                                                        refused_case = true;
+                                                        let also = first_seen
+                                                            .get(&vid)
+                                                            .map(|&at| vec![Seen { file: cx.file(), at, note: format!("`{}` is first handled here", name.text) }])
+                                                            .unwrap_or_default();
+                                                        self.raise(Raised {
+                                                            also,
+                                                            ..Raised::new(
+                                                                cx.file(),
+                                                                item_span,
+                                                                ids::MATCH_DUPLICATE_CASE,
+                                                                format!("`{}` is already handled by an earlier case in this `{}`", name.text, words::MATCH),
+                                                                ids::MATCH_DUPLICATE_CASE.remedy(),
+                                                            )
+                                                        });
+                                                    } else {
+                                                        first_seen.insert(vid, item_span);
+                                                    }
+                                                    if let Some(canon) = &canonical {
+                                                        let mut by_name: HashMap<&str, (usize, Ty)> = HashMap::new();
+                                                        for (bname, fidx, fty) in self.meter.each(&bound) {
+                                                            by_name.insert(bname.text.as_str(), (*fidx, fty.clone()));
+                                                        }
+                                                        let mut field_indices = Vec::new();
+                                                        let mut ok = by_name.len() == canon.len();
+                                                        if ok {
+                                                            for (cname, cty) in self.meter.each(canon) {
+                                                                match by_name.get(cname.text.as_str()) {
+                                                                    Some((fidx, fty)) if fty == cty => field_indices.push(*fidx),
+                                                                    Some((_, fty)) => {
+                                                                        ok = false;
+                                                                        self.refuse(
+                                                                            cx.file(),
+                                                                            item_span,
+                                                                            ids::TYPE_MISMATCH,
+                                                                            format!(
+                                                                                "shared `{}` binding `{}` has type `{}` here but `{}` in an earlier case of this arm",
+                                                                                words::CASE,
+                                                                                cname.text,
+                                                                                self.show(fty),
+                                                                                self.show(cty),
+                                                                            ),
+                                                                            ids::TYPE_MISMATCH.remedy(),
+                                                                        );
+                                                                        break;
+                                                                    }
+                                                                    None => {
+                                                                        ok = false;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if !ok && field_indices.len() != canon.len() {
+                                                            refused_case = true;
+                                                            self.refuse(
+                                                                cx.file(),
+                                                                item_span,
+                                                                ids::MATCH_CASE_FORM,
+                                                                format!("every case in a shared `{}` arm must bind the exact same names with matching types", words::CASE),
+                                                                ids::MATCH_CASE_FORM.remedy(),
+                                                            );
+                                                        } else if ok {
+                                                            alts.push(out::TaggedVariantAlt { variant: vid, field_indices });
+                                                        }
+                                                    } else {
+                                                        let mut canon_vec = Vec::new();
+                                                        let mut field_indices = Vec::new();
+                                                        for (bname, fidx, fty) in self.meter.each(bound) {
+                                                            canon_vec.push((bname, fty));
+                                                            field_indices.push(fidx);
+                                                        }
+                                                        canonical = Some(canon_vec);
+                                                        alts.push(out::TaggedVariantAlt { variant: vid, field_indices });
+                                                    }
+                                                }
+                                                None => refused_case = true,
+                                            }
+                                        }
+                                        _ => {
+                                            refused_case = true;
+                                            self.refuse(
+                                                cx.file(),
+                                                item_span,
+                                                ids::MATCH_CASE_FORM,
+                                                format!("a case of a `{}` on `{enum_name}` must name one of its declared cases", words::MATCH),
+                                                ids::MATCH_CASE_FORM.remedy(),
+                                            );
+                                        }
+                                    }
+                                }
+                                let mut binding_locals = Vec::new();
+                                if let Some(canon) = &canonical {
+                                    for (bname, bty) in self.meter.each(canon) {
+                                        let local = cx.declare_case_slot(bname.text.as_str(), bty.clone());
+                                        stats.local_names.push(bname.text.clone());
+                                        binding_locals.push(local);
+                                    }
+                                }
+                                let (c_steps, c_ret) = self.check_operation_block(
+                                    cx,
+                                    &case.steps,
+                                    returns,
+                                    stats,
+                                );
+                                for _ in self.meter.each(0..binding_locals.len()) {
+                                    cx.leave_case_slot();
+                                }
+                                all_return = all_return && c_ret;
+                                if !alts.is_empty() {
+                                    checked_cases.push((alts, binding_locals, c_steps));
+                                }
+                            }
+                            for (wspan, is_else) in self.meter.each(wildcard_spans) {
+                                let missing: Vec<String> = self
+                                    .tagged_enums
+                                    .get(enum_id.0)
+                                    .map(|info| {
+                                        self.meter
+                                            .each(info.variants.iter().enumerate())
+                                            .filter_map(|(vid, v)| (!covered.contains(&vid)).then(|| format!("`{}`", v.syntax.name.text)))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                self.meter.charge(missing.len());
+                                let word = if is_else { words::ELSE } else { "_" };
+                                let message = if missing.is_empty() {
+                                    format!("a `{}` on `{enum_name}` takes no wildcard `{word}`: every case is already listed explicitly", words::MATCH)
+                                } else {
+                                    format!(
+                                        "a `{}` on `{enum_name}` takes no wildcard `{word}`: list missing cases explicitly ({})",
+                                        words::MATCH,
+                                        missing.join(", "), // unmetered: charged above
+                                    )
+                                };
+                                self.refuse(cx.file(), wspan, ids::MATCH_ENUM_WILDCARD, message, ids::MATCH_ENUM_WILDCARD.remedy());
+                            }
+                            if !refused_case && covered.len() < variant_count {
+                                let missing: Vec<String> = self
+                                    .tagged_enums
+                                    .get(enum_id.0)
+                                    .map(|info| {
+                                        self.meter
+                                            .each(info.variants.iter().enumerate())
+                                            .filter_map(|(vid, v)| (!covered.contains(&vid)).then(|| format!("`{}`", v.syntax.name.text)))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                self.meter.charge(missing.len());
+                                self.refuse(
+                                    cx.file(),
+                                    *span,
+                                    ids::MATCH_NOT_EXHAUSTIVE,
+                                    format!("this `{}` does not cover {}", words::MATCH, missing.join(", ")), // unmetered: charged above
+                                    ids::MATCH_NOT_EXHAUSTIVE.remedy(),
+                                );
+                            } else if !refused_case {
+                                if all_return && !checked_cases.is_empty() {
+                                    returned = true;
+                                }
+                                out_steps.push(CheckedOpStep::MatchTaggedEnum {
                                     subject: subj,
                                     cases: checked_cases,
                                 });
@@ -3807,6 +4463,11 @@ impl<'a> Checker<'a> {
                 }
                 None
             }
+            Ty::TaggedEnum(_) => Some(format!(
+                "named `{}` `{}` cannot cross an `export operation` boundary yet",
+                words::ENUM,
+                self.show(ty),
+            )),
             other => Some(format!("`{}` cannot be represented as JSON", self.show(other))),
         }
     }
@@ -4103,6 +4764,7 @@ fn op_step_span(step: &syn::OperationStep) -> Span {
     match step {
         syn::OperationStep::Let { span, .. }
         | syn::OperationStep::If { span, .. }
+        | syn::OperationStep::IfCase { span, .. }
         | syn::OperationStep::Match { span, .. }
         | syn::OperationStep::Expr { span, .. } => *span,
     }

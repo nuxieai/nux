@@ -205,20 +205,29 @@ pub(crate) fn enums_of(one: &Ty, other: &Ty) -> Option<(EnumId, EnumId, bool)> {
 /// It recurses once for each level of the type, and a type is never more
 /// levels than the bound (`limit.type_nesting`) and one: each level is
 /// asked as it is built.
-pub(crate) fn depth(ty: &Ty, shapes: &[u32]) -> u32 {
-    depth_by(ty, &|shape| shapes.get(shape).copied())
+pub(crate) fn depth(ty: &Ty, shapes: &[u32], tagged_enums: &[u32]) -> u32 {
+    depth_by(
+        ty,
+        &|shape| shapes.get(shape).copied(),
+        &|decl| tagged_enums.get(decl).copied(),
+    )
 }
 
-/// [`depth`], each shape's row read through `shape`: the one count, for a
-/// caller that holds the rows another way (the checked program's).
-pub(crate) fn depth_by(ty: &Ty, shape: &dyn Fn(usize) -> Option<u32>) -> u32 {
+/// [`depth`], each shape's and tagged enum's row read through closures: the
+/// one count, for a caller that holds the rows another way (the checked program's).
+pub(crate) fn depth_by(
+    ty: &Ty,
+    shape: &dyn Fn(usize) -> Option<u32>,
+    tagged_enum: &dyn Fn(usize) -> Option<u32>,
+) -> u32 {
     let level = |depth: u32| Measure { size: 1, depth };
-    let holding = |inner: &Ty| Measure::holding([level(depth_by(inner, shape))]).depth;
+    let holding = |inner: &Ty| Measure::holding([level(depth_by(inner, shape, tagged_enum))]).depth;
     match ty {
         Ty::Optional(inner) | Ty::List(inner) => holding(inner),
         Ty::Map { value, .. } => holding(value),
-        Ty::Action(takes) => Measure::holding(takes.iter().map(|take| level(depth_by(take, shape)))).depth, // unmetered: at most one value
+        Ty::Action(takes) => Measure::holding(takes.iter().map(|take| level(depth_by(take, shape, tagged_enum)))).depth, // unmetered: at most one value
         Ty::Shape(of) => shape(of.0).unwrap_or(Measure::LEAF.depth),
+        Ty::TaggedEnum(of) => tagged_enum(of.0).unwrap_or(Measure::holding([Measure::LEAF]).depth),
         Ty::Entry | Ty::Params => entry_measure().depth,
         Ty::Router => router_measure().depth,
         Ty::Place => place_measure().depth,

@@ -1204,18 +1204,27 @@ impl<'a> Checker<'a> {
                     let is_root = top_level && nodes.len() == 1;
                     self.element(component, element, stack, is_root, top_level && nodes.len() > 1, named, &mut out);
                 }
-                syn::Node::If { .. } if held == Held::Paragraph => {
+                syn::Node::If { .. } | syn::Node::IfCase { .. } if held == Held::Paragraph => {
                     let file = self.site_file(Site::Component(component));
                     self.paragraph_holds(file, node);
                 }
-                syn::Node::If { span, keep: false, otherwise: Some(otherwise), .. } if otherwise.else_if().is_some() => {
+                syn::Node::If { span, keep: false, otherwise: Some(otherwise), .. }
+                | syn::Node::IfCase { span, keep: false, otherwise: Some(otherwise), .. }
+                    if otherwise.else_if().is_some() =>
+                {
                     self.view_chain_into(component, *span, node, stack, named, &mut out);
                 }
                 syn::Node::If { span, keep: true, condition, then, otherwise: Some(otherwise), .. } if otherwise.else_if().is_some() => {
                     self.view_keep_else_if(component, *span, condition, then, otherwise, stack, named);
                 }
+                syn::Node::IfCase { span, keep: true, head, written, then, otherwise: Some(otherwise), .. } if otherwise.else_if().is_some() => {
+                    self.view_keep_case_else_if(component, *span, head, written, then, otherwise, stack, named);
+                }
                 syn::Node::If { span, keep, condition, written, then, otherwise, comments: _ } => {
                     self.view_if_into(component, *span, *keep, condition, written, then, otherwise.as_ref(), stack, named, &mut out);
+                }
+                syn::Node::IfCase { span, keep, head, written, then, otherwise, comments: _ } => {
+                    self.view_if_case_into(component, *span, *keep, head, written, then, otherwise.as_ref(), stack, named, &mut out);
                 }
                 syn::Node::For { .. } if held == Held::Paragraph => {
                     let file = self.site_file(Site::Component(component));
@@ -1270,9 +1279,14 @@ impl<'a> Checker<'a> {
     }
 
     #[inline(never)]
+    fn push_boxed_view_node(out: &mut Vec<ViewNode>, node: Box<ViewNode>) {
+        out.push(*node);
+    }
+
+    #[inline(never)]
     fn view_chain_into(&mut self, component: usize, span: Span, node: &'a syn::Node, stack: bool, named: &mut Named<'a>, out: &mut Vec<ViewNode>) {
         if let Some(node) = self.view_chain(component, span, node, stack, named) {
-            out.push(node);
+            Self::push_boxed_view_node(out, node);
         }
     }
 
@@ -1296,6 +1310,146 @@ impl<'a> Checker<'a> {
             words::KEEP, words::IF, words::ELSE
         );
         self.refuse(file, otherwise.span, ids::VIEW_IF_ONE_ELEMENT, message, ids::VIEW_IF_ONE_ELEMENT.remedy());
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn view_keep_case_else_if(
+        &mut self,
+        component: usize,
+        span: Span,
+        head: &'a syn::IfCaseHead,
+        written: &'a str,
+        then: &'a [syn::Node],
+        otherwise: &'a syn::Nodes,
+        stack: bool,
+        named: &mut Named<'a>,
+    ) {
+        let mut sink = Vec::new();
+        self.view_if_case_into(component, span, true, head, written, then, None, stack, named, &mut sink);
+        let file = self.site_file(Site::Component(component));
+        let message = format!(
+            "`{0} {1}` does not take `{2} {1}`: write `{0} {1}` with at most a single `{2}` branch",
+            words::KEEP, words::IF, words::ELSE
+        );
+        self.refuse(file, otherwise.span, ids::VIEW_IF_ONE_ELEMENT, message, ids::VIEW_IF_ONE_ELEMENT.remedy());
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn view_if_case_into(
+        &mut self,
+        component: usize,
+        span: Span,
+        keep: bool,
+        head: &'a syn::IfCaseHead,
+        written: &'a str,
+        then: &'a [syn::Node],
+        otherwise: Option<&'a syn::Nodes>,
+        stack: bool,
+        named: &mut Named<'a>,
+        out: &mut Vec<ViewNode>,
+    ) {
+        let mut cx = self.cx(Site::Component(component));
+        let checked_head = self.check_if_case_head(&mut cx, head);
+        let file = cx.file();
+        let keep_with_binders = keep && !checked_head.binders.is_empty();
+        if keep_with_binders {
+            let names: Vec<&str> = self.meter.each(&checked_head.binders).map(|(n, _, _)| n.text.as_str()).collect();
+            self.meter.charge(names.len());
+            let bound = names.join(", "); // unmetered: charged above
+            let variant_name = self
+                .tagged_enums
+                .get(checked_head.of.0)
+                .and_then(|info| info.variants.get(checked_head.variant))
+                .map_or("case", |v| v.syntax.name.text.as_str());
+            let underscores = self
+                .tagged_enums
+                .get(checked_head.of.0)
+                .and_then(|info| info.variants.get(checked_head.variant))
+                .map(|v| {
+                    let u: Vec<&str> = self.meter.each(&v.fields).map(|_| "_").collect();
+                    self.meter.charge(u.len());
+                    u.join(", ") // unmetered: charged above
+                })
+                .unwrap_or_else(|| "_".to_string());
+            let subject_text = super::expected::spelled(&head.value).unwrap_or_else(|| "value".to_string());
+            let message = format!(
+                "`{keep_kw} {if_kw} {case_kw}` keeps its hidden subtree mounted while inactive and cannot bind payload variables ({bound}): use `{if_kw} {case_kw}` to mount when matched, or `{keep_kw} {if_kw} {subject_text} {is_kw} {variant_name}` / `{keep_kw} {if_kw} {case_kw} {variant_name}({underscores}) = {subject_text}` without payload bindings",
+                keep_kw = words::KEEP,
+                if_kw = words::IF,
+                case_kw = words::CASE,
+                is_kw = words::IS,
+            );
+            self.refuse(file, head.pattern_at, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
+        }
+        let mut pushed = 0usize;
+        if !checked_head.binders.is_empty() {
+            let group = self.alloc_matched_group();
+            for (bname, field_idx, fty) in self.meter.each(&checked_head.binders) {
+                self.meter.charge(written.len());
+                let (subj, extract) = if checked_head.refused || keep_with_binders {
+                    (None, None)
+                } else {
+                    (
+                        Some(checked_head.subject.clone()),
+                        Some(out::MatchedExtract {
+                            enum_id: checked_head.of,
+                            from: vec![(checked_head.variant, *field_idx)],
+                            ty: fty.clone(),
+                            subject_group: group,
+                        }),
+                    )
+                };
+                let id = self.alloc_matched(subj, extract);
+                self.view_matched.push((
+                    bname.text.as_str(),
+                    super::scope::Matched {
+                        subject: &head.value,
+                        ty: fty.clone(),
+                        id,
+                        refused: checked_head.refused || keep_with_binders,
+                        fact: None,
+                    },
+                ));
+                pushed = pushed.saturating_add(1);
+            }
+        }
+        let then_node = self.side(component, span, then, stack, named, Held::Side);
+        for _ in self.meter.each(0..pushed) {
+            self.view_matched.pop();
+        }
+        let else_node = match otherwise {
+            Some(otherwise) => self.side(component, otherwise.span, &otherwise.nodes, stack, named, Held::Side).map(Some),
+            None => Some(None),
+        };
+        if checked_head.refused || keep_with_binders {
+            return;
+        }
+        if let (Some(then_node), Some(else_node)) = (then_node, else_node) {
+            if keep
+                && (matches!(then_node.as_ref(), ViewNode::Children { .. })
+                    || else_node.as_deref().is_some_and(|arm| matches!(arm, ViewNode::Children { .. })))
+            {
+                let message = format!(
+                    "`{0} {1}` cannot directly wrap `{2}`: wrap `{2}` in a container element or use `{1}`",
+                    words::KEEP, words::IF, words::CHILDREN
+                );
+                self.refuse(file, span, ids::VIEW_IF_ONE_ELEMENT, message, ids::VIEW_IF_ONE_ELEMENT.remedy());
+            } else {
+                self.meter.charge(written.len());
+                let condition = out::Expr {
+                    span: head.pattern_at,
+                    ty: Ty::Boolean,
+                    kind: out::ExprKind::IsVariant {
+                        value: Box::new(checked_head.subject),
+                        of: checked_head.of,
+                        variant: checked_head.variant,
+                    },
+                };
+                out.push(ViewNode::If { span, keep, condition, written: written.to_string(), then: then_node, otherwise: else_node });
+            }
+        }
     }
 
     #[inline(never)]
@@ -1364,7 +1518,7 @@ impl<'a> Checker<'a> {
                 self.paragraph_holds(file, node);
             }
         } else if let Some(checked) = checked {
-            out.push(checked);
+            Self::push_boxed_view_node(out, checked);
         }
     }
 
@@ -1413,16 +1567,29 @@ impl<'a> Checker<'a> {
     /// conditions when none does: the `else`, or no arm when there is
     /// none. A chain of more sides than a region has arms is refused where
     /// it is written (`limit.plan`).
-    fn view_chain(&mut self, component: usize, span: Span, node: &'a syn::Node, stack: bool, named: &mut Named<'a>) -> Option<ViewNode> {
-        // Each `if` and `else if` side: where it is written, its
-        // condition, and what it shows; then the `else`'s lines.
-        let mut sides: Vec<(Span, &'a syn::Expr, &'a str, &'a [syn::Node], Held)> = Vec::new();
+    #[inline(never)]
+    fn view_chain(&mut self, component: usize, span: Span, node: &'a syn::Node, stack: bool, named: &mut Named<'a>) -> Option<Box<ViewNode>> {
+        enum ChainSide<'a> {
+            If { span: Span, condition: &'a syn::Expr, written: &'a str, then: &'a [syn::Node], held: Held },
+            IfCase { span: Span, head: &'a syn::IfCaseHead, written: &'a str, then: &'a [syn::Node], held: Held },
+        }
+        let mut sides: Vec<ChainSide<'a>> = Vec::new();
         let mut otherwise: Option<&'a syn::Nodes> = None;
         let mut next = Some((node, Held::Side));
-        while let Some((syn::Node::If { span, condition, written, then, otherwise: after, .. }, held)) = next {
+        while let Some((cur, held)) = next {
             self.meter.charge(1);
-            sides.push((*span, condition, written.as_str(), then.as_slice(), held));
             next = None;
+            let after = match cur {
+                syn::Node::If { span, condition, written, then, otherwise: after, .. } => {
+                    sides.push(ChainSide::If { span: *span, condition, written: written.as_str(), then: then.as_slice(), held });
+                    after
+                }
+                syn::Node::IfCase { span, head, written, then, otherwise: after, .. } => {
+                    sides.push(ChainSide::IfCase { span: *span, head, written: written.as_str(), then: then.as_slice(), held });
+                    after
+                }
+                _ => break,
+            };
             match after {
                 Some(after) => match after.else_if() {
                     Some(inner) => next = Some((inner, Held::ElseIf)),
@@ -1431,15 +1598,74 @@ impl<'a> Checker<'a> {
                 None => {}
             }
         }
-        let mut cx = self.cx(Site::Component(component));
         let mut checked = Vec::new();
-        for (at, condition, written, then, held) in self.meter.each(sides.iter().copied()) {
-            let condition = self.condition(&mut cx, condition, Condition::View);
-            let shows = self.side(component, at, then, stack, named, held);
-            checked.push((at, condition, written, shows));
+        for side in self.meter.each(sides) {
+            match side {
+                ChainSide::If { span: at, condition, written, then, held } => {
+                    let mut cx = self.cx(Site::Component(component));
+                    let condition = self.condition(&mut cx, condition, Condition::View);
+                    let shows = self.side(component, at, then, stack, named, held);
+                    checked.push((at, condition, written, shows));
+                }
+                ChainSide::IfCase { span: at, head, written, then, held } => {
+                    let mut cx = self.cx(Site::Component(component));
+                    let checked_head = self.check_if_case_head(&mut cx, head);
+                    let mut pushed = 0usize;
+                    if !checked_head.binders.is_empty() {
+                        let group = self.alloc_matched_group();
+                        for (bname, field_idx, fty) in self.meter.each(&checked_head.binders) {
+                            self.meter.charge(written.len());
+                            let (subj, extract) = if checked_head.refused {
+                                (None, None)
+                            } else {
+                                (
+                                    Some(checked_head.subject.clone()),
+                                    Some(out::MatchedExtract {
+                                        enum_id: checked_head.of,
+                                        from: vec![(checked_head.variant, *field_idx)],
+                                        ty: fty.clone(),
+                                        subject_group: group,
+                                    }),
+                                )
+                            };
+                            let id = self.alloc_matched(subj, extract);
+                            self.view_matched.push((
+                                bname.text.as_str(),
+                                super::scope::Matched {
+                                    subject: &head.value,
+                                    ty: fty.clone(),
+                                    id,
+                                    refused: checked_head.refused,
+                                    fact: None,
+                                },
+                            ));
+                            pushed = pushed.saturating_add(1);
+                        }
+                    }
+                    let shows = self.side(component, at, then, stack, named, held);
+                    for _ in self.meter.each(0..pushed) {
+                        self.view_matched.pop();
+                    }
+                    let condition = if checked_head.refused {
+                        super::poisoned(at)
+                    } else {
+                        out::Expr {
+                            span: head.pattern_at,
+                            ty: Ty::Boolean,
+                            kind: out::ExprKind::IsVariant {
+                                value: Box::new(checked_head.subject),
+                                of: checked_head.of,
+                                variant: checked_head.variant,
+                            },
+                        }
+                    };
+                    checked.push((at, condition, written, shows));
+                }
+            }
         }
+        let side_count = checked.len();
         let else_shows = otherwise.map(|otherwise| (otherwise.span, self.side(component, otherwise.span, &otherwise.nodes, stack, named, Held::Side)));
-        let arms = sides.len().saturating_add(usize::from(otherwise.is_some()));
+        let arms = side_count.saturating_add(usize::from(otherwise.is_some()));
         if arms > MAX_ARMS as usize {
             let file = self.site_file(Site::Component(component));
             let message = format!("this `{}` has {arms} sides, and an `{0}` in a view shows one of at most {MAX_ARMS}", words::IF);
@@ -1449,7 +1675,7 @@ impl<'a> Checker<'a> {
         let position = |at: Span, index: usize| out::Expr { span: at, ty: Ty::Number, kind: out::ExprKind::Number(f64::from(u32::try_from(index).unwrap_or(MAX_ARMS))) };
         // The subject, built from the last condition out: the count of
         // conditions when none holds.
-        let mut subject = position(span, sides.len());
+        let mut subject = position(span, side_count);
         let mut cases = Vec::new();
         for (index, (at, condition, written, shows)) in self.meter.each(checked.into_iter().enumerate().rev()) {
             let shows = shows?;
@@ -1466,7 +1692,7 @@ impl<'a> Checker<'a> {
         if let Some((at, shows)) = else_shows {
             cases.push(out::ShownCase { span: at, written: String::new(), shows: shows? });
         }
-        Some(ViewNode::Match { span, chosen: Chosen::Conditions { otherwise: otherwise.is_some() }, arm: subject, cases })
+        Some(Self::box_view_match(span, Chosen::Conditions { otherwise: otherwise.is_some() }, subject, cases))
     }
 
     /// A view's `match`, written at `span`: the value matched and each
@@ -1480,6 +1706,63 @@ impl<'a> Checker<'a> {
     /// values ([`syn::Chooser::held`]) is refused with the choice of a
     /// value shown in an element. A `match` of more cases than a region
     /// has arms is refused where it is written (`limit.plan`).
+    #[inline(never)]
+    fn push_view_tagged_enum_binders(
+        &mut self,
+        decided: &super::expr::Decided<'a>,
+        enum_id: out::TaggedEnumId,
+        index: usize,
+        value: &'a syn::Expr,
+        written: &str,
+    ) -> usize {
+        let mut pushed = 0usize;
+        if let Some(arm_binds) = decided.arm_bindings.get(index)
+            && !arm_binds.is_empty()
+        {
+            let group = self.alloc_matched_group();
+            let alts = match decided.patterns.get(index) {
+                Some(out::Pattern::TaggedVariant { alts, .. }) => alts.as_slice(),
+                _ => &[],
+            };
+            for (b_idx, (bname, bty)) in self.meter.each(arm_binds.iter().enumerate()) {
+                let from: Vec<(usize, usize)> = self
+                    .meter
+                    .each(alts)
+                    .filter_map(|alt| alt.field_indices.get(b_idx).map(|&fidx| (alt.variant, fidx)))
+                    .collect();
+                self.meter.charge(written.len());
+                let refused_subj = is_poison(&decided.subject.ty);
+                let (subj, extract) = if refused_subj {
+                    (None, None)
+                } else {
+                    (
+                        Some(decided.subject.clone()),
+                        Some(out::MatchedExtract {
+                            enum_id,
+                            from,
+                            ty: bty.clone(),
+                            subject_group: group,
+                        }),
+                    )
+                };
+                let id = self.alloc_matched(subj, extract);
+                self.view_matched.push((
+                    bname.text.as_str(),
+                    super::scope::Matched {
+                        subject: value,
+                        ty: bty.clone(),
+                        id,
+                        refused: refused_subj,
+                        fact: None,
+                    },
+                ));
+                pushed = pushed.saturating_add(1);
+            }
+        }
+        pushed
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn view_match(
         &mut self,
@@ -1492,7 +1775,7 @@ impl<'a> Checker<'a> {
         chooser: &'a syn::Chooser,
         stack: bool,
         named: &mut Named<'a>,
-    ) -> Option<ViewNode> {
+    ) -> Option<Box<ViewNode>> {
         let mut cx = self.cx(Site::Component(component));
         // unmetered: one for each case, which `cases` charges as it decides it
         let heads: Vec<CaseAt<'a>> = cases.iter().map(|case| CaseAt { at: case.at, pattern: &case.pattern, sets: None, asks: None }).collect();
@@ -1508,9 +1791,18 @@ impl<'a> Checker<'a> {
         // The id each case's `case some(v)` declares its name by.
         let mut ids: Vec<Option<usize>> = Vec::new();
         for (index, case) in self.meter.each(cases.iter().enumerate()) {
-            if decided.option && case.nodes.is_empty() {
+            if (decided.option || decided.tagged_enum.is_some()) && case.nodes.is_empty() {
                 shown.push(None);
                 ids.push(None);
+                continue;
+            }
+            if let Some(enum_id) = decided.tagged_enum {
+                ids.push(None);
+                let pushed = self.push_view_tagged_enum_binders(&decided, enum_id, index, value, written);
+                shown.push(Some(self.side(component, case.span, &case.nodes, stack, named, Held::Case)));
+                for _ in self.meter.each(0..pushed) {
+                    self.view_matched.pop();
+                }
                 continue;
             }
             // The local `case some(v)` declares, in reach in every part of
@@ -1580,20 +1872,47 @@ impl<'a> Checker<'a> {
         for (((case, pattern), shows), declares) in self.meter.each(rows) {
             let index = if shows.is_some() { out_cases.len() } else { count };
             let position = out::Expr { span: case.at, ty: Ty::Number, kind: out::ExprKind::Number(f64::from(u32::try_from(index).unwrap_or(MAX_ARMS))) };
-            arms.push(out::Case { span: case.span, pattern, value: position, declares });
+            // The arm-index expression only computes `0..count` and never reads
+            // payload binders, so clear `field_indices` to avoid dead extractions.
+            let arm_pattern = match pattern {
+                out::Pattern::TaggedVariant { of, alts } => out::Pattern::TaggedVariant {
+                    of,
+                    alts: self
+                        .meter
+                        .each(alts)
+                        .map(|alt| out::TaggedVariantAlt { variant: alt.variant, field_indices: Vec::new() })
+                        .collect(),
+                },
+                other => other,
+            };
+            arms.push(out::Case { span: case.span, pattern: arm_pattern, value: position, declares, bindings: Vec::new() });
             if let Some(shows) = shows {
                 self.meter.charge(case.written.len());
                 out_cases.push(out::ShownCase { span: case.span, written: case.written.clone(), shows });
             }
         }
         let arm = out::Expr { span: decided.subject.span, ty: Ty::Number, kind: out::ExprKind::Match { value: Box::new(decided.subject), cases: arms } };
-        Some(ViewNode::Match { span, chosen: Chosen::Value(written.to_string()), arm, cases: out_cases })
+        Some(Self::box_view_match(span, Chosen::Value(written.to_string()), arm, out_cases))
+    }
+
+    #[inline(never)]
+    fn box_view_match(span: Span, chosen: Chosen, arm: out::Expr, cases: Vec<out::ShownCase>) -> Box<ViewNode> {
+        Box::new(ViewNode::Match { span, chosen, arm, cases })
+    }
+
+    #[inline(never)]
+    fn pop_side_node(checked: &mut Vec<ViewNode>) -> Option<Box<ViewNode>> {
+        match checked.pop() {
+            Some(node @ (ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::Children { .. })) => Some(Box::new(node)),
+            _ => None,
+        }
     }
 
     /// One side of a view's `if`, or one case of a view's `match` (`held`
     /// says which), written at `span`: one element or one use, which a
     /// plan's region shows and hides as one object, a child of what holds
     /// the `if` or the `match`.
+    #[inline(never)]
     fn side(&mut self, component: usize, span: Span, nodes: &'a [syn::Node], stack: bool, named: &mut Named<'a>, held: Held) -> Option<Box<ViewNode>> {
         self.in_side = self.in_side.saturating_add(1);
         let mut checked = self.view_nodes(component, nodes, stack, held, named);
@@ -1612,10 +1931,7 @@ impl<'a> Checker<'a> {
             self.refuse(file, span, ids::VIEW_IF_ONE_ELEMENT, message, ids::VIEW_IF_ONE_ELEMENT.remedy());
             return None;
         }
-        match checked.pop() {
-            Some(node @ (ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::Children { .. })) => Some(Box::new(node)),
-            _ => None,
-        }
+        Self::pop_side_node(&mut checked)
     }
 
     /// Refuses a line beneath a paragraph that is not a `text` run
@@ -4342,7 +4658,7 @@ impl<'a> Checker<'a> {
         for child in self.meter.each(&element.children) {
             let child_at = match child {
                 syn::Node::Element(child) => child.span,
-                syn::Node::If { span, .. } | syn::Node::For { span, .. } | syn::Node::Match { span, .. } => *span,
+                syn::Node::If { span, .. } | syn::Node::IfCase { span, .. } | syn::Node::For { span, .. } | syn::Node::Match { span, .. } => *span,
             };
             self.use_content(file, tag, child_at);
         }
@@ -7954,7 +8270,7 @@ impl<'a> Checker<'a> {
             for child in self.meter.each(&element.children) {
                 let at = match child {
                     syn::Node::Element(child) => child.span,
-                    syn::Node::If { span, .. } | syn::Node::For { span, .. } | syn::Node::Match { span, .. } => *span,
+                    syn::Node::If { span, .. } | syn::Node::IfCase { span, .. } | syn::Node::For { span, .. } | syn::Node::Match { span, .. } => *span,
                 };
                 self.use_content(file, &name.text, at);
             }
@@ -8358,6 +8674,7 @@ impl<'a> Checker<'a> {
                 | Kind::Unwrap(of)
                 | Kind::Not(of)
                 | Kind::Negative(of)
+                | Kind::IsVariant { value: of, .. }
                 | Kind::As(of)
                 | Kind::Given { value: of, .. } => work.push((of, outer_span)),
                 Kind::Index { of, index } => {
@@ -8372,6 +8689,11 @@ impl<'a> Checker<'a> {
                     }
                     if let Some(base) = spread.as_deref() {
                         work.push((base, outer_span));
+                    }
+                }
+                Kind::Call(Call::TaggedVariant { arguments, .. }) => {
+                    for arg in self.meter.each(arguments.iter().rev()) {
+                        work.push((arg, outer_span));
                     }
                 }
                 Kind::Call(Call::Function { arguments, .. }) => {
@@ -8410,7 +8732,12 @@ impl<'a> Checker<'a> {
                     work.push((body, outer_span));
                     work.push((list, outer_span));
                 }
-                Kind::Call(Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value }) => {
+                Kind::Call(
+                    Call::BuiltinContains { list, value }
+                    | Call::BuiltinRemove { list, value }
+                    | Call::BuiltinAppend { list, value }
+                    | Call::BuiltinToggle { list, value },
+                ) => {
                     work.push((value, outer_span));
                     work.push((list, outer_span));
                 }
@@ -10023,7 +10350,7 @@ pub(super) fn for_word(span: Span) -> Span {
 pub(super) fn node_word(node: &syn::Node) -> (Span, &str) {
     match node {
         syn::Node::Element(element) => (element.tag.span, element.tag.text.as_str()),
-        syn::Node::If { span, .. } => (along(span.start, count(words::IF)), words::IF),
+        syn::Node::If { span, .. } | syn::Node::IfCase { span, .. } => (along(span.start, count(words::IF)), words::IF),
         syn::Node::For { span, .. } => (for_word(*span), words::FOR),
         syn::Node::Match { span, .. } => (along(span.start, count(words::MATCH)), words::MATCH),
     }

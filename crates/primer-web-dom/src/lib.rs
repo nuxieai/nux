@@ -159,6 +159,9 @@ pub enum DeclaredEntryType {
         key: Box<DeclaredEntryType>,
         value: Box<DeclaredEntryType>,
     },
+    TaggedEnum {
+        variants: Vec<(String, Vec<(String, DeclaredEntryType)>)>,
+    },
 }
 
 impl DeclaredEntryType {
@@ -223,6 +226,33 @@ impl DeclaredEntryType {
                 let _ = write!(out, "{sep}\"value\"{kv}");
                 value.write_json(out, compact);
                 out.push('}');
+            }
+            DeclaredEntryType::TaggedEnum { variants } => {
+                let _ = write!(out, "{{\"kind\"{kv}\"tagged_enum\"{sep}\"variants\"{kv}[");
+                for (vi, (vname, vfields)) in variants.iter().enumerate() {
+                    if vi > 0 {
+                        out.push_str(sep);
+                    }
+                    let _ = write!(
+                        out,
+                        "{{\"name\"{kv}{}{sep}\"fields\"{kv}[",
+                        js_string(vname)
+                    );
+                    for (fi, (fname, fty)) in vfields.iter().enumerate() {
+                        if fi > 0 {
+                            out.push_str(sep);
+                        }
+                        let _ = write!(
+                            out,
+                            "{{\"name\"{kv}{}{sep}\"type\"{kv}",
+                            js_string(fname)
+                        );
+                        fty.write_json(out, compact);
+                        out.push('}');
+                    }
+                    out.push_str("]}");
+                }
+                out.push_str("]}");
             }
         }
     }
@@ -819,6 +849,24 @@ fn lower_declared_type(
                 remaining_nodes,
             )?),
         }),
+        TypeKind::TaggedEnum { variants } => {
+            let mut out_variants = Vec::new();
+            for vid in variants.iter() {
+                if let Some(vrow) = tables.variants.get(vid.index()) {
+                    let vname = tables.string(vrow.name).unwrap_or("").to_owned();
+                    let mut out_fields = Vec::new();
+                    for fid in vrow.fields.iter() {
+                        if let Some(frow) = tables.variant_fields.get(fid.index()) {
+                            let fname = tables.string(frow.name).unwrap_or("").to_owned();
+                            let fty = lower_declared_type(tables, frow.ty, next_depth, remaining_nodes)?;
+                            out_fields.push((fname, fty));
+                        }
+                    }
+                    out_variants.push((vname, out_fields));
+                }
+            }
+            Ok(DeclaredEntryType::TaggedEnum { variants: out_variants })
+        }
     }
 }
 
@@ -1013,7 +1061,7 @@ fn compile_plan_inner(
     let asset_digests = normalize_asset_digests(&options.asset_digests)?;
     let mut css = CssEmitter::with_asset_digests(asset_digests.clone());
     let mut collector = ViewManifestCollector::default();
-    let mut emit_ctx = EmitCtx::new();
+    let mut emit_ctx = EmitCtx::with_max_value_size(plan.limits().max_value_size);
 
     let components_js = emit_components(
         tables,

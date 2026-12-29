@@ -2000,6 +2000,8 @@ fn is_literal_expr(expr: &syn::Expr) -> bool {
         syn::ExprKind::Name(_)
         | syn::ExprKind::Field { .. }
         | syn::ExprKind::Index { .. }
+        | syn::ExprKind::QualifiedCall { .. }
+        | syn::ExprKind::Is { .. }
         | syn::ExprKind::Template(_)
         | syn::ExprKind::If { .. }
         | syn::ExprKind::Match { .. }
@@ -2063,7 +2065,7 @@ fn validate_builtin_element_tree(element: &syn::Element, file: &str) -> Result<(
     for child in &element.children {
         match child {
             Node::Element(child_el) => validate_builtin_element_tree(child_el, file)?,
-            Node::If { span, .. } | Node::For { span, .. } | Node::Match { span, .. } => {
+            Node::If { span, .. } | Node::IfCase { span, .. } | Node::For { span, .. } | Node::Match { span, .. } => {
                 return Err(refuse(
                     ids::SYNTAX_EXPECTED,
                     file,
@@ -2121,7 +2123,7 @@ fn is_literal_element_tree(element: &syn::Element) -> bool {
                     return false;
                 }
             }
-            Node::If { .. } | Node::For { .. } | Node::Match { .. } => return false,
+            Node::If { .. } | Node::IfCase { .. } | Node::For { .. } | Node::Match { .. } => return false,
         }
     }
     true
@@ -2283,7 +2285,7 @@ fn find_syn_element_in_nodes(nodes: &[Node], span: Span) -> Option<&syn::Element
                     return Some(found);
                 }
             }
-            Node::If { then, otherwise, .. } => {
+            Node::If { then, otherwise, .. } | Node::IfCase { then, otherwise, .. } => {
                 if let Some(found) = find_syn_element_in_nodes(then, span) {
                     return Some(found);
                 }

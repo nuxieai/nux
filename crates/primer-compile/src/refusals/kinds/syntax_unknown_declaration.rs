@@ -11,7 +11,7 @@ pub(crate) const READER: bool = true;
 pub const SYNTAX_UNKNOWN_DECLARATION: Kind = Kind {
     id: "syntax.unknown_declaration",
     unit: Unit::Place,
-    rule: "Top-level lines start with `use`, `component`, `shape`, `type`, `resource`, `send`, `source`, `event`, `goal`, `fn`, `operation`, `derive`, `style`, `theme`, `font`, `keyframes`, `haptic`, `take`, `preview`, `person` or `routes`, or `test` (in test files); component lines start with `props`, `state`, `derive`, `mutation`, `action`, `slot`, `view`, `animator`, `on` or `task`.",
+    rule: "Top-level lines start with `use`, `component`, `enum`, `shape`, `type`, `resource`, `send`, `source`, `event`, `goal`, `fn`, `operation`, `derive`, `style`, `theme`, `font`, `keyframes`, `haptic`, `take`, `preview`, `person` or `routes`, or `test` (in test files); component lines start with `props`, `state`, `derive`, `mutation`, `action`, `slot`, `view`, `animator`, `on` or `task`.",
     fix: "Start the line with a declaration its place takes, or take the line out; a value worked out from others is a `derive`.",
     wrong: wrong(main!("\
 component App

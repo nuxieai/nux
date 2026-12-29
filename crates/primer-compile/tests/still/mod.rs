@@ -303,6 +303,7 @@ fn written(ty: &Ty, checked: &Checked) -> Option<String> {
         Ty::Moment => "moment".to_string(),
         Ty::Enum(id) => enum_written(checked, *id)?,
         Ty::Shape(id) => checked.shapes.get(id.0)?.name.text.clone(),
+        Ty::TaggedEnum(id) => checked.tagged_enums.get(id.0)?.name.text.clone(),
         Ty::List(inner) => format!("{}[]", written(inner, checked)?),
         Ty::Optional(inner) => format!("option<{}>", written(inner, checked)?),
         Ty::Map { key: Key::Enum(id), value } => format!("map({}, {})", enum_written(checked, *id)?, written(value, checked)?),

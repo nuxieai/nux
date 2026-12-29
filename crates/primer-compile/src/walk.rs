@@ -466,7 +466,7 @@ fn walk_nodes<'a>(nodes: &'a [Node], parent: Option<usize>, ctx: &WalkCtx<'_>, i
                     }
                 }
             }
-            Node::If { then, otherwise, .. } => {
+            Node::If { then, otherwise, .. } | Node::IfCase { then, otherwise, .. } => {
                 walk_nodes(then, parent, ctx, items);
                 if let Some(otherwise) = otherwise {
                     walk_nodes(&otherwise.nodes, parent, ctx, items);
@@ -915,6 +915,20 @@ fn hash_node(h: &mut Fnv64, node: &Node, ctx: &WalkCtx<'_>) {
                 None => h.bool(false),
             }
         }
+        Node::IfCase { keep, head, then, otherwise, .. } => {
+            h.tag(0x34);
+            h.bool(*keep);
+            hash_pattern(h, &head.pattern);
+            hash_expr(h, &head.value);
+            hash_node_slice(h, then, ctx);
+            match otherwise {
+                Some(otherwise) => {
+                    h.bool(true);
+                    hash_node_slice(h, &otherwise.nodes, ctx);
+                }
+                None => h.bool(false),
+            }
+        }
         Node::For { item, index, list, attributes, body, .. } => {
             h.tag(0x32);
             h.str(&item.text);
@@ -1023,6 +1037,27 @@ fn hash_pattern(h: &mut Fnv64, pattern: &Pattern) {
             h.tag(6);
             h.str(&name.text);
         }
+        Pattern::Variant { qualifier, name, binders } => {
+            h.tag(8);
+            match qualifier {
+                Some(q) => {
+                    h.bool(true);
+                    h.str(&q.text);
+                }
+                None => h.bool(false),
+            }
+            h.str(&name.text);
+            match binders {
+                Some(bs) => {
+                    h.bool(true);
+                    h.usize(bs.len());
+                    for b in bs {
+                        h.str(&b.text);
+                    }
+                }
+                None => h.bool(false),
+            }
+        }
         Pattern::Or(items) => {
             h.tag(7);
             h.u64(items.len() as u64);
@@ -1123,6 +1158,24 @@ fn hash_expr(h: &mut Fnv64, expr: &Expr) {
             h.tag(16);
             h.str(&name.text);
             hash_arguments(h, arguments);
+        }
+        ExprKind::QualifiedCall { target, name, arguments } => {
+            h.tag(23);
+            hash_expr(h, target);
+            h.str(&name.text);
+            hash_arguments(h, arguments);
+        }
+        ExprKind::Is { value, qualifier, variant } => {
+            h.tag(24);
+            hash_expr(h, value);
+            match qualifier {
+                Some(q) => {
+                    h.bool(true);
+                    h.str(&q.text);
+                }
+                None => h.bool(false),
+            }
+            h.str(&variant.text);
         }
         ExprKind::Lambda { receives, value } => {
             h.tag(17);
