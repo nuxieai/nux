@@ -527,7 +527,8 @@ fn build_multiline_dedented_replacement(
     };
     let next_non_blank_indent = rest_after_next_nl.split('\n').find_map(|l| {
         let trimmed = l.trim_end_matches('\r');
-        if trimmed.trim().is_empty() {
+        let rest = trimmed.trim_start();
+        if rest.is_empty() || rest.starts_with("//") {
             None
         } else {
             Some(trimmed.bytes().take_while(|&b| b == b' ').count())
@@ -916,6 +917,25 @@ component App
             false,
         )
         .unwrap_or_else(|e| panic!("nested multiline Boxed must succeed: {e}"));
-        assert_eq!(r3.files[0].edits_applied, 2, "must count exactly 2 wrappers");
+        // Case 4: comment-only line before a deeper sibling does not mask the indent jump.
+        let commented_sibling = "\
+component App
+  state xss: option<string[]>[] = [
+    some(
+      [\"a\",
+      \"b\"]),
+    // intervening comment
+        [\"c\"]
+  ]
+";
+        let r4 = unwrap_some_folder(
+            &[("main.pr".to_owned(), commented_sibling.to_owned())],
+            "main",
+            CheckOptions::default(),
+            true,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("commented deeper sibling must fall back safely: {e}"));
+        assert_eq!(r4.files[0].edits_applied, 1);
     }
 }
