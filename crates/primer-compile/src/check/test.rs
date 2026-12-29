@@ -5875,40 +5875,6 @@ impl<'a> Checker<'a> {
             self.refuse(file, at, ids::TEST_VALUE_NOT_FIXED, message, fix);
             return None;
         }
-        if self.collect_refs
-            && held.path.is_empty()
-            && let Held::Derive(derive_idx) = held.held
-            && self
-                .components
-                .get(root)
-                .and_then(|info| info.derive_values.get(derive_idx))
-                .and_then(Option::as_ref)
-                .is_some_and(|body| self.is_entry_name_expr(Some(root), body))
-        {
-            let unwrapped_text = match &value.kind {
-                syn::ExprKind::Text(text) => Some((text.as_str(), value.span)),
-                syn::ExprKind::Call { name, arguments } if name.text == words::SOME => {
-                    match arguments.as_slice() {
-                        [syn::Argument { name: None, value: inner, .. }] => match &inner.kind {
-                            syn::ExprKind::Text(text) => Some((text.as_str(), inner.span)),
-                            _ => None,
-                        },
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            if let Some((route_name, text_span)) = unwrapped_text
-                && let Some(route_idx) = self.table.as_ref().and_then(|t| t.by_name.get(route_name).copied())
-            {
-                self.record_quoted_ref(
-                    file,
-                    text_span,
-                    crate::refs::SymbolId::Route { component: ComponentId(self.root), index: route_idx },
-                    crate::refs::RefKind::RouteRef,
-                );
-            }
-        }
         Some(TestDoes::ExpectState { read: held, equal, value: checked })
     }
 

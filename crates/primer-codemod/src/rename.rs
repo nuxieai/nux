@@ -11,10 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use primer_compile::checked::{
-    Call, Checked, ComponentId, EntryField, Expr, ExprKind, Field, FileId, Fill, Press, Read,
-    RouterCall, ShapeId, Shown, Step, TestDoes, ViewNode,
-};
+use primer_compile::checked::{Checked, ComponentId, FileId, ShapeId};
 use primer_compile::diff::{
     SemanticDiff, diff_programs, diff_surfaces, summarize, summarize_with_symbol_rename,
 };
@@ -318,8 +315,7 @@ pub fn rename_folder(
                         .get(c.file.0)
                         .cloned()
                         .unwrap_or_else(|| format!("<file:{}>", c.file.0));
-                    let selector_hint =
-                        before_index.disambiguated_selector(c, &candidates, &file_paths);
+                    let selector_hint = before_index.disambiguated_selector(c, &file_paths);
                     AmbiguousCandidate {
                         qualified_name: selector_hint,
                         kind: c.kind.as_str(),
@@ -357,7 +353,7 @@ pub fn rename_folder(
     }
 
     if def.kind == SymbolKind::Route {
-        check_route_name_escape(&before, before_index, &def, new_name)?;
+        check_route_name_reads_safety(&before, before_index, &def, new_name)?;
     }
 
     check_static_collisions(before_index, &def, new_name, &file_paths)?;
@@ -951,649 +947,63 @@ const fn span_key(file: FileId, span: Span) -> SpanKey {
     )
 }
 
-/// Fail-closed safety check for route renames: if `entry.name` escapes into an
-/// untracked binding (state assignment, action `let`, function/prop/action call,
-/// shape/list literal) AND the program (or its stories/tests) still contains an
-/// unrewritten equality/inequality comparison against the old route-name literal,
-/// refuse the rename instead of silently changing runtime behavior.
-fn check_route_name_escape(
+/// Fail-closed safety check for route renames built directly on the compiler's
+/// exhaustive `entry_name_reads` and `direct_route_compares` index:
+///
+/// 1. Every dynamic `entry.name` read outside built-in `for e in stack(nav)`
+///    dispatch must be directly consumed by an equality/inequality comparison
+///    against a string literal (`entry.name == "x"`, `entry.name != "x"`, or
+///    `top(nav)?.name == some("x")`). Any read that escapes into coalescing
+///    (`??`), general `match`/`if`, a `derive`/`state`/`let`, a prop, rendered
+///    text, or any call is refused fail-closed.
+/// 2. No direct `entry.name` comparison may already compare against `new_name`,
+///    since renaming `def.name -> new_name` would change that comparison's truth
+///    value.
+fn check_route_name_reads_safety(
     before: &Checked,
     before_index: &SymbolIndex,
     def: &SymbolDef,
     new_name: &str,
 ) -> Result<(), RenameRefusal> {
-    let rewritten_spans: BTreeSet<SpanKey> = before_index
-        .refs_for(def.id)
-        .into_iter()
-        .map(|r| span_key(r.file, r.span))
+    let direct_consumed: BTreeSet<SpanKey> = before_index
+        .direct_route_compares
+        .iter()
+        .map(|cmp| span_key(cmp.file, cmp.field_span))
         .collect();
 
-    if !checked_has_escaping_entry_name(before) {
-        return Ok(());
+    for &(file, span) in &before_index.entry_name_reads {
+        if !direct_consumed.contains(&span_key(file, span)) {
+            let file_name = before
+                .files
+                .get(file.0)
+                .map_or("<file>", |f| f.path.as_str());
+            return Err(RenameRefusal::BehavioralDrift {
+                summary: format!(
+                    "cannot prove renaming route `{}` to `{new_name}` preserves behavior: `entry.name` is read dynamically outside a direct literal comparison at `{file_name}:{}:{}`",
+                    def.name, span.start.line, span.start.column
+                ),
+                diff: SemanticDiff::default(),
+            });
+        }
     }
 
-    if let Some((file, span)) =
-        find_unrewritten_route_literal_comparison(before, &def.name, &rewritten_spans)
-    {
-        let file_name = before
-            .files
-            .get(file.0)
-            .map_or("<file>", |f| f.path.as_str());
-        return Err(RenameRefusal::BehavioralDrift {
-            summary: format!(
-                "cannot prove renaming route `{}` to `{new_name}` preserves behavior: `entry.name` flows into a non-local binding or call while an unrewritten comparison against `\"{}\"` remains at `{file_name}:{}:{}`",
-                def.name, def.name, span.start.line, span.start.column
-            ),
-            diff: SemanticDiff::default(),
-        });
+    for cmp in &before_index.direct_route_compares {
+        if cmp.literal == new_name {
+            let file_name = before
+                .files
+                .get(cmp.file.0)
+                .map_or("<file>", |f| f.path.as_str());
+            return Err(RenameRefusal::BehavioralDrift {
+                summary: format!(
+                    "cannot rename route `{}` to `{new_name}`: direct `entry.name` comparison against `\"{new_name}\"` at `{file_name}:{}:{}` would change truth value",
+                    def.name, cmp.literal_span.start.line, cmp.literal_span.start.column
+                ),
+                diff: SemanticDiff::default(),
+            });
+        }
     }
 
     Ok(())
-}
-
-fn expr_contains_entry_name(
-    checked: &Checked,
-    component: Option<usize>,
-    expr: &Expr,
-    depth: usize,
-) -> bool {
-    if depth >= 32 {
-        return false;
-    }
-    let next = depth.saturating_add(1);
-    match &expr.kind {
-        ExprKind::Field {
-            field: Field::Entry(EntryField::Name),
-            ..
-        } => true,
-        ExprKind::Read(Read::Derive(idx)) => component
-            .and_then(|c| checked.components.get(c))
-            .and_then(|comp| comp.derives.get(*idx))
-            .is_some_and(|d| expr_contains_entry_name(checked, component, &d.value, next)),
-        ExprKind::Read(Read::Matched(id)) => checked
-            .matched
-            .get(*id)
-            .and_then(Option::as_ref)
-            .is_some_and(|e| expr_contains_entry_name(checked, component, e, next)),
-        ExprKind::As(inner)
-        | ExprKind::Unwrap(inner)
-        | ExprKind::Not(inner)
-        | ExprKind::Negative(inner)
-        | ExprKind::Given { value: inner, .. }
-        | ExprKind::Field { of: inner, .. } => {
-            expr_contains_entry_name(checked, component, inner, next)
-        }
-        ExprKind::Index { of, index } => {
-            expr_contains_entry_name(checked, component, of, next)
-                || expr_contains_entry_name(checked, component, index, next)
-        }
-        ExprKind::Binary {
-            operator: primer_compile::syntax::Operator::Equal | primer_compile::syntax::Operator::NotEqual,
-            ..
-        } => false,
-        ExprKind::Binary { left, right, .. } => {
-            expr_contains_entry_name(checked, component, left, next)
-                || expr_contains_entry_name(checked, component, right, next)
-        }
-        ExprKind::If {
-            condition,
-            then,
-            otherwise,
-        } => {
-            expr_contains_entry_name(checked, component, condition, next)
-                || expr_contains_entry_name(checked, component, then, next)
-                || expr_contains_entry_name(checked, component, otherwise, next)
-        }
-        ExprKind::Match { value, cases } => {
-            expr_contains_entry_name(checked, component, value, next)
-                || cases
-                    .iter()
-                    .any(|c| expr_contains_entry_name(checked, component, &c.value, next))
-        }
-        ExprKind::List(items) => items
-            .iter()
-            .any(|item| expr_contains_entry_name(checked, component, item, next)),
-        ExprKind::Template(parts) => parts.iter().any(|p| match p {
-            primer_compile::checked::Part::Value(v) => {
-                expr_contains_entry_name(checked, component, v, next)
-            }
-            primer_compile::checked::Part::Text(_) => false,
-        }),
-        ExprKind::Call(call) => match call {
-            Call::Function { arguments, .. } => arguments
-                .iter()
-                .any(|a| expr_contains_entry_name(checked, component, &a.value, next)),
-            Call::Shape { fields, .. } => fields
-                .iter()
-                .any(|f| expr_contains_entry_name(checked, component, f, next)),
-            Call::Router(RouterCall::Path { values, .. }) => values
-                .iter()
-                .any(|v| expr_contains_entry_name(checked, component, v, next)),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn expr_escapes_entry_name(
-    checked: &Checked,
-    component: Option<usize>,
-    expr: &Expr,
-    depth: usize,
-) -> bool {
-    if depth >= 32 {
-        return false;
-    }
-    let next = depth.saturating_add(1);
-    match &expr.kind {
-        ExprKind::Call(Call::Function { arguments, .. }) => arguments
-            .iter()
-            .any(|a| expr_contains_entry_name(checked, component, &a.value, 0)),
-        ExprKind::Call(Call::Shape { fields, .. }) => fields
-            .iter()
-            .any(|f| expr_contains_entry_name(checked, component, f, 0)),
-        ExprKind::List(items) => items
-            .iter()
-            .any(|item| expr_contains_entry_name(checked, component, item, 0)),
-        ExprKind::Binary { left, right, .. } => {
-            expr_escapes_entry_name(checked, component, left, next)
-                || expr_escapes_entry_name(checked, component, right, next)
-        }
-        ExprKind::If {
-            condition,
-            then,
-            otherwise,
-        } => {
-            expr_escapes_entry_name(checked, component, condition, next)
-                || expr_escapes_entry_name(checked, component, then, next)
-                || expr_escapes_entry_name(checked, component, otherwise, next)
-        }
-        ExprKind::Match { value, cases } => {
-            expr_escapes_entry_name(checked, component, value, next)
-                || cases
-                    .iter()
-                    .any(|c| expr_escapes_entry_name(checked, component, &c.value, next))
-        }
-        ExprKind::As(inner)
-        | ExprKind::Unwrap(inner)
-        | ExprKind::Not(inner)
-        | ExprKind::Negative(inner)
-        | ExprKind::Field { of: inner, .. } => {
-            expr_escapes_entry_name(checked, component, inner, next)
-        }
-        _ => false,
-    }
-}
-
-fn steps_escape_entry_name(checked: &Checked, component: Option<usize>, steps: &[Step]) -> bool {
-    for step in steps {
-        match step {
-            Step::Assign { value, .. } | Step::Let { value, .. } => {
-                if expr_contains_entry_name(checked, component, value, 0) {
-                    return true;
-                }
-            }
-            Step::Action { arguments, .. } | Step::Prop { arguments, .. } => {
-                if arguments
-                    .iter()
-                    .any(|a| expr_contains_entry_name(checked, component, a, 0))
-                {
-                    return true;
-                }
-            }
-            Step::SendInto { arguments, .. } | Step::Send { arguments, .. } => {
-                if arguments
-                    .iter()
-                    .any(|a| expr_contains_entry_name(checked, component, &a.value, 0))
-                {
-                    return true;
-                }
-            }
-            Step::If {
-                condition,
-                then,
-                otherwise,
-                ..
-            } => {
-                if expr_escapes_entry_name(checked, component, condition, 0)
-                    || steps_escape_entry_name(checked, component, then)
-                    || otherwise
-                        .as_deref()
-                        .is_some_and(|o| steps_escape_entry_name(checked, component, o))
-                {
-                    return true;
-                }
-            }
-            Step::Match { subject, cases, .. } => {
-                if expr_escapes_entry_name(checked, component, subject, 0)
-                    || cases
-                        .iter()
-                        .any(|c| steps_escape_entry_name(checked, component, &c.steps))
-                {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn fills_escape_entry_name(checked: &Checked, component: Option<usize>, fills: &[Fill]) -> bool {
-    fills.iter().any(|fill| match fill {
-        Fill::Value(expr) => expr_contains_entry_name(checked, component, expr, 0),
-        Fill::Action { leading, .. } | Fill::Prop { leading, .. } => leading
-            .iter()
-            .any(|e| expr_contains_entry_name(checked, component, e, 0)),
-        Fill::Request { .. } => false,
-    })
-}
-
-fn press_escapes_entry_name(checked: &Checked, component: Option<usize>, press: &Press) -> bool {
-    let args = match press {
-        Press::Action { arguments, .. } | Press::Prop { arguments, .. } => arguments,
-    };
-    args.iter()
-        .any(|a| expr_contains_entry_name(checked, component, a, 0))
-}
-
-fn view_escapes_entry_name(checked: &Checked, component: Option<usize>, nodes: &[ViewNode]) -> bool {
-    for node in nodes {
-        match node {
-            ViewNode::Element(el) => {
-                if [
-                    el.press.as_ref(),
-                    el.swiperight.as_ref(),
-                    el.swipeleft.as_ref(),
-                    el.swipeup.as_ref(),
-                    el.swipedown.as_ref(),
-                    el.animationend.as_ref(),
-                    el.animationcue.as_ref(),
-                    el.transitionend.as_ref(),
-                    el.blur.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|p| press_escapes_entry_name(checked, component, p))
-                {
-                    return true;
-                }
-                if view_escapes_entry_name(checked, component, &el.children) {
-                    return true;
-                }
-            }
-            ViewNode::Use(used) => {
-                if fills_escape_entry_name(checked, component, &used.fills)
-                    || view_escapes_entry_name(checked, component, &used.children)
-                {
-                    return true;
-                }
-            }
-            ViewNode::If {
-                condition,
-                then,
-                otherwise,
-                ..
-            } => {
-                if expr_escapes_entry_name(checked, component, condition, 0)
-                    || view_escapes_entry_name(
-                        checked,
-                        component,
-                        core::slice::from_ref(then.as_ref()),
-                    )
-                    || otherwise.as_ref().is_some_and(|o| {
-                        view_escapes_entry_name(
-                            checked,
-                            component,
-                            core::slice::from_ref(o.as_ref()),
-                        )
-                    })
-                {
-                    return true;
-                }
-            }
-            ViewNode::For(rows) => {
-                if fills_escape_entry_name(checked, component, &rows.row.fills)
-                    || view_escapes_entry_name(checked, component, &rows.row.children)
-                    || view_escapes_entry_name(checked, component, &rows.body)
-                {
-                    return true;
-                }
-            }
-            ViewNode::Match { arm, cases, .. } => {
-                if expr_escapes_entry_name(checked, component, arm, 0)
-                    || cases.iter().any(|c| {
-                        view_escapes_entry_name(
-                            checked,
-                            component,
-                            core::slice::from_ref(c.shows.as_ref()),
-                        )
-                    })
-                {
-                    return true;
-                }
-            }
-            ViewNode::Children { .. } => {}
-        }
-    }
-    false
-}
-
-fn checked_has_escaping_entry_name(checked: &Checked) -> bool {
-    for (comp_idx, comp) in checked.components.iter().enumerate() {
-        let comp_opt = Some(comp_idx);
-        if comp
-            .derives
-            .iter()
-            .any(|d| expr_escapes_entry_name(checked, comp_opt, &d.value, 0))
-            || comp
-                .actions
-                .iter()
-                .any(|a| steps_escape_entry_name(checked, comp_opt, &a.steps))
-            || comp.reads.iter().any(|r| {
-                r.arguments
-                    .iter()
-                    .any(|a| expr_contains_entry_name(checked, comp_opt, &a.value, 0))
-                    || r.when
-                        .as_ref()
-                        .is_some_and(|w| expr_escapes_entry_name(checked, comp_opt, w, 0))
-            })
-            || comp.tasks.iter().any(|t| {
-                expr_escapes_entry_name(checked, comp_opt, &t.when, 0)
-                    || t.key
-                        .as_ref()
-                        .is_some_and(|k| expr_contains_entry_name(checked, comp_opt, k, 0))
-            })
-            || comp.router.as_ref().is_some_and(|r| {
-                r.routes
-                    .iter()
-                    .any(|rt| fills_escape_entry_name(checked, comp_opt, &rt.fills))
-            })
-            || view_escapes_entry_name(checked, comp_opt, &comp.view)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn unrewritten_text_literal_span(
-    expr: &Expr,
-    target: &str,
-    file: FileId,
-    rewritten: &BTreeSet<SpanKey>,
-) -> Option<Span> {
-    match &expr.kind {
-        ExprKind::Text(text)
-            if text == target && !rewritten.contains(&span_key(file, expr.span)) =>
-        {
-            Some(expr.span)
-        }
-        ExprKind::As(inner) => unrewritten_text_literal_span(inner, target, file, rewritten),
-        _ => None,
-    }
-}
-
-fn find_unrewritten_route_cmp_in_expr(
-    expr: &Expr,
-    target: &str,
-    file: FileId,
-    rewritten: &BTreeSet<SpanKey>,
-) -> Option<(FileId, Span)> {
-    match &expr.kind {
-        ExprKind::Binary {
-            operator:
-                primer_compile::syntax::Operator::Equal | primer_compile::syntax::Operator::NotEqual,
-            left,
-            right,
-        } => {
-            if let Some(span) = unrewritten_text_literal_span(left, target, file, rewritten)
-                .or_else(|| unrewritten_text_literal_span(right, target, file, rewritten))
-            {
-                return Some((file, span));
-            }
-            find_unrewritten_route_cmp_in_expr(left, target, file, rewritten)
-                .or_else(|| find_unrewritten_route_cmp_in_expr(right, target, file, rewritten))
-        }
-        ExprKind::Binary { left, right, .. } => {
-            find_unrewritten_route_cmp_in_expr(left, target, file, rewritten)
-                .or_else(|| find_unrewritten_route_cmp_in_expr(right, target, file, rewritten))
-        }
-        ExprKind::If {
-            condition,
-            then,
-            otherwise,
-        } => find_unrewritten_route_cmp_in_expr(condition, target, file, rewritten)
-            .or_else(|| find_unrewritten_route_cmp_in_expr(then, target, file, rewritten))
-            .or_else(|| find_unrewritten_route_cmp_in_expr(otherwise, target, file, rewritten)),
-        ExprKind::Match { value, cases } => {
-            find_unrewritten_route_cmp_in_expr(value, target, file, rewritten).or_else(|| {
-                cases
-                    .iter()
-                    .find_map(|c| find_unrewritten_route_cmp_in_expr(&c.value, target, file, rewritten))
-            })
-        }
-        ExprKind::As(inner)
-        | ExprKind::Unwrap(inner)
-        | ExprKind::Not(inner)
-        | ExprKind::Negative(inner)
-        | ExprKind::Field { of: inner, .. } => {
-            find_unrewritten_route_cmp_in_expr(inner, target, file, rewritten)
-        }
-        ExprKind::Call(Call::Function { arguments, .. }) => arguments
-            .iter()
-            .find_map(|a| find_unrewritten_route_cmp_in_expr(&a.value, target, file, rewritten)),
-        _ => None,
-    }
-}
-
-fn find_unrewritten_route_cmp_in_steps(
-    steps: &[Step],
-    target: &str,
-    file: FileId,
-    rewritten: &BTreeSet<SpanKey>,
-) -> Option<(FileId, Span)> {
-    for step in steps {
-        let found = match step {
-            Step::Assign { value, .. } | Step::Let { value, .. } => {
-                find_unrewritten_route_cmp_in_expr(value, target, file, rewritten)
-            }
-            Step::If {
-                condition,
-                then,
-                otherwise,
-                ..
-            } => find_unrewritten_route_cmp_in_expr(condition, target, file, rewritten)
-                .or_else(|| find_unrewritten_route_cmp_in_steps(then, target, file, rewritten))
-                .or_else(|| {
-                    otherwise
-                        .as_deref()
-                        .and_then(|o| find_unrewritten_route_cmp_in_steps(o, target, file, rewritten))
-                }),
-            Step::Match { subject, cases, .. } => {
-                find_unrewritten_route_cmp_in_expr(subject, target, file, rewritten).or_else(|| {
-                    cases.iter().find_map(|c| {
-                        find_unrewritten_route_cmp_in_steps(&c.steps, target, file, rewritten)
-                    })
-                })
-            }
-            Step::SendInto { arguments, .. } | Step::Send { arguments, .. } => arguments
-                .iter()
-                .find_map(|a| find_unrewritten_route_cmp_in_expr(&a.value, target, file, rewritten)),
-            Step::Action { arguments, .. } | Step::Prop { arguments, .. } => arguments
-                .iter()
-                .find_map(|a| find_unrewritten_route_cmp_in_expr(a, target, file, rewritten)),
-            _ => None,
-        };
-        if found.is_some() {
-            return found;
-        }
-    }
-    None
-}
-
-fn find_unrewritten_route_cmp_in_shown(
-    shown: &Shown,
-    target: &str,
-    file: FileId,
-    rewritten: &BTreeSet<SpanKey>,
-) -> Option<(FileId, Span)> {
-    match shown {
-        Shown::Bound(expr) | Shown::Fixed(expr) => {
-            find_unrewritten_route_cmp_in_expr(expr, target, file, rewritten)
-        }
-        Shown::Chosen {
-            condition,
-            then,
-            otherwise,
-        } => find_unrewritten_route_cmp_in_expr(condition, target, file, rewritten)
-            .or_else(|| find_unrewritten_route_cmp_in_shown(then, target, file, rewritten))
-            .or_else(|| find_unrewritten_route_cmp_in_shown(otherwise, target, file, rewritten)),
-        Shown::Apart(parts) => parts
-            .iter()
-            .find_map(|p| find_unrewritten_route_cmp_in_shown(p, target, file, rewritten)),
-        _ => None,
-    }
-}
-
-fn find_unrewritten_route_cmp_in_view(
-    nodes: &[ViewNode],
-    target: &str,
-    file: FileId,
-    rewritten: &BTreeSet<SpanKey>,
-) -> Option<(FileId, Span)> {
-    for node in nodes {
-        let found = match node {
-            ViewNode::Element(el) => el
-                .disabled
-                .as_ref()
-                .and_then(|d| find_unrewritten_route_cmp_in_shown(d, target, file, rewritten))
-                .or_else(|| {
-                    find_unrewritten_route_cmp_in_view(&el.children, target, file, rewritten)
-                }),
-            ViewNode::Use(used) => used
-                .fills
-                .iter()
-                .find_map(|f| match f {
-                    Fill::Value(e) => find_unrewritten_route_cmp_in_expr(e, target, file, rewritten),
-                    _ => None,
-                })
-                .or_else(|| {
-                    find_unrewritten_route_cmp_in_view(&used.children, target, file, rewritten)
-                }),
-            ViewNode::If {
-                condition,
-                then,
-                otherwise,
-                ..
-            } => find_unrewritten_route_cmp_in_expr(condition, target, file, rewritten)
-                .or_else(|| {
-                    find_unrewritten_route_cmp_in_view(
-                        core::slice::from_ref(then.as_ref()),
-                        target,
-                        file,
-                        rewritten,
-                    )
-                })
-                .or_else(|| {
-                    otherwise.as_ref().and_then(|o| {
-                        find_unrewritten_route_cmp_in_view(
-                            core::slice::from_ref(o.as_ref()),
-                            target,
-                            file,
-                            rewritten,
-                        )
-                    })
-                }),
-            ViewNode::For(rows) => find_unrewritten_route_cmp_in_view(
-                &rows.row.children,
-                target,
-                file,
-                rewritten,
-            )
-            .or_else(|| find_unrewritten_route_cmp_in_view(&rows.body, target, file, rewritten)),
-            ViewNode::Match { arm, cases, .. } => {
-                find_unrewritten_route_cmp_in_expr(arm, target, file, rewritten).or_else(|| {
-                    cases.iter().find_map(|c| {
-                        find_unrewritten_route_cmp_in_view(
-                            core::slice::from_ref(c.shows.as_ref()),
-                            target,
-                            file,
-                            rewritten,
-                        )
-                    })
-                })
-            }
-            ViewNode::Children { .. } => None,
-        };
-        if found.is_some() {
-            return found;
-        }
-    }
-    None
-}
-
-fn find_unrewritten_route_literal_comparison(
-    checked: &Checked,
-    target: &str,
-    rewritten: &BTreeSet<SpanKey>,
-) -> Option<(FileId, Span)> {
-    for func in &checked.functions {
-        if let Some(hit) =
-            find_unrewritten_route_cmp_in_expr(&func.body, target, func.file, rewritten)
-        {
-            return Some(hit);
-        }
-    }
-    for fact in &checked.facts {
-        if let Some(hit) =
-            find_unrewritten_route_cmp_in_expr(&fact.value, target, fact.file, rewritten)
-        {
-            return Some(hit);
-        }
-    }
-    for comp in &checked.components {
-        let file = comp.file;
-        for derive in &comp.derives {
-            if let Some(hit) =
-                find_unrewritten_route_cmp_in_expr(&derive.value, target, file, rewritten)
-            {
-                return Some(hit);
-            }
-        }
-        for action in &comp.actions {
-            if let Some(hit) =
-                find_unrewritten_route_cmp_in_steps(&action.steps, target, file, rewritten)
-            {
-                return Some(hit);
-            }
-        }
-        for task in &comp.tasks {
-            if let Some(hit) =
-                find_unrewritten_route_cmp_in_expr(&task.when, target, file, rewritten)
-            {
-                return Some(hit);
-            }
-        }
-        if let Some(hit) = find_unrewritten_route_cmp_in_view(&comp.view, target, file, rewritten) {
-            return Some(hit);
-        }
-        for test in &comp.tests {
-            for step in &test.steps {
-                match &step.does {
-                    TestDoes::ExpectState { value, .. } | TestDoes::ExpectSaved { value, .. } => {
-                        if let Some(span) =
-                            unrewritten_text_literal_span(value, target, test.file, rewritten)
-                        {
-                            return Some((test.file, span));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -2117,121 +1527,149 @@ test \"runs cleanly\"
     }
 
     #[test]
-    fn rewrites_coalesced_and_derived_route_comparisons_and_refuses_escaping_unrewritten_route_comparisons() {
-        // 1. Coalescing `(top(nav)?.name ?? "") == "home"` AND derived `current_route`
-        //    both in derives AND in `.test.pr` `expect state current_route == "home"`:
-        //    all rewritten cleanly when renaming route `home` -> `landing`!
-        let files_safe = vec![
+    fn refuses_dynamic_entry_name_reads_and_destination_collisions_on_route_rename() {
+        let cases: &[(&str, &str)] = &[
             (
-                "main.pr".to_owned(),
+                "coalescing with empty fallback",
                 "\
 routes nav
   home \"/home\"
-  detail \"/detail\"
-
 event client opened()
-
 component App
   derive is_home = (top(nav)?.name ?? \"\") == \"home\"
-  derive current_route = top(nav)?.name ?? \"\"
-  derive via_derive = current_route == \"home\"
-
   on opened
     open
-
   action open
     nav = push(nav, path(\"home\"))
-
   view
     for e in stack(nav) key=e.id
-      if e.name == \"home\"
-        Page(ok=is_home and via_derive)
-      if e.name == \"detail\"
-        Page(ok=false)
-
+      Page(ok=is_home)
 component Page
   props
     ok: boolean
   view
     text `${ok ? \"yes\" : \"no\"}`
-"
-                .to_owned(),
+",
             ),
             (
-                "main.test.pr".to_owned(),
+                "coalescing with route-valued fallback",
                 "\
-test \"detects home via coalesced and derived reads\"
-  event opened
-  expect route home
-  expect state is_home == true
-  expect state via_derive == true
-  expect state current_route == \"home\"
-"
-                .to_owned(),
+routes nav
+  home \"/home\"
+event client opened()
+component App
+  derive is_home = (top(nav)?.name ?? \"home\") == \"home\"
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Page(ok=is_home)
+component Page
+  props
+    ok: boolean
+  view
+    text `${ok ? \"yes\" : \"no\"}`
+",
+            ),
+            (
+                "expression match arm binding",
+                "\
+routes nav
+  home \"/home\"
+event client opened()
+component App
+  derive is_home = match (top(nav)?.name ?? some(\"\")) { case some(n) => n == \"home\", case none => false }
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Page(ok=is_home)
+component Page
+  props
+    ok: boolean
+  view
+    text `${ok ? \"yes\" : \"no\"}`
+",
+            ),
+            (
+                "prop passed into rendered text template comparison",
+                "\
+routes nav
+  home \"/home\"
+event client opened()
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Page(title=top(nav)?.name ?? \"\")
+component Page
+  props
+    title: string
+  view
+    text `${title == \"home\" ? \"Welcome\" : \"Back\"}`
+",
+            ),
+            (
+                "prop compared against destination name `landing`",
+                "\
+routes nav
+  home \"/home\"
+event client opened()
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Page(title=top(nav)?.name ?? \"\")
+component Page
+  props
+    title: string
+  view
+    text `${title == \"landing\" ? \"Match\" : \"Other\"}`
+",
+            ),
+            (
+                "direct entry.name comparison against destination name `landing`",
+                "\
+routes nav
+  home \"/home\"
+event client opened()
+component App
+  derive is_landing = match top(nav) { case some(entry) => entry.name == \"landing\", case none => false }
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Page(ok=is_landing)
+component Page
+  props
+    ok: boolean
+  view
+    text `${ok ? \"yes\" : \"no\"}`
+",
             ),
         ];
 
-        let report = rename_folder(&files_safe, &opts(), "home", "landing")
-            .expect("coalesced and derived route comparisons must rename cleanly");
-        let main_after = &report.files.iter().find(|f| f.path == "main.pr").expect("main").after;
-        let test_after = &report
-            .files
-            .iter()
-            .find(|f| f.path == "main.test.pr")
-            .expect("test")
-            .after;
-        assert!(
-            main_after.contains("derive is_home = (top(nav)?.name ?? \"\") == \"landing\""),
-            "{main_after}"
-        );
-        assert!(
-            main_after.contains("derive via_derive = current_route == \"landing\""),
-            "{main_after}"
-        );
-        assert!(main_after.contains("  landing \"/home\""), "{main_after}");
-        assert!(
-            test_after.contains("expect state current_route == \"landing\""),
-            "{test_after}"
-        );
-
-        // 2. Escaping `entry.name` copied into a `let` or `state` and compared against
-        //    unrewritten `"home"` must be REFUSED fail-closed rather than silently drifting!
-        let files_escape = vec![(
-            "main.pr".to_owned(),
-            "\
-routes nav
-  home \"/home\"
-
-event client opened()
-
-component App
-  state matched = false
-
-  on opened
-    open
-
-  action open
-    nav = push(nav, path(\"home\"))
-    let current = top(nav)?.name ?? \"\"
-    if current == \"home\"
-      matched = true
-
-  view
-    for e in stack(nav) key=e.id
-      Page(ok=matched)
-
-component Page
-  props
-    ok: boolean
-  view
-    text `${ok ? \"yes\" : \"no\"}`
-"
-            .to_owned(),
-        )];
-
-        let err = rename_folder(&files_escape, &opts(), "home", "landing")
-            .expect_err("escaping entry.name with unrewritten comparison must refuse");
-        assert!(matches!(err, RenameRefusal::BehavioralDrift { .. }), "{err:?}");
+        for (label, src) in cases {
+            let files = vec![("main.pr".to_owned(), (*src).to_owned())];
+            let err = rename_folder(&files, &opts(), "home", "landing")
+                .expect_err(&format!("case `{label}` must be refused fail-closed"));
+            assert!(
+                matches!(err, RenameRefusal::BehavioralDrift { .. }),
+                "case `{label}` expected BehavioralDrift, got {err:?}"
+            );
+        }
     }
 
     #[test]

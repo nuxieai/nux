@@ -359,11 +359,12 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     CLEAN
 }
 
-/// Stages all modified files into sibling temp files, moves originals aside to
-/// sibling backups before swapping new files into place via `fs::rename`, and
-/// restores originals via `fs::rename` (preserving original inodes and modes,
-/// even when the owner lacks write bits such as `0466`) on any commit failure.
-/// Any rollback error is reported explicitly rather than silently discarded.
+/// Stages all modified files into sibling temp files, preserves each existing
+/// original as a sibling backup via `fs::hard_link` (keeping the original path
+/// continuously present with zero missing-file window; falling back to a copied
+/// backup on filesystems without hard links), swaps each staged file into place
+/// atomically via `fs::rename`, and rolls back committed files via `fs::rename`
+/// from their backups on any failure (reporting any rollback error explicitly).
 fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Result<(), Said> {
     let mut targets: Vec<(PathBuf, Option<fs::Permissions>, bool, &FileChange)> =
         Vec::with_capacity(changes.len());
@@ -400,8 +401,9 @@ fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Resul
         targets.push((disk_path, perms, existed, change));
     }
 
-    // 2. Stage every updated file to a unique sibling temporary file and reserve
-    //    a non-colliding sibling backup path for each existing target.
+    // 2. Stage every updated file into a sibling temp file AND create a sibling
+    //    backup of each original (via hard link when supported, or copy fallback)
+    //    so every target path remains continuously present on disk.
     struct StagedFile<'a> {
         new_tmp: PathBuf,
         bak_path: Option<PathBuf>,
@@ -411,96 +413,62 @@ fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Resul
 
     let pid = std::process::id();
     let mut staged: Vec<StagedFile<'_>> = Vec::with_capacity(targets.len());
+    let cleanup_staged = |items: &[StagedFile<'_>]| {
+        for s in items {
+            let _ = fs::remove_file(&s.new_tmp);
+            if let Some(bak) = &s.bak_path {
+                let _ = fs::remove_file(bak);
+            }
+        }
+    };
+
     for (idx, (disk_path, perms, existed, change)) in targets.into_iter().enumerate() {
         let parent = disk_path.parent().unwrap_or(folder);
-        let mut created: Option<(PathBuf, fs::File)> = None;
-        for attempt in 0u32..64 {
-            let candidate = parent.join(format!(".nux-rename-{pid}-{idx}-new-{attempt}.tmp"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    created = Some((candidate, file));
-                    break;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+        let new_tmp = match create_staged_file(
+            parent,
+            pid,
+            idx,
+            "new",
+            change.after.as_bytes(),
+            perms.as_ref(),
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                cleanup_staged(&staged);
+                return Err(Said::about(
+                    &said::NOT_WRITTEN,
+                    change.path.clone(),
+                    format!(
+                        "`{}` could not be staged: {err}; no files were modified",
+                        change.path
+                    ),
+                ));
+            }
+        };
+
+        let bak_path = if existed {
+            match create_sibling_backup(
+                parent,
+                &disk_path,
+                pid,
+                idx,
+                change.before.as_bytes(),
+                perms.as_ref(),
+            ) {
+                Ok(path) => Some(path),
                 Err(err) => {
-                    for s in &staged {
-                        let _ = fs::remove_file(&s.new_tmp);
-                    }
+                    let _ = fs::remove_file(&new_tmp);
+                    cleanup_staged(&staged);
                     return Err(Said::about(
                         &said::NOT_WRITTEN,
                         change.path.clone(),
                         format!(
-                            "`{}` could not be staged: {err}; no files were modified",
+                            "`{}` could not create backup: {err}; no files were modified",
                             change.path
                         ),
                     ));
                 }
             }
-        }
-        let Some((new_tmp, mut tmp_file)) = created else {
-            for s in &staged {
-                let _ = fs::remove_file(&s.new_tmp);
-            }
-            return Err(Said::about(
-                &said::NOT_WRITTEN,
-                change.path.clone(),
-                format!(
-                    "`{}` could not allocate a staging file; no files were modified",
-                    change.path
-                ),
-            ));
-        };
-        if let Err(err) = tmp_file
-            .write_all(change.after.as_bytes())
-            .and_then(|()| tmp_file.flush())
-        {
-            drop(tmp_file);
-            let _ = fs::remove_file(&new_tmp);
-            for s in &staged {
-                let _ = fs::remove_file(&s.new_tmp);
-            }
-            return Err(Said::about(
-                &said::NOT_WRITTEN,
-                change.path.clone(),
-                format!(
-                    "`{}` could not be written: {err}; no files were modified",
-                    change.path
-                ),
-            ));
-        }
-        drop(tmp_file);
-        if let Some(orig_perms) = perms {
-            let _ = fs::set_permissions(&new_tmp, orig_perms);
-        }
-
-        let bak_path = if existed {
-            let mut chosen: Option<PathBuf> = None;
-            for attempt in 0u32..64 {
-                let candidate = parent.join(format!(".nux-rename-{pid}-{idx}-bak-{attempt}.tmp"));
-                if fs::symlink_metadata(&candidate).is_err() {
-                    chosen = Some(candidate);
-                    break;
-                }
-            }
-            let Some(chosen) = chosen else {
-                let _ = fs::remove_file(&new_tmp);
-                for s in &staged {
-                    let _ = fs::remove_file(&s.new_tmp);
-                }
-                return Err(Said::about(
-                    &said::NOT_WRITTEN,
-                    change.path.clone(),
-                    format!(
-                        "`{}` could not allocate a backup path; no files were modified",
-                        change.path
-                    ),
-                ));
-            };
-            Some(chosen)
         } else {
             None
         };
@@ -513,39 +481,22 @@ fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Resul
         });
     }
 
-    // 3. Commit every staged file by moving the original aside to `bak_path`
-    //    and moving `new_tmp` into `disk_path`. If any step fails, restore
-    //    every already-committed (or backed-up) file via `fs::rename`, never
-    //    ignoring rollback errors.
+    // 3. Atomically replace every target via a single `fs::rename(&new_tmp, &disk_path)`
+    //    so `disk_path` is never absent. On any failure, remove remaining staged/
+    //    unused backups and restore committed targets via `fs::rename(&bak, &disk_path)`.
     let mut committed: Vec<CommittedFile<'_>> = Vec::with_capacity(staged.len());
     let mut staged_iter = staged.into_iter();
     while let Some(item) = staged_iter.next() {
-        let mut moved_to_backup = false;
-        if let Some(bak) = &item.bak_path {
-            if let Err(err) = fs::rename(&item.disk_path, bak) {
-                let _ = fs::remove_file(&item.new_tmp);
-                for remaining in staged_iter {
-                    let _ = fs::remove_file(&remaining.new_tmp);
-                }
-                return Err(rollback_committed(
-                    item.change.path.as_str(),
-                    &err,
-                    committed,
-                ));
-            }
-            moved_to_backup = true;
-        }
         if let Err(err) = fs::rename(&item.new_tmp, &item.disk_path) {
             let _ = fs::remove_file(&item.new_tmp);
+            if let Some(bak) = &item.bak_path {
+                let _ = fs::remove_file(bak);
+            }
             for remaining in staged_iter {
                 let _ = fs::remove_file(&remaining.new_tmp);
-            }
-            if moved_to_backup {
-                committed.push(CommittedFile {
-                    disk_path: item.disk_path,
-                    bak_path: item.bak_path,
-                    change: item.change,
-                });
+                if let Some(bak) = &remaining.bak_path {
+                    let _ = fs::remove_file(bak);
+                }
             }
             return Err(rollback_committed(
                 item.change.path.as_str(),
@@ -560,7 +511,7 @@ fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Resul
         });
     }
 
-    // 4. All files committed cleanly — remove original backups.
+    // 4. All files committed cleanly — remove sibling backups.
     for item in committed {
         if let Some(bak) = item.bak_path {
             let _ = fs::remove_file(&bak);
@@ -568,6 +519,70 @@ fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Resul
     }
 
     Ok(())
+}
+
+fn create_staged_file(
+    parent: &Path,
+    pid: u32,
+    idx: usize,
+    tag: &str,
+    bytes: &[u8],
+    perms: Option<&fs::Permissions>,
+) -> std::io::Result<PathBuf> {
+    for attempt in 0u32..64 {
+        let candidate = parent.join(format!(".nux-rename-{pid}-{idx}-{tag}-{attempt}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                drop(file);
+                if let Some(orig_perms) = perms {
+                    let _ = fs::set_permissions(&candidate, orig_perms.clone());
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temp file",
+    ))
+}
+
+fn create_sibling_backup(
+    parent: &Path,
+    disk_path: &Path,
+    pid: u32,
+    idx: usize,
+    before_bytes: &[u8],
+    perms: Option<&fs::Permissions>,
+) -> std::io::Result<PathBuf> {
+    for attempt in 0u32..64 {
+        let candidate = parent.join(format!(".nux-rename-{pid}-{idx}-bak-{attempt}.tmp"));
+        match fs::hard_link(disk_path, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // Filesystem does not support hard links (or linking is disallowed
+                // for this file); fall back to an atomic sibling copy while
+                // keeping `disk_path` untouched on disk.
+                return create_staged_file(parent, pid, idx, "bak", before_bytes, perms);
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique backup file",
+    ))
 }
 
 struct CommittedFile<'a> {

@@ -327,7 +327,7 @@ fn write_ambiguous(
             let file = file_paths
                 .get(c.file.0)
                 .map_or("<unknown>", String::as_str);
-            let qualified_hint = index.disambiguated_selector(c, candidates, file_paths);
+            let qualified_hint = index.disambiguated_selector(c, file_paths);
             let _ = write!(
                 buf,
                 "{{\"qualified_name\":{},\"kind\":{},\"file\":{},\"line\":{},\"column\":{}}}",
@@ -350,7 +350,7 @@ fn write_ambiguous(
             let file = file_paths
                 .get(c.file.0)
                 .map_or("<unknown>", String::as_str);
-            let qualified_hint = index.disambiguated_selector(c, candidates, file_paths);
+            let qualified_hint = index.disambiguated_selector(c, file_paths);
             let _ = writeln!(
                 out,
                 "  {} ({}) at {}:{}:{}",
