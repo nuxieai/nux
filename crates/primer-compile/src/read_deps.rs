@@ -258,9 +258,15 @@ impl<'a> GroupCollector<'a> {
                     otherwise,
                 } => {
                     self.flush(&mut pending, &mut pending_locals);
+                    if !self.meter.charge(local_deps.len()) {
+                        return;
+                    }
                     let mut then_deps = local_deps.clone();
                     self.walk_operation_steps(then, &mut then_deps);
                     if let Some(other) = otherwise {
+                        if !self.meter.charge(local_deps.len()) {
+                            return;
+                        }
                         let mut else_deps = local_deps.clone();
                         self.walk_operation_steps(other, &mut else_deps);
                     }
@@ -273,8 +279,14 @@ impl<'a> GroupCollector<'a> {
                 } => {
                     self.flush(&mut pending, &mut pending_locals);
                     let subj_deps = collect_expr_deps(subject, local_deps, self.meter);
+                    if !self.meter.charge(local_deps.len()) {
+                        return;
+                    }
                     let mut none_deps = local_deps.clone();
                     self.walk_operation_steps(none_steps, &mut none_deps);
+                    if !self.meter.charge(local_deps.len()) {
+                        return;
+                    }
                     let mut some_deps = local_deps.clone();
                     if let Some(loc) = some_local {
                         some_deps.insert(*loc, subj_deps);
@@ -284,6 +296,9 @@ impl<'a> GroupCollector<'a> {
                 CheckedOpStep::MatchEnum { subject: _, cases } => {
                     self.flush(&mut pending, &mut pending_locals);
                     for (_, case_steps) in self.meter.each(cases) {
+                        if !self.meter.charge(local_deps.len()) {
+                            return;
+                        }
                         let mut branch_deps = local_deps.clone();
                         self.walk_operation_steps(case_steps, &mut branch_deps);
                     }
@@ -342,9 +357,15 @@ impl<'a> GroupCollector<'a> {
                     then, otherwise, ..
                 } => {
                     self.flush(&mut pending, &mut pending_locals);
+                    if !self.meter.charge(local_deps.len()) {
+                        return;
+                    }
                     let mut then_deps = local_deps.clone();
                     self.walk_server_steps(decl, then, &mut then_deps);
                     if let Some(other) = otherwise {
+                        if !self.meter.charge(local_deps.len()) {
+                            return;
+                        }
                         let mut else_deps = local_deps.clone();
                         self.walk_server_steps(decl, other, &mut else_deps);
                     }
@@ -352,6 +373,9 @@ impl<'a> GroupCollector<'a> {
                 Step::Match { cases, .. } => {
                     self.flush(&mut pending, &mut pending_locals);
                     for case in self.meter.each(cases) {
+                        if !self.meter.charge(local_deps.len()) {
+                            return;
+                        }
                         let mut case_deps = local_deps.clone();
                         self.walk_server_steps(decl, &case.steps, &mut case_deps);
                     }
@@ -443,8 +467,11 @@ fn collect_expr_deps_into(
         if let ExprKind::Read(Read::Parameter(loc) | Read::Let(loc)) = &node.kind
             && let Some(trans) = local_deps.get(loc)
         {
-            for &dep in trans {
+            for &dep in meter.each(trans.iter()) {
                 out.insert(dep);
+            }
+            if meter.out() {
+                return;
             }
         }
         node.each_part(&mut |child| stack.push(child));

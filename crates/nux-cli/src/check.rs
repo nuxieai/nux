@@ -1820,12 +1820,33 @@ pub(crate) fn ensure_folder(folder: &Path) -> Result<(), Said> {
 /// `excluded_dirs` (used so vendored external libraries inside the Experience
 /// folder are loaded strictly as external library modules, not local files).
 pub(crate) fn load_excluding(folder: &Path, excluded_dirs: &[PathBuf]) -> Result<Loaded, Vec<Said>> {
+    load_excluding_dirs(folder, excluded_dirs, &[], false)
+}
+
+/// Like [`load_excluding`], additionally skipping any subdirectory whose name
+/// appears in `skip_dir_names` (or starts with `bazel-` when `skip_bazel_prefix`
+/// is true).
+pub(crate) fn load_excluding_dirs(
+    folder: &Path,
+    excluded_dirs: &[PathBuf],
+    skip_dir_names: &[&str],
+    skip_bazel_prefix: bool,
+) -> Result<Loaded, Vec<Said>> {
     ensure_folder(folder).map_err(|said| vec![said])?;
     let shown = lossy(folder.as_os_str());
     let mut found = Vec::new();
     let mut others = Vec::new();
     let mut refused = Vec::new();
-    walk(folder, &mut Vec::new(), excluded_dirs, &mut found, &mut others, &mut refused);
+    walk(
+        folder,
+        &mut Vec::new(),
+        excluded_dirs,
+        skip_dir_names,
+        skip_bazel_prefix,
+        &mut found,
+        &mut others,
+        &mut refused,
+    );
     let mut files = Vec::new();
     for parts in found {
         match read(folder, &parts) {
@@ -1854,6 +1875,8 @@ fn walk(
     folder: &Path,
     inside: &mut Found,
     excluded_dirs: &[PathBuf],
+    skip_dir_names: &[&str],
+    skip_bazel_prefix: bool,
     found: &mut Vec<Found>,
     others: &mut Vec<Found>,
     refused: &mut Vec<Said>,
@@ -1885,7 +1908,23 @@ fn walk(
         match entry.file_type() {
             Err(error) => refused.push(unreadable(joined(inside), &error.to_string())),
             Ok(kind) if kind.is_symlink() => {}
-            Ok(kind) if kind.is_dir() => walk(folder, inside, excluded_dirs, found, others, refused),
+            Ok(kind) if kind.is_dir() => {
+                let dir_name = lossy(&entry.file_name());
+                let skipped = skip_dir_names.contains(&dir_name.as_str())
+                    || (skip_bazel_prefix && dir_name.starts_with("bazel-"));
+                if !skipped {
+                    walk(
+                        folder,
+                        inside,
+                        excluded_dirs,
+                        skip_dir_names,
+                        skip_bazel_prefix,
+                        found,
+                        others,
+                        refused,
+                    );
+                }
+            }
             Ok(kind) if is_source(&entry.file_name()) => {
                 if kind.is_file() {
                     found.push(inside.clone());

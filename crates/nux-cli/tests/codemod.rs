@@ -575,5 +575,35 @@ component Panel
         "summarize"
     );
 
+    // 8. `unwrap-some-v1` skips ignored directories (`node_modules/`, `.git/`, etc.) and rejects non-`.pr` files.
+    let nm_dir = app_dir.join("node_modules");
+    fs::create_dir_all(&nm_dir).expect("mkdir node_modules");
+    let nm_pr = nm_dir.join("ignored.pr");
+    let nm_original = "component Ignored\n  state opt: option<string> = some(\"untouched\")\n";
+    fs::write(&nm_pr, nm_original).expect("write node_modules/ignored.pr");
+
+    let (nm_code, nm_out) = invoke(&["migrate", "unwrap-some-v1", app_str, "--write", "--verify", "--json"]);
+    assert_eq!(nm_code, CLEAN, "migration with node_modules failed:\n{nm_out}");
+    let nm_json: serde_json::Value = serde_json::from_str(&nm_out).expect("nm json");
+    assert_eq!(nm_json["files_changed"], 0, "node_modules file must not be changed:\n{nm_out}");
+    assert_eq!(fs::read_to_string(&nm_pr).expect("read ignored.pr"), nm_original);
+
+    let txt_file = dir.join("notes.txt");
+    let txt_original = "component App\n  state opt: option<string> = some(\"stay\")\n";
+    fs::write(&txt_file, txt_original).expect("write notes.txt");
+    let (txt_code, txt_out) = invoke(&[
+        "migrate",
+        "unwrap-some-v1",
+        txt_file.to_str().expect("txt path"),
+        "--write",
+    ]);
+    assert_ne!(txt_code, CLEAN, "non-.pr file must be rejected:\n{txt_out}");
+    assert_eq!(fs::read_to_string(&txt_file).expect("read txt"), txt_original);
+
+    // 9. `nux ask` rejects `--standalone` / `--lib` / `--platform` on evaluation queries.
+    let (eval_bad_code, eval_bad_out) = invoke(&["ask", app_str, "--bounds", "*", "--standalone"]);
+    assert_eq!(eval_bad_code, 2, "expected CLI flag refusal:\n{eval_bad_out}");
+    assert!(eval_bad_out.contains("--advisories"), "{eval_bad_out}");
+
     let _ = fs::remove_dir_all(&dir);
 }

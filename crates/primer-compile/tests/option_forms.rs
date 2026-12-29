@@ -3646,6 +3646,34 @@ component App
     assert_eq!(bare_refused[0].id, "value.unquoted");
     assert_eq!(bare_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("\"pro\""));
 
+    // Strict comparison and untyped agreement hints STILL preserve `some("pro")` machine-applicable edits.
+    let strict_eq_bare = app(
+        "",
+        "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive eq = plan == pro\n",
+    );
+    let eq_bare_refused = support::refused(&[("main.pr", strict_eq_bare.as_str())], "main");
+    assert_eq!(eq_bare_refused.len(), 1, "{eq_bare_refused:#?}");
+    assert_eq!(eq_bare_refused[0].id, "value.unquoted");
+    assert_eq!(eq_bare_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
+
+    let strict_eq_typo = app(
+        "",
+        "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive eq = plan == fro\n",
+    );
+    let eq_typo_refused = support::refused(&[("main.pr", strict_eq_typo.as_str())], "main");
+    assert_eq!(eq_typo_refused.len(), 1, "{eq_typo_refused:#?}");
+    assert_eq!(eq_typo_refused[0].id, "enum.not_member");
+    assert_eq!(eq_typo_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
+
+    let strict_agree_bare = app(
+        "",
+        "  state plan: option<enum<\"free\", \"pro\">> = none\n  state flag = true\n  derive pick = flag ? plan : pro\n",
+    );
+    let agree_refused = support::refused(&[("main.pr", strict_agree_bare.as_str())], "main");
+    assert_eq!(agree_refused.len(), 1, "{agree_refused:#?}");
+    assert_eq!(agree_refused[0].id, "value.unquoted");
+    assert_eq!(agree_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
+
     // ---- Intentionally strict `option.value_needed` preserved ----
     let strict_cases = [
         ("option == plain", app("", "  state opt: option<string> = none\n  derive eq = opt == \"free\"\n")),

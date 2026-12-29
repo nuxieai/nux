@@ -18,7 +18,7 @@ use primer_folder::{AdmissionBudget, CatalogSpec, HostFeatures, ROOT};
 
 use crate::check::{
     LIB_FLAG, OwnedResolvedMedia, PLATFORM_FLAG, ROOT_FLAG, STANDALONE_FLAG, is_flag,
-    load_excluding, load_external_libraries, load_resolved_media, parse_lib_arg,
+    load_excluding_dirs, load_external_libraries, load_resolved_media, parse_lib_arg,
     parse_platform_arg, resolve_cli_platform, twice,
 };
 use crate::manifest_config::{ProjectKind, TargetPlatform, load_project_config};
@@ -463,6 +463,17 @@ fn run_unwrap_some_migration(asked: RunArgs, out: &mut dyn Write) -> i32 {
         }
 
         if meta.file_type().is_file() {
+            if !is_eligible_file(target, false) {
+                return said::say(
+                    out,
+                    asked.json,
+                    &[Said::about(
+                        &said::NO_FILES,
+                        shown.clone(),
+                        format!("`{shown}` is not a `.pr` file"),
+                    )],
+                );
+            }
             let source = match read_utf8(target, &shown) {
                 Ok(s) => s,
                 Err(s) => return said::say(out, asked.json, &[s]),
@@ -566,7 +577,7 @@ fn run_unwrap_some_migration(asked: RunArgs, out: &mut dyn Write) -> i32 {
             Ok(libraries) => libraries,
             Err(saids) => return said::say(out, asked.json, &saids),
         };
-        let loaded = match load_excluding(target, &libraries.excluded_dirs) {
+        let loaded = match load_excluding_dirs(target, &libraries.excluded_dirs, SKIP_DIRS, true) {
             Ok(loaded) => loaded,
             Err(saids) => return said::say(out, asked.json, &saids),
         };

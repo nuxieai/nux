@@ -1126,8 +1126,12 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         let message = "`--at` and `--viewport` require an evaluation query (`--eval`, `--bounds`, `--text-size`, `--path-length`, or `--inputs`)".to_owned();
         return said::say(out, json, &[said::Said::about_line(&said::UNKNOWN_FLAG, message)]);
     }
-    if !is_eval_mode && !advisories_mode && (root_override.is_some() || !libs.is_empty() || platform.is_some()) {
-        let message = "`--root`, `--lib`, `--standalone`, and `--platform` require `--advisories` or an evaluation query (`--eval`, `--bounds`, `--text-size`, `--path-length`, or `--inputs`)".to_owned();
+    if !advisories_mode && (!libs.is_empty() || platform.is_some()) {
+        let message = "`--lib`, `--standalone`, and `--platform` require `--advisories`".to_owned();
+        return said::say(out, json, &[said::Said::about_line(&said::UNKNOWN_FLAG, message)]);
+    }
+    if !is_eval_mode && !advisories_mode && root_override.is_some() {
+        let message = "`--root` requires `--advisories` or an evaluation query (`--eval`, `--bounds`, `--text-size`, `--path-length`, or `--inputs`)".to_owned();
         return said::say(out, json, &[said::Said::about_line(&said::UNKNOWN_FLAG, message)]);
     }
 

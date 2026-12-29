@@ -1868,33 +1868,6 @@ impl<'a> Checker<'a> {
                 }
             };
 
-            // Analyze independent server/operation reads while `CheckedOpStep`
-            // spans are still live, before lowering into `OperationProgram`.
-            let op_advisories = {
-                let file_path = self.files.get(file).map_or("", |f| f.path);
-                let extern_meta = |ext_idx: usize| -> Option<crate::read_deps::ExternMeta<'_>> {
-                    let ext = self.externs.get(ext_idx)?;
-                    let library = self
-                        .files
-                        .get(ext.file)
-                        .filter(|f| f.is_library())
-                        .map(|f| f.path);
-                    Some(crate::read_deps::ExternMeta {
-                        name: ext.syntax.name.text.as_str(),
-                        library,
-                        source: ext.source,
-                        needs: ext.needs.as_ref(),
-                    })
-                };
-                crate::read_deps::analyze_operation_steps(
-                    file_path,
-                    name,
-                    &checked_steps,
-                    &extern_meta,
-                    self.meter,
-                )
-            };
-
             // Lower checked steps into bounded `OperationProgram`.
             let mut reserved_vars: HashSet<String> = HashSet::new();
             for res in self.meter.each(&self.resources) {
@@ -1932,6 +1905,35 @@ impl<'a> Checker<'a> {
             if failed {
                 continue;
             }
+
+            // Analyze independent server/operation reads AFTER bounded
+            // lowering succeeds (so oversized operations exceeding host-call
+            // or step limits are already refused), while `checked_steps` still
+            // retains source spans.
+            let op_advisories = {
+                let file_path = self.files.get(file).map_or("", |f| f.path);
+                let extern_meta = |ext_idx: usize| -> Option<crate::read_deps::ExternMeta<'_>> {
+                    let ext = self.externs.get(ext_idx)?;
+                    let library = self
+                        .files
+                        .get(ext.file)
+                        .filter(|f| f.is_library())
+                        .map(|f| f.path);
+                    Some(crate::read_deps::ExternMeta {
+                        name: ext.syntax.name.text.as_str(),
+                        library,
+                        source: ext.source,
+                        needs: ext.needs.as_ref(),
+                    })
+                };
+                crate::read_deps::analyze_operation_steps(
+                    file_path,
+                    name,
+                    &checked_steps,
+                    &extern_meta,
+                    self.meter,
+                )
+            };
             self.server_read_advisories.extend(self.meter.each(op_advisories));
 
             let entrypoint = format!("ops/{name}");
