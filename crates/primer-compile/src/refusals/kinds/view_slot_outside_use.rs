@@ -3,7 +3,7 @@ use super::super::{Example, File, Kind, Mark, Stage, Unit};
 #[allow(unused_imports)]
 use super::super::helpers::*;
 
-pub(crate) const ORDER: u32 = 521;
+pub(crate) const ORDER: u32 = 524;
 
 pub const VIEW_SLOT_OUTSIDE_USE: Kind = Kind {
     id: "view.slot_outside_use",
