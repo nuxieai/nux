@@ -2608,4 +2608,61 @@ component Home
     );
 }
 
+#[test]
+fn instance_override_press_surfaces_in_semantic_diff() {
+    let base = r#"routes nav
+  home "/"
+
+event client started()
+send ping_a()  needs client
+send ping_b()  needs client
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action do_a
+    ping_a()
+  action do_b
+    ping_b()
+  view
+    for e in stack(nav) key=e.id
+      Home(go_a=do_a, go_b=do_b)
+
+component Inner
+  view
+    box id="inner_btn"
+      text "Go"
+
+component Card
+  view
+    column
+      Inner id="wrap"
+
+component Home
+  props
+    go_a: action
+    go_b: action
+  view
+    column
+      Card press=go_a
+        override "wrap.inner_btn"
+          press=go_a
+"#;
+    let changed_root = base.replace("Card press=go_a", "Card press=go_b");
+    let changed_nested = base.replace("press=go_a\n", "press=go_b\n");
+    let c_base = check_ok(&[("main.pr", base)]);
+    let c_root = check_ok(&[("main.pr", &changed_root)]);
+    let c_nested = check_ok(&[("main.pr", &changed_nested)]);
+    assert!(
+        !diff_programs(&c_base, &c_root).is_empty(),
+        "changing root press override on a use must surface in semantic diff"
+    );
+    assert!(
+        !diff_programs(&c_base, &c_nested).is_empty(),
+        "changing nested dotted press override must surface in semantic diff"
+    );
+}
+
 

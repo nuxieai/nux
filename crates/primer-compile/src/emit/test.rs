@@ -1557,28 +1557,32 @@ impl<'p> Emit<'p> {
             let row_of_lines = elem_view;
             let mut lines = Vec::new();
             for line in self.m().each(&one.lines) {
-                let (words, extra_chain, text_view) = match &line.words {
-                    Some(words) => {
-                        self.meter.charge(words.len());
-                        let chain = self
-                            .find_object_in_or_fallbacks(row_of_lines, line.element)
-                            .map(|(p, _, _)| p)
-                            .unwrap_or_default();
-                        let tv = chain.last().map(|&(_, c)| c);
-                        (Words::Written(words.clone()), chain, tv)
-                    }
-                    None => {
-                        if let Some((chain, folded)) = self.find_folded_text_in_or_fallbacks(row_of_lines, line.element) {
-                            self.meter.charge(folded.len());
+                let (words, extra_chain, text_view) = if let Some((chain, folded)) =
+                    self.find_folded_text_in_or_fallbacks(row_of_lines, line.element)
+                {
+                    self.meter.charge(folded.len());
+                    let tv = chain.last().map(|&(_, c)| c);
+                    (Words::Written(folded), chain, tv)
+                } else {
+                    match &line.words {
+                        Some(words) => {
+                            self.meter.charge(words.len());
+                            let chain = self
+                                .find_object_in_or_fallbacks(row_of_lines, line.element)
+                                .map(|(p, _, _)| p)
+                                .unwrap_or_default();
                             let tv = chain.last().map(|&(_, c)| c);
-                            (Words::Written(folded), chain, tv)
-                        } else if let Some((chain, comp, object)) = self.find_object_in_or_fallbacks(row_of_lines, line.element) {
-                            let tv = (!chain.is_empty()).then_some(comp);
-                            (Words::Read { object, key: line.key.to_owned() }, chain, tv)
-                        } else if self.is_slot_specialized(row_of_lines) {
-                            continue;
-                        } else {
-                            return Err(self.fault("a line of text read as the view runs with no object"));
+                            (Words::Written(words.clone()), chain, tv)
+                        }
+                        None => {
+                            if let Some((chain, comp, object)) = self.find_object_in_or_fallbacks(row_of_lines, line.element) {
+                                let tv = (!chain.is_empty()).then_some(comp);
+                                (Words::Read { object, key: line.key.to_owned() }, chain, tv)
+                            } else if self.is_slot_specialized(row_of_lines) {
+                                continue;
+                            } else {
+                                return Err(self.fault("a line of text read as the view runs with no object"));
+                            }
                         }
                     }
                 };

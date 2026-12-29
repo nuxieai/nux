@@ -53,6 +53,8 @@ pub enum WalkKind {
     Haptic,
     /// A named `slot <name>` block passed beneath a component `Use`, `Row`, or `PreviewUse`.
     Slot,
+    /// An `override "<path>"` block passed beneath a component `Use`, `Row`, or `PreviewUse`.
+    Override,
 }
 
 /// One named item visited by [`walk_file`].
@@ -477,6 +479,23 @@ fn walk_nodes<'a>(nodes: &'a [Node], parent: Option<usize>, ctx: &WalkCtx<'_>, i
                     if !element.children.is_empty() {
                         walk_nodes(&element.children, Some(idx), ctx, items);
                     }
+                } else if parent_is_use && tag == words::OVERRIDE {
+                    let target_name = match element.content.as_ref().map(|expr| &expr.kind) {
+                        Some(ExprKind::Text(path)) => path.as_str(),
+                        _ => words::OVERRIDE,
+                    };
+                    let head_hash = hash_element_head(WalkKind::Override, element);
+                    let subtree_hash = hash_element_subtree(head_hash, element, ctx);
+                    items.push(WalkItem {
+                        kind: WalkKind::Override,
+                        name: target_name,
+                        id: None,
+                        span: element.span,
+                        tag: element.tag.span,
+                        parent,
+                        head_hash,
+                        subtree_hash,
+                    });
                 } else if ctx.is_tag(tag) {
                     let idx = push_element(element, WalkKind::Element, parent, ctx, items);
                     // An `svg`'s parts and a `text` paragraph's runs are not
@@ -627,6 +646,7 @@ fn kind_tag(kind: WalkKind) -> u8 {
         WalkKind::Frame => 10,
         WalkKind::Haptic => 11,
         WalkKind::Slot => 12,
+        WalkKind::Override => 13,
     }
 }
 
@@ -1797,5 +1817,36 @@ component Home
             .find(|i| i.kind == WalkKind::Element && i.name == "text" && i.parent == Some(use_idx))
             .expect("default slot text child directly under PlanRow use");
         assert_eq!(body.parent, Some(use_idx));
+    }
+
+    #[test]
+    fn walks_override_blocks_beneath_use() {
+        let src = "\
+component Home
+  view
+    PlanCard(title=\"Annual\")
+      override \"badge\"
+        background-color=#16A34A
+      override \"icon_wrap.glyph\"
+        symbol \"check\"
+        color=#FFFFFF
+";
+        let parsed = read(src);
+        assert!(parsed.refusals.is_empty(), "unexpected refusals: {:?}", parsed.refusals);
+        let items = walk_file_in(&parsed.file, &[]);
+        let use_idx = items
+            .iter()
+            .position(|i| i.kind == WalkKind::Use && i.name == "PlanCard")
+            .expect("PlanCard use item");
+        let ov_badge = items
+            .iter()
+            .find(|i| i.kind == WalkKind::Override && i.name == "badge")
+            .expect("badge override item");
+        assert_eq!(ov_badge.parent, Some(use_idx));
+        let ov_glyph = items
+            .iter()
+            .find(|i| i.kind == WalkKind::Override && i.name == "icon_wrap.glyph")
+            .expect("icon_wrap.glyph override item");
+        assert_eq!(ov_glyph.parent, Some(use_idx));
     }
 }

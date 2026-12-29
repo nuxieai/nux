@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::check::meter::Meter;
 use crate::checked::{
     AttributeDecl, Call, Checked, ComponentDecl, ComponentId, Content, ElementDecl, Environed, Expr, ExprKind, FaceDecl, FieldDecl, Fill,
-    ForDecl, MatchedExtract, Part, Press, Read, RouterCall, Scheme, Shown, SlotConst, Step as ActionStep, Ty, UseDecl, ViewNode,
-    eval_slot_const, match_slot_case, reachable_folded_arms, slot_const_of_literal,
+    ForDecl, MatchedExtract, OverrideContent, Part, Press, Read, RouterCall, Scheme, Shown, SlotConst, Step as ActionStep, Ty, UseDecl,
+    UseOverride, ViewNode, eval_slot_const, match_slot_case, reachable_folded_arms, slot_const_of_literal,
 };
 use crate::syntax::{Name, Operator, Pos, Span};
 use crate::words;
@@ -408,12 +408,12 @@ fn nodes_need_lowering(nodes: &[ViewNode], meter: &Meter) -> bool {
         match node {
             ViewNode::Element(el) => stack.extend(meter.each(&el.children)),
             ViewNode::Use(used) => {
-                if !used.children.is_empty() || !used.named_slots.is_empty() {
+                if !used.children.is_empty() || !used.named_slots.is_empty() || !used.overrides.is_empty() {
                     return true;
                 }
             }
             ViewNode::For(row) => {
-                if row.inline || !row.row.children.is_empty() || !row.row.named_slots.is_empty() {
+                if row.inline || !row.row.children.is_empty() || !row.row.named_slots.is_empty() || !row.row.overrides.is_empty() {
                     return true;
                 }
             }
@@ -709,6 +709,7 @@ fn lower_for(
             Vec::new()
         },
         named_slots: Vec::new(),
+        overrides: Vec::new(),
         slot_fill: None,
         slot_target: None,
         named_slot_targets: Vec::new(),
@@ -942,8 +943,9 @@ fn lower_use(
         return;
     }
     let enhanced = !used.named_slots.is_empty()
+        || !used.overrides.is_empty()
         || receiver_uses_enhanced_slots(program, meter, used.component.0);
-    if used.children.is_empty() && used.named_slots.is_empty() && !enhanced {
+    if used.children.is_empty() && used.named_slots.is_empty() && used.overrides.is_empty() && !enhanced {
         return;
     }
     if enhanced {
@@ -1107,11 +1109,13 @@ fn lower_enhanced_use(
     let Some(receiver) = program.components.get(used.component.0) else {
         used.children.clear();
         used.named_slots.clear();
+        used.overrides.clear();
         return;
     };
     if spec_depth >= program.max_view_depth() as usize || !charge_component_clone(meter, receiver) {
         used.children.clear();
         used.named_slots.clear();
+        used.overrides.clear();
         return;
     }
     let mut spec_comp = receiver.clone();
@@ -1163,7 +1167,7 @@ fn lower_enhanced_use(
     }
 
     let filled_keys: BTreeSet<Option<String>> = meter.each(slot_specs.keys()).cloned().collect();
-    let (folded_text_map, folded_cond_spans) = if spec_comp.uses_has_slot {
+    let (mut folded_text_map, folded_cond_spans) = if spec_comp.uses_has_slot {
         fold_has_slot_in_component(
             &mut spec_comp,
             &filled_keys,
@@ -1175,10 +1179,34 @@ fn lower_enhanced_use(
         (HashMap::new(), HashSet::new())
     };
 
+    let mut overrides = core::mem::take(&mut used.overrides);
+    if !overrides.is_empty() {
+        let mut cap = Capture {
+            meter,
+            caller,
+            prop_base: spec_comp.props.len(),
+            props: Vec::new(),
+            fills: Vec::new(),
+            values: BTreeMap::new(),
+            actions: BTreeMap::new(),
+            bound_matched: HashSet::new(),
+            capture_params_below: (in_for as usize).saturating_mul(2),
+            has_children: false,
+        };
+        for ov in meter.each(overrides.iter_mut()) {
+            cap.rewrite_override(ov);
+        }
+        spec_comp.props.extend(meter.each(cap.props));
+        used.fills.extend(meter.each(cap.fills));
+    }
+
     spec_comp.slot = any_has_children.then_some(used.span);
     spec_comp.slots = Vec::new();
 
     let mut spec_view = core::mem::take(&mut spec_comp.view);
+    if !overrides.is_empty() {
+        apply_overrides_to_nodes(meter, &mut spec_view, overrides, &mut folded_text_map);
+    }
     let mut direct_slot_uses: Vec<(Span, ComponentId)> = Vec::new();
     let mut forward_use_spans: Vec<Span> = Vec::new();
     let mut folded: Vec<(Span, Option<u32>)> = Vec::new();
@@ -1249,6 +1277,141 @@ fn lower_enhanced_use(
     }
 }
 
+fn apply_overrides_to_nodes(
+    meter: &Meter,
+    nodes: &mut [ViewNode],
+    overrides: Vec<UseOverride>,
+    folded_text_map: &mut HashMap<Span, String>,
+) {
+    for ov in meter.each(overrides) {
+        if ov.target.text == words::ROOT {
+            if nodes.len() == 1 {
+                match &mut nodes[0] {
+                    ViewNode::Element(el) => patch_element_with_override(meter, el, ov, folded_text_map),
+                    ViewNode::Use(inner) => inner.overrides.push(ov),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let mut pending = Some(ov);
+        apply_one_override_in_nodes(meter, nodes, &mut pending, folded_text_map);
+    }
+}
+
+fn apply_one_override_in_nodes(
+    meter: &Meter,
+    nodes: &mut [ViewNode],
+    pending: &mut Option<UseOverride>,
+    folded_text_map: &mut HashMap<Span, String>,
+) {
+    if pending.is_none() {
+        return;
+    }
+    let (seg, rest) = {
+        let Some(ov) = pending.as_ref() else { return };
+        match ov.target.text.split_once('.') {
+            Some((s, r)) => (s.to_owned(), Some(r.to_owned())),
+            None => (ov.target.text.clone(), None),
+        }
+    };
+    for node in meter.each(nodes.iter_mut()) {
+        if pending.is_none() {
+            return;
+        }
+        match node {
+            ViewNode::Element(el) => {
+                if rest.is_none() && el.id.as_ref().is_some_and(|id| id.text == seg) {
+                    if let Some(ov) = pending.take() {
+                        patch_element_with_override(meter, el, ov, folded_text_map);
+                    }
+                    return;
+                }
+                apply_one_override_in_nodes(meter, &mut el.children, pending, folded_text_map);
+            }
+            ViewNode::Use(inner) => {
+                if inner.id.as_ref().is_some_and(|id| id.text == seg) {
+                    if let Some(mut ov) = pending.take() {
+                        ov.target.text = match rest {
+                            Some(ref r) => r.clone(),
+                            None => words::ROOT.to_owned(),
+                        };
+                        ov.inline_root = false;
+                        inner.overrides.push(ov);
+                    }
+                    return;
+                }
+                apply_one_override_in_nodes(meter, &mut inner.children, pending, folded_text_map);
+                for sf in meter.each(inner.named_slots.iter_mut()) {
+                    apply_one_override_in_nodes(meter, &mut sf.nodes, pending, folded_text_map);
+                }
+            }
+            ViewNode::If { then, otherwise, .. } => {
+                apply_one_override_in_nodes(meter, core::slice::from_mut(then.as_mut()), pending, folded_text_map);
+                if let Some(other) = otherwise {
+                    apply_one_override_in_nodes(meter, core::slice::from_mut(other.as_mut()), pending, folded_text_map);
+                }
+            }
+            ViewNode::Match { cases, .. } => {
+                for case in meter.each(cases.iter_mut()) {
+                    apply_one_override_in_nodes(meter, core::slice::from_mut(case.shows.as_mut()), pending, folded_text_map);
+                }
+            }
+            ViewNode::Children { fallback, .. } => {
+                apply_one_override_in_nodes(meter, fallback, pending, folded_text_map);
+            }
+            ViewNode::For(_) => {}
+        }
+    }
+}
+
+fn patch_element_with_override(
+    meter: &Meter,
+    el: &mut ElementDecl,
+    ov: UseOverride,
+    folded_text_map: &mut HashMap<Span, String>,
+) {
+    for attr in meter.each(ov.attributes) {
+        meter.charge(el.attributes.len());
+        el.attributes.retain(|existing| existing.name.text != attr.name.text); // unmetered: charged above
+        el.attributes.push(attr);
+    }
+    if let Some(face) = ov.face {
+        el.face = face;
+    }
+    for face_attr in meter.each(ov.face_from) {
+        meter.charge(el.face_from.len());
+        el.face_from.retain(|existing| existing.name.text != face_attr.name.text); // unmetered: charged above
+        el.face_from.push(face_attr);
+    }
+    if let Some(press) = ov.press {
+        el.press = Some(press);
+    }
+    if let Some(content) = ov.content {
+        match content {
+            OverrideContent::Text { span, text } => {
+                meter.charge(text.len().saturating_add(1));
+                folded_text_map.insert(el.span, text.clone());
+                el.content = Some(Content::Fixed(Expr {
+                    span,
+                    ty: Ty::Text,
+                    kind: ExprKind::Text(text),
+                }));
+            }
+            OverrideContent::Image { mut picture, .. } => {
+                if let Some(orig) = &el.picture {
+                    picture.fit = orig.fit;
+                }
+                el.picture = Some(picture);
+                el.picture_placeholder = false;
+            }
+            OverrideContent::Symbol { symbol, .. } => {
+                el.symbol = Some(symbol);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn specialize_slots_in_nodes(
     program: &Checked,
@@ -1299,6 +1462,7 @@ fn specialize_slots_in_nodes(
                             Vec::new()
                         },
                         named_slots: Vec::new(),
+                        overrides: Vec::new(),
                         slot_fill: None,
                         slot_target: Some(spec.fill_id),
                         named_slot_targets: Vec::new(),
@@ -1697,6 +1861,7 @@ fn pack_branch_node(
             Vec::new()
         },
         named_slots: Vec::new(),
+        overrides: Vec::new(),
         slot_fill: None,
         slot_target: None,
         named_slot_targets: Vec::new(),
@@ -1836,6 +2001,7 @@ fn wrap_transferable_nodes(
                     server: false,
                     children: Vec::new(),
                     named_slots: Vec::new(),
+                    overrides: Vec::new(),
                     slot_fill: Some((fwd_id, Vec::new())),
                     slot_target: None,
                     named_slot_targets: Vec::new(),
@@ -3024,6 +3190,7 @@ fn replace_children_with_use(
                         Vec::new()
                     },
                     named_slots: Vec::new(),
+                    overrides: Vec::new(),
                     slot_fill: None,
                     slot_target: Some(fill_id),
                     named_slot_targets: Vec::new(),
@@ -3593,6 +3760,17 @@ impl<'a> HasSlotFolder<'a> {
         self.fold_nodes(&mut used.children);
         for sf in self.meter.each(used.named_slots.iter_mut()) {
             self.fold_nodes(&mut sf.nodes);
+        }
+        for ov in self.meter.each(used.overrides.iter_mut()) {
+            for attr in self.meter.each(ov.attributes.iter_mut()) {
+                self.visit_attribute(attr);
+            }
+            for attr in self.meter.each(ov.face_from.iter_mut()) {
+                self.visit_attribute(attr);
+            }
+            if let Some(press) = &mut ov.press {
+                self.visit_press(press);
+            }
         }
     }
 
@@ -4211,6 +4389,21 @@ impl<'a> Capture<'a> {
         self.rewrite_nodes(&mut used.children, matched_exprs);
         for sf in self.meter.each(used.named_slots.iter_mut()) {
             self.rewrite_nodes(&mut sf.nodes, matched_exprs);
+        }
+        for ov in self.meter.each(used.overrides.iter_mut()) {
+            self.rewrite_override(ov);
+        }
+    }
+
+    fn rewrite_override(&mut self, ov: &mut UseOverride) {
+        for attr in self.meter.each(ov.attributes.iter_mut()) {
+            self.visit_attribute(attr);
+        }
+        for attr in self.meter.each(ov.face_from.iter_mut()) {
+            self.visit_attribute(attr);
+        }
+        if let Some(press) = &mut ov.press {
+            self.visit_press(press);
         }
     }
 

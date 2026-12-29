@@ -14,7 +14,7 @@ pub(crate) const WRITTEN: &[&str] = &["UseAttribute"];
 pub const VIEW_USE_ATTRIBUTE: Kind = Kind {
     id: "view.use_attribute",
     unit: Unit::Place,
-    rule: "A use of a component takes its props, `id`, and where it is placed in what holds it: `width`, `height` and their limits, margins, `flex`, `align-self`, `aspect-ratio` and the pins `top`, `right`, `bottom` and `left`. How it looks, and what it is to a screen reader, is the component's own.",
+    rule: "A use of a component takes its props, `id`, placement and root look properties, and a non-colliding root `press=`. Structural, class, swipe, and screen-reader attributes (`class`, `label`, `role`, `disabled`, `swiperight`) belong inside the component.",
     fix: "Hand it in as a prop: declare it in the component's `props`, give it where the component is used, and read it in the component's view.",
     wrong: wrong(main!("\
 routes nav
@@ -38,14 +38,14 @@ component Home
     close: action
   view
     column
-      Badge(label=\"New\") font-size=20
+      Badge(title=\"New\") label=\"New badge\"
 
 component Badge
   props
-    label: string
+    title: string
   view
-    text label
-"), "font-size", 0, Stage::Checking),
+    text title
+"), "label", 0, Stage::Checking),
     right: main!("\
 routes nav
   home \"/\"
@@ -68,13 +68,13 @@ component Home
     close: action
   view
     column
-      Badge(label=\"New\", size=20)
+      Badge(title=\"New\", hint=\"New badge\")
 
 component Badge
   props
-    label: string
-    size: number
+    title: string
+    hint: string
   view
-    text label font-size=size
+    text title label=hint
 "),
 };

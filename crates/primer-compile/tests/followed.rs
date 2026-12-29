@@ -1401,10 +1401,10 @@ fn place(by: Written) -> Case {
             .into(),
         W::UseNeedsOne => Row::main("props.missing", using("      Badge(tap=choose)")).or(&[("Badge(tap=", r#"Badge(label="New", tap="#)]).into(),
         W::UseNeedsMany => Row::main("props.missing", using("      Badge")).or(&[("      Badge\n", "      Badge(label=\"New\", tap=choose)\n")]).into(),
-        W::UseAttribute => Row::main("view.use_attribute", using(r#"      Badge(label="New", tap=choose) font-size=20"#))
+        W::UseAttribute => Row::main("view.use_attribute", using(r#"      Badge(label="New", tap=choose) swiperight=choose(1)"#))
             .or(&[
-                ("tap=choose) font-size=20", "tap=choose, size=20)"),
-                ("    tap: action(number)\n  view\n    text label\n", "    tap: action(number)\n    size: number\n  view\n    text label font-size=size\n"),
+                (r#"tap=choose) swiperight=choose(1)"#, r#"tap=choose, swipe=choose(1))"#),
+                ("    tap: action(number)\n  view\n    text label\n", "    tap: action(number)\n    swipe: action\n  view\n    text label swiperight=swipe\n"),
             ])
             .into(),
         // A `for` in a view.

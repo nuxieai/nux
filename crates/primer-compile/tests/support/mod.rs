@@ -958,11 +958,21 @@ impl Walk<'_> {
             server: _,
             children,
             named_slots,
+            overrides,
             slot_fill: _,
             slot_target: _,
             named_slot_targets: _,
             placement_carrier: _,
         } = used;
+        for ov in overrides {
+            for AttributeDecl { span: _, name, value, from: _, disabled, lines: _ } in &ov.attributes {
+                self.whole_sides(at, &name.text);
+                self.shown(at, value);
+                if disabled.is_some() {
+                    self.found.push(format!("{at}: override attribute {} has a disabled look", name.text));
+                }
+            }
+        }
         if let Some(shared) = shared_element {
             self.shown(at, shared);
         }

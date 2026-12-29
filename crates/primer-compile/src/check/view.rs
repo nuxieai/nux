@@ -205,6 +205,7 @@ impl<'a> Checker<'a> {
         // checked: a row's swipe reads the controls of what it shows.
         self.stack_view();
         self.uses_itself();
+        self.check_use_overrides();
         self.check_canvas_component_motions();
         self.check_exit_placements();
         self.check_presentation_timelines();
@@ -3072,6 +3073,14 @@ impl<'a> Checker<'a> {
             self.refuse(file, element.tag.span, ids::VIEW_SLOT_OUTSIDE_USE, message, ids::VIEW_SLOT_OUTSIDE_USE.remedy());
             return None;
         }
+        if written == words::OVERRIDE {
+            let message = format!(
+                "`{}` overrides an element inside a component use, not here",
+                words::OVERRIDE
+            );
+            self.refuse(file, element.tag.span, ids::OVERRIDE_OUTSIDE_USE, message, ids::OVERRIDE_OUTSIDE_USE.remedy());
+            return None;
+        }
         if written == words::CHILDREN {
             let slot_name: Option<syn::Name> = match &element.content {
                 None => None,
@@ -5798,7 +5807,7 @@ impl<'a> Checker<'a> {
     /// phone takes, of the file and of every file the views show together,
     /// each counted once in the order the views are checked
     /// (`asset.too_large`). Gives its path and its size in pixels.
-    fn picture(&mut self, _component: usize, file: usize, written: &'a syn::Expr, poster: bool) -> Option<(String, u32, u32)> {
+    pub(super) fn picture(&mut self, _component: usize, file: usize, written: &'a syn::Expr, poster: bool) -> Option<(String, u32, u32)> {
         let syn::ExprKind::Text(path) = &written.kind else {
             let what = match &written.kind {
                 syn::ExprKind::Template(_) => "a template, worked out as the view runs",
@@ -9173,6 +9182,8 @@ impl<'a> Checker<'a> {
         let mut default_children_syn: Vec<&'a syn::Node> = Vec::new();
         let mut named_slots: Vec<crate::checked::NamedSlotFill> = Vec::new();
         let mut seen_named_slots: HashMap<&'a str, Span> = HashMap::new();
+        let mut overrides: Vec<crate::checked::UseOverride> = Vec::new();
+        let mut seen_overrides: HashMap<String, Span> = HashMap::new();
         for child in self.meter.each(&element.children) {
             if let syn::Node::Element(slot_el) = child
                 && slot_el.tag.text == words::SLOT
@@ -9228,6 +9239,20 @@ impl<'a> Checker<'a> {
                     span: slot_el.span,
                     nodes,
                 });
+            } else if let syn::Node::Element(override_el) = child
+                && override_el.tag.text == words::OVERRIDE
+            {
+                if self.row_words.is_some() {
+                    let message = format!(
+                        "`{}` overrides an element inside a component use, not on a route stack row",
+                        words::OVERRIDE
+                    );
+                    self.refuse(file, override_el.tag.span, ids::OVERRIDE_OUTSIDE_USE, message, ids::OVERRIDE_OUTSIDE_USE.remedy());
+                    continue;
+                }
+                if let Some(ov) = self.parse_use_override(parent, file, &name.text, override_el, &mut seen_overrides) {
+                    overrides.push(ov);
+                }
             } else {
                 default_children_syn.push(child);
             }
@@ -9237,8 +9262,8 @@ impl<'a> Checker<'a> {
         } else if target_has_slot && self.row_words.is_none() {
             let mut checked_default = Vec::new();
             for child in self.meter.each(&element.children) {
-                if let syn::Node::Element(slot_el) = child
-                    && slot_el.tag.text == words::SLOT
+                if let syn::Node::Element(block_el) = child
+                    && (block_el.tag.text == words::SLOT || block_el.tag.text == words::OVERRIDE)
                 {
                     continue;
                 }
@@ -9273,6 +9298,9 @@ impl<'a> Checker<'a> {
         let mut shared_element = None;
         let mut scheme = None;
         let mut attributes = Vec::new();
+        let mut inline_root_attrs = Vec::new();
+        let mut inline_root_press: Option<Press> = None;
+        let mut inline_root_first_span: Option<Span> = None;
         for (written_name, value, span) in self.meter.each(written) {
             let Some(attribute) = written_name.filter(|attribute| {
                 let text = attribute.text.as_str();
@@ -9329,25 +9357,78 @@ impl<'a> Checker<'a> {
                 } else if let Some(shown) = self.transition(file, value) {
                     attributes.push(AttributeDecl { span, name: attribute.clone(), value: shown, from: AttributeFrom::Element, disabled: None, lines: StyleLines::default() });
                 }
-            } else if !words::USE_PLACEMENT.contains(&text) { // unmetered: a fixed list of words
-                if !incomplete {
-                    self.use_attribute(file, used, attribute);
+            } else if words::USE_PLACEMENT.contains(&text) { // unmetered: a fixed list of words
+                if !incomplete && !one_root {
+                    self.use_needs_one_root(file, attribute.span, &name.text, text);
+                } else if !stack && words::PINS.contains(&text) { // unmetered: four words
+                    self.pin_outside_stack(file, attribute, "use");
+                } else if let Some(takes) = words::takes(text) {
+                    if let Some(shown) = self.look_value(file, Within::Tag(parent), text, takes, value) {
+                        attributes.push(AttributeDecl { span, name: attribute.clone(), value: shown, from: AttributeFrom::Element, disabled: None, lines: StyleLines::default() });
+                    }
+                } else {
+                    self.unwritten_property(file, attribute);
                 }
-            } else if !incomplete && !one_root {
-                self.use_needs_one_root(file, attribute.span, &name.text, text);
-            } else if !stack && words::PINS.contains(&text) { // unmetered: four words
-                self.pin_outside_stack(file, attribute, "use");
-            } else if let Some(takes) = words::takes(text) {
-                if let Some(shown) = self.look_value(file, Within::Tag(parent), text, takes, value) {
-                    attributes.push(AttributeDecl { span, name: attribute.clone(), value: shown, from: AttributeFrom::Element, disabled: None, lines: StyleLines::default() });
+            } else if self.row_words.is_none() && text == words::PRESS {
+                if !incomplete && !one_root {
+                    self.use_needs_one_root(file, attribute.span, &name.text, text);
+                } else {
+                    inline_root_first_span.get_or_insert(attribute.span);
+                    inline_root_press = self.press(parent, value);
                 }
-            } else {
-                self.unwritten_property(file, attribute);
+            } else if self.row_words.is_none() && let Some(takes) = words::takes(text) {
+                if !incomplete && !one_root {
+                    self.use_needs_one_root(file, attribute.span, &name.text, text);
+                } else if let Some(shown) = self.look_value(file, Within::Tag(parent), text, takes, value) {
+                    inline_root_first_span.get_or_insert(attribute.span);
+                    inline_root_attrs.push(AttributeDecl { span, name: attribute.clone(), value: shown, from: AttributeFrom::Element, disabled: None, lines: StyleLines::default() });
+                }
+            } else if !incomplete {
+                self.use_attribute(file, used, attribute);
             }
         }
         // Each side of a `padding` or `margin` is a longhand of its own,
         // where the use is placed as where an element is.
         let attributes = self.apart(attributes);
+        if !inline_root_attrs.is_empty() || inline_root_press.is_some() {
+            let root_span = inline_root_first_span.unwrap_or(name.span);
+            if let Some(&block_at) = seen_overrides.get(words::ROOT) {
+                let message = format!(
+                    "root overrides on `{}` are written both on the use line and in `{} \"{}\"`",
+                    name.text,
+                    words::OVERRIDE,
+                    words::ROOT
+                );
+                let also = vec![Seen { file, at: root_span, note: "the inline root override is here".to_owned() }];
+                self.raise(Raised { also, ..Raised::new(file, block_at, ids::OVERRIDE_TWICE, message, ids::OVERRIDE_TWICE.remedy()) });
+            } else {
+                overrides.insert(0, crate::checked::UseOverride {
+                    span: element.span,
+                    target: syn::Text { text: words::ROOT.to_owned(), span: root_span },
+                    inline_root: true,
+                    attributes: self.apart(inline_root_attrs),
+                    press: inline_root_press,
+                    content: None,
+                    face: None,
+                    face_from: Vec::new(),
+                });
+            }
+        }
+        // Check for duplicate placement attributes repeated inside an explicit `override "root"`.
+        if let Some(root_ov) = self.meter.each(&overrides).find(|ov| !ov.inline_root && ov.target.text == words::ROOT) {
+            for ov_attr in self.meter.each(&root_ov.attributes) {
+                if self.meter.each(&attributes).any(|a| a.name.text == ov_attr.name.text) {
+                    let message = format!(
+                        "`{}` is given both on this use of `{}` and in `{} \"{}\"`",
+                        ov_attr.name.text,
+                        name.text,
+                        words::OVERRIDE,
+                        words::ROOT
+                    );
+                    self.refuse(file, ov_attr.name.span, ids::ATTRIBUTE_TWICE, message, ids::ATTRIBUTE_TWICE.remedy());
+                }
+            }
+        }
         // A row of the stack fills its props as a route's row does.
         let filler = if self.row_words.is_some() { Filler::Row { name: name.span } } else { Filler::Use { parent, name: name.span } };
         let fills = self.fill_props(&mut cx, used, props, filler)?;
@@ -9364,6 +9445,7 @@ impl<'a> Checker<'a> {
             server: cx.server,
             children,
             named_slots,
+            overrides,
             slot_fill: None,
             slot_target: None,
             named_slot_targets: Vec::new(),
@@ -9523,6 +9605,7 @@ impl<'a> Checker<'a> {
             server: false,
             children: Vec::new(),
             named_slots: Vec::new(),
+            overrides: Vec::new(),
             slot_fill: None,
             slot_target: None,
             named_slot_targets: Vec::new(),
@@ -9770,7 +9853,7 @@ impl<'a> Checker<'a> {
 
     /// Refuses the pin `name` on an element or a use, `what`, whose parent
     /// is not a `stack` (`pin.outside_stack`).
-    fn pin_outside_stack(&mut self, file: usize, name: &syn::Name, what: &str) {
+    pub(super) fn pin_outside_stack(&mut self, file: usize, name: &syn::Name, what: &str) {
         let message = format!("`{}` pins a child of a `{}`, and this {what}'s parent is not one", name.text, words::STACK);
         self.refuse(file, name.span, ids::PIN_OUTSIDE_STACK, message, ids::PIN_OUTSIDE_STACK.remedy());
     }
@@ -11381,7 +11464,7 @@ fn motion_prop_covers(parent: &str, child: &str) -> bool {
     }
 }
 
-fn motion_props_overlap(a: &str, b: &str) -> bool {
+pub(super) fn motion_props_overlap(a: &str, b: &str) -> bool {
     motion_prop_covers(a, b) || motion_prop_covers(b, a)
 }
 

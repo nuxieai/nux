@@ -5190,6 +5190,7 @@ fn covered_node(node: &ViewNode) {
             server: _,     // the checker's: a value body is written the same wherever it is worked out, as a derive's
             children: _,         // lowered into `slot_fill` (`emit::slots`)
             named_slots: _,      // lowered into specialized receiver (`emit::slots`)
+            overrides: _,        // lowered into specialized receiver (`emit::slots`)
             slot_fill: _,        // emitted via `b.arm_slot` (`view::emit_slot_fill`)
             slot_target: _,      // specialized receiver's default target fill (`emit::slots`, `emit::test`)
             named_slot_targets: _, // specialized receiver's named target fills (`emit::slots`, `emit::test`)
@@ -5708,6 +5709,7 @@ fn use_uses_device_supports_haptics<'a>(
         server: _,
         children,
         named_slots,
+        overrides,
         slot_fill,
         slot_target: _,
         named_slot_targets: _,
@@ -5722,6 +5724,22 @@ fn use_uses_device_supports_haptics<'a>(
     for attr in meter.each(attributes) {
         if attr_uses_device_supports_haptics(attr, device_shape, meter) {
             return true;
+        }
+    }
+    for ov in meter.each(overrides) {
+        for attr in meter.each(ov.attributes.iter().chain(ov.face_from.iter())) {
+            if attr_uses_device_supports_haptics(attr, device_shape, meter) {
+                return true;
+            }
+        }
+        if let Some(press) = &ov.press {
+            let args = match press {
+                crate::checked::Press::Action { arguments, .. }
+                | crate::checked::Press::Prop { arguments, .. } => arguments,
+            };
+            if meter.each(args).any(|arg| expr_uses_device_supports_haptics(arg, device_shape, meter)) {
+                return true;
+            }
         }
     }
     for child in meter.each(children) {

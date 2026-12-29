@@ -391,6 +391,8 @@ pub(crate) mod internal {
     pub(crate) use super::units::UNITS;
     pub(crate) use super::view_lines::CHILDREN;
     pub(crate) use super::view_lines::KEEP;
+    pub(crate) use super::view_lines::OVERRIDE;
+    pub(crate) use super::view_lines::ROOT;
 }
 
 pub(crate) const WORD_ENTRIES: &[(Option<u32>, &[Word])] = &[

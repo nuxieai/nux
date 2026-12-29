@@ -787,10 +787,10 @@ fn an_action_prop_of_a_use_takes_an_action_of_the_component_or_its_action_prop()
 #[test]
 fn a_use_takes_its_props_id_and_where_it_is_placed() {
     let line = |extra: &str| using(&format!("      Card(title=label, count=chosen, total=doubled, choose=pick(1), done=close){extra}\n"));
-    refused(&line(" font-size=20"), "view.use_attribute", "font-size");
     refused(&line(" label=\"Card\""), "view.use_attribute", "label=\"Card\"");
-    refused(&line(" press=pick(2)"), "view.use_attribute", "press");
     refused(&line(" class=Card"), "view.use_attribute", "class");
+    // Root look overrides and non-colliding root `press=` on a single-root component.
+    clean(&[("main.pr", &line(" background-color=#16A34A border-radius=12 opacity=0.9 press=pick(2)"))]);
     // Each place the look is written with, and a pin only in a `stack`.
     clean(&[("main.pr", &line(" min-width=40 max-width=200 min-height=10 max-height=90 flex-grow=1 flex-shrink=0 flex-basis=10 align-self=\"center\" aspect-ratio=2"))]);
     refused(&line(" top=8"), "pin.outside_stack", "top");
@@ -1853,6 +1853,125 @@ fn has_slot_refusals_and_concrete_checks() {
     //    (c) Routed slotted page (`Home` declaring `slot badge`) is validated with concrete empty slots.
     let routed_slotted_btn_unnamed = shell("component Home\n  slot badge\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    button press=noop\n      if not has_slot(badge)\n        box\n      else\n        text \"Fallback\"");
     refused(&routed_slotted_btn_unnamed, "button.unnamed", "button");
+}
+
+#[test]
+fn instance_overrides_refuse_invalid_targets_properties_animations_and_dynamic_content() {
+    let shell = |body: &str| {
+        format!(
+            "routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  on started\n    begin\n  action begin\n    nav = push(nav, path(\"home\"))\n  view\n    for e in stack(nav) key=e.id\n      Home\n\n{body}\n"
+        )
+    };
+
+    // 1. override.target_missing (top-level id, dotted path, non-use intermediate, multi-root "root")
+    refused(
+        &shell("component Card\n  view\n    box id=\"title\"\n      text \"Hi\"\ncomponent Home\n  view\n    Card\n      override \"missing\"\n        opacity=0.5"),
+        "override.target_missing",
+        "\"missing\"",
+    );
+    refused(
+        &shell("component Card\n  view\n    box id=\"wrap\"\n      text \"Hi\" id=\"t\"\ncomponent Home\n  view\n    Card\n      override \"wrap.t\"\n        color=#FFFFFF"),
+        "override.target_missing",
+        "\"wrap.t\"",
+    );
+    refused(
+        &shell("component Multi\n  view\n    text \"A\"\n    text \"B\"\ncomponent Home\n  view\n    Multi\n      override \"root\"\n        opacity=0.5"),
+        "override.target_missing",
+        "\"root\"",
+    );
+
+    // 2. override.target_ambiguous (inside `for` loop)
+    refused(
+        &shell("component Row\n  props\n    label: string\n  view\n    text label id=\"item\"\ncomponent List\n  view\n    column\n      for label in [\"One\", \"Two\"] key=label\n        Row(label=label) id=\"row\"\ncomponent Home\n  view\n    List\n      override \"row.item\"\n        color=#16A34A"),
+        "override.target_ambiguous",
+        "\"row.item\"",
+    );
+
+    // 3. override.outside_use (inside tag and on router stack row)
+    refused(
+        &shell("component Home\n  view\n    column\n      override \"x\"\n        opacity=0.5"),
+        "override.outside_use",
+        "override",
+    );
+
+    // 4. override.twice (duplicate target block, and inline root + override "root")
+    refused_nth(
+        &shell("component Card\n  view\n    box id=\"badge\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        opacity=0.5\n      override \"badge\"\n        background-color=#16A34A"),
+        "override.twice",
+        "override \"badge\"",
+        1,
+    );
+    refused(
+        &shell("component Card\n  view\n    box\n      text \"Pro\"\ncomponent Home\n  view\n    Card background-color=#111111\n      override \"root\"\n        opacity=0.5"),
+        "override.twice",
+        "override \"root\"",
+    );
+
+    // 5. override.property_invalid (structural attrs, transition, font on non-text, press collision, wrong content tag)
+    refused(
+        &shell("component Card\n  view\n    box id=\"badge\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        role=\"button\""),
+        "override.property_invalid",
+        "role",
+    );
+    refused(
+        &shell("component Card\n  view\n    box id=\"badge\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        font-style=\"italic\""),
+        "override.property_invalid",
+        "font-style",
+    );
+    refused_nth(
+        &shell("component Card\n  props\n    on_tap: action\n  view\n    button press=on_tap\n      text \"Go\"\ncomponent Home\n  state n = 0\n  action a\n    n = n + 1\n  action pick_alt\n    n = n + 2\n  view\n    Card(on_tap=a) press=pick_alt"),
+        "override.property_invalid",
+        "pick_alt",
+        1,
+    );
+    refused(
+        &shell("component Card\n  view\n    box id=\"badge\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        text \"Wrong\""),
+        "override.property_invalid",
+        "text \"Wrong\"",
+    );
+
+    // 6. override.animated (keyframes animation & heading/animator writer on target property)
+    refused(
+        &shell("keyframes pulse\n  from\n    opacity=0.4\n  to\n    opacity=1\ncomponent Card\n  view\n    box id=\"badge\" animation=\"pulse 1s infinite\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        opacity=0.5"),
+        "override.animated",
+        "opacity=0.5",
+    );
+    refused(
+        &shell("keyframes fade\n  \"badge\"\n    from\n      background-color=#111111\n    to\n      background-color=#222222\ncomponent Card\n  view\n    column animation=\"fade 1s infinite\"\n      box id=\"badge\"\n        text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        background-color=#16A34A"),
+        "override.animated",
+        "background-color=#16A34A",
+    );
+
+    // 7. override.dynamic_content (prop-driven text, dynamic expr in override child)
+    refused(
+        &shell("component Card\n  props\n    title: string\n  view\n    text title id=\"title\"\ncomponent Home\n  view\n    Card(title=\"Annual\")\n      override \"title\"\n        text \"Best value\""),
+        "override.dynamic_content",
+        "text \"Best value\"",
+    );
+    refused(
+        &shell("component Card\n  view\n    text \"Static\" id=\"title\"\ncomponent Home\n  state label = \"Dyn\"\n  view\n    Card\n      override \"title\"\n        text label"),
+        "override.dynamic_content",
+        "text label",
+    );
+
+    // 8. transferable component refuses overrides (`transferable.slot`)
+    refused_nth(
+        &shell("component Card transferable\n  view\n    box id=\"badge\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        background-color=#16A34A"),
+        "transferable.slot",
+        "\"badge\"",
+        1,
+    );
+
+    // 9. view.use_one_root on inline root look override for multi-root component
+    refused(
+        &shell("component Multi\n  view\n    text \"A\"\n    text \"B\"\ncomponent Home\n  view\n    Multi opacity=0.5"),
+        "view.use_one_root",
+        "opacity",
+    );
+
+    // 10. Declared prop takes precedence over root look / press attribute on use line
+    let prop_wins = shell("component Chip\n  props\n    opacity: number\n    press: action\n  view\n    button press=press opacity=opacity\n      text \"Chip\"\ncomponent Home\n  state n = 0\n  action hit\n    n = n + 1\n  view\n    Chip(opacity=0.8, press=hit)");
+    clean(&[("main.pr", &prop_wins)]);
 }
 
 

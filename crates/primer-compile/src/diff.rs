@@ -39,7 +39,8 @@ use crate::checked::{
     Shown, Step, StepsOf, SwipeDecl, TestDoes, To, Ty, UseDecl, ViewNode,
 };
 use crate::render::json_string;
-use crate::syntax::{Duration, Mode, Side, Unit};
+use crate::syntax::{Duration, Mode, Side, Span, Unit};
+use crate::words;
 
 /// Classification of one semantic entry point in a Primer program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -992,6 +993,14 @@ struct PropEnv {
     filled_slots: BTreeSet<Option<String>>,
 }
 
+#[derive(Clone)]
+struct ActiveOverride<'a> {
+    target: String,
+    caller_comp: ComponentId,
+    caller_prop_env: PropEnv,
+    ov: &'a checked::UseOverride,
+}
+
 struct DiffSlotEnv<'s, 'a> {
     caller_comp: ComponentId,
     caller_prop_env: &'s PropEnv,
@@ -999,6 +1008,8 @@ struct DiffSlotEnv<'s, 'a> {
     caller_visited: BTreeSet<ComponentId>,
     slot_depth: usize,
     fills: BTreeMap<Option<String>, &'a [ViewNode]>,
+    overrides: Vec<ActiveOverride<'a>>,
+    root_span: Option<Span>,
 }
 
 const MAX_INLINE_FP_LEN: usize = 256;
@@ -1715,6 +1726,14 @@ fn rename_route_name_comparisons_in_view(
             ViewNode::Use(used) => {
                 rename_route_name_comparisons_in_fills(&mut used.fills, old_name, new_name);
                 rename_route_name_comparisons_in_view(&mut used.children, old_name, new_name);
+                for sf in &mut used.named_slots {
+                    rename_route_name_comparisons_in_view(&mut sf.nodes, old_name, new_name);
+                }
+                for ov in &mut used.overrides {
+                    if let Some(p) = ov.press.as_mut() {
+                        rename_route_name_comparisons_in_press(p, old_name, new_name);
+                    }
+                }
             }
             ViewNode::If {
                 condition,
@@ -2085,6 +2104,14 @@ fn rename_copied_spread_field_in_checked(
                 ViewNode::Use(used) => {
                     visit_fills(&mut used.fills, target_shape, target_index, new_name);
                     visit_view(&mut used.children, target_shape, target_index, new_name);
+                    for sf in &mut used.named_slots {
+                        visit_view(&mut sf.nodes, target_shape, target_index, new_name);
+                    }
+                    for ov in &mut used.overrides {
+                        if let Some(p) = ov.press.as_mut() {
+                            visit_press(p, target_shape, target_index, new_name);
+                        }
+                    }
                 }
                 ViewNode::If {
                     condition,
@@ -2427,6 +2454,16 @@ impl<'a> Extractor<'a> {
                     }
                 }
                 ViewNode::Use(used) => {
+                    if used.id.as_ref().is_some_and(|id| id.text == target_id)
+                        && let Some(press) = used
+                            .overrides
+                            .iter()
+                            .rev()
+                            .find(|ov| ov.target.text == words::ROOT)
+                            .and_then(|ov| ov.press.as_ref())
+                    {
+                        return Some((comp_id, prop_env.clone(), press.clone(), guards.clone(), BTreeSet::new()));
+                    }
                     // Only search slot children authored inside the page itself;
                     // do NOT descend into the child component's implementation.
                     if let Some(found) = self.find_control_press_in_nodes(
@@ -2437,6 +2474,17 @@ impl<'a> Extractor<'a> {
                         guards,
                     ) {
                         return Some(found);
+                    }
+                    for sf in &used.named_slots {
+                        if let Some(found) = self.find_control_press_in_nodes(
+                            comp_id,
+                            prop_env,
+                            &sf.nodes,
+                            target_id,
+                            guards,
+                        ) {
+                            return Some(found);
+                        }
                     }
                 }
                 ViewNode::If {
@@ -3011,6 +3059,43 @@ impl<'a> Extractor<'a> {
             }
         }
         child_env.filled_slots = fills.keys().cloned().collect();
+        let mut child_overrides: Vec<ActiveOverride<'a>> = Vec::new();
+        if let Some(env) = slot_env {
+            let is_root = env.root_span == Some(used.span);
+            for ao in &env.overrides {
+                if is_root && ao.target == words::ROOT {
+                    child_overrides.push(ao.clone());
+                } else if let Some(id) = &used.id {
+                    if ao.target == id.text {
+                        let mut fwd = ao.clone();
+                        fwd.target = words::ROOT.to_owned();
+                        child_overrides.push(fwd);
+                    } else if let Some(rest) = ao
+                        .target
+                        .strip_prefix(id.text.as_str())
+                        .and_then(|s| s.strip_prefix('.'))
+                    {
+                        let mut fwd = ao.clone();
+                        fwd.target = rest.to_owned();
+                        child_overrides.push(fwd);
+                    }
+                }
+            }
+        }
+        for ov in &used.overrides {
+            child_overrides.push(ActiveOverride {
+                target: ov.target.text.clone(),
+                caller_comp: comp_id,
+                caller_prop_env: prop_env.clone(),
+                ov,
+            });
+        }
+        let target_root_span = self
+            .checked
+            .components
+            .get(used.component.0)
+            .filter(|c| c.view.len() == 1)
+            .map(|c| c.view[0].span());
         let child_slot_env = DiffSlotEnv {
             caller_comp: comp_id,
             caller_prop_env: prop_env,
@@ -3018,6 +3103,8 @@ impl<'a> Extractor<'a> {
             caller_visited: visited.clone(),
             slot_depth: slot_env.map_or(0, |e| e.slot_depth.saturating_add(1)),
             fills,
+            overrides: child_overrides,
+            root_span: target_root_span,
         };
         self.walk_component(
             route_name,
@@ -3055,7 +3142,24 @@ impl<'a> Extractor<'a> {
                 format!("{}[{ord}]", el.tag.text)
             }
         };
-        let text_hint = static_text_hint(el);
+        let mut text_hint = static_text_hint(el);
+        let mut override_presses: Vec<(ComponentId, &PropEnv, &Press)> = Vec::new();
+        if let Some(env) = slot_env {
+            let is_root = env.root_span == Some(el.span);
+            for ao in &env.overrides {
+                let matched = (is_root && ao.target == words::ROOT)
+                    || el.id.as_ref().is_some_and(|id| ao.target == id.text);
+                if !matched {
+                    continue;
+                }
+                if let Some(checked::OverrideContent::Text { text, .. }) = &ao.ov.content {
+                    text_hint = Some(text.clone());
+                }
+                if let Some(p) = &ao.ov.press {
+                    override_presses.push((ao.caller_comp, &ao.caller_prop_env, p));
+                }
+            }
+        }
 
         // Include `disabled=` expression in control guards and collect any
         // resource-read needs it introduces.
@@ -3174,6 +3278,21 @@ impl<'a> Extractor<'a> {
                 EntryKind::ViewControl,
                 &control_key,
                 &binding_name,
+                text_hint.as_deref(),
+                press,
+                &control_guards,
+                &control_needs,
+            );
+        }
+        for (ov_comp, ov_prop_env, press) in override_presses {
+            self.record_press(
+                route_name,
+                use_site_path,
+                ov_comp,
+                ov_prop_env,
+                EntryKind::ViewControl,
+                &control_key,
+                "press",
                 text_hint.as_deref(),
                 press,
                 &control_guards,

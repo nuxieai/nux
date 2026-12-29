@@ -279,6 +279,13 @@ mod overflow_scroll;
 mod overlay_anchor_duplicate;
 mod overlay_anchor_value;
 mod overlay_unknown_anchor;
+mod override_animated;
+mod override_dynamic_content;
+mod override_outside_use;
+mod override_property_invalid;
+mod override_target_ambiguous;
+mod override_target_missing;
+mod override_twice;
 mod paragraph_holds;
 mod parameter_rest;
 mod parameter_type_missing;
@@ -850,6 +857,13 @@ pub mod public {
     pub use super::overlay_anchor_duplicate::OVERLAY_ANCHOR_DUPLICATE;
     pub use super::overlay_anchor_value::OVERLAY_ANCHOR_VALUE;
     pub use super::overlay_unknown_anchor::OVERLAY_UNKNOWN_ANCHOR;
+    pub use super::override_animated::OVERRIDE_ANIMATED;
+    pub use super::override_dynamic_content::OVERRIDE_DYNAMIC_CONTENT;
+    pub use super::override_outside_use::OVERRIDE_OUTSIDE_USE;
+    pub use super::override_property_invalid::OVERRIDE_PROPERTY_INVALID;
+    pub use super::override_target_ambiguous::OVERRIDE_TARGET_AMBIGUOUS;
+    pub use super::override_target_missing::OVERRIDE_TARGET_MISSING;
+    pub use super::override_twice::OVERRIDE_TWICE;
     pub use super::paragraph_holds::PARAGRAPH_HOLDS;
     pub use super::parameter_rest::PARAMETER_REST;
     pub use super::parameter_type_missing::PARAMETER_TYPE_MISSING;
@@ -1422,6 +1436,13 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(overlay_anchor_duplicate::ORDER), overlay_anchor_duplicate::OVERLAY_ANCHOR_DUPLICATE),
     (Some(overlay_anchor_value::ORDER), overlay_anchor_value::OVERLAY_ANCHOR_VALUE),
     (Some(overlay_unknown_anchor::ORDER), overlay_unknown_anchor::OVERLAY_UNKNOWN_ANCHOR),
+    (Some(override_animated::ORDER), override_animated::OVERRIDE_ANIMATED),
+    (Some(override_dynamic_content::ORDER), override_dynamic_content::OVERRIDE_DYNAMIC_CONTENT),
+    (Some(override_outside_use::ORDER), override_outside_use::OVERRIDE_OUTSIDE_USE),
+    (Some(override_property_invalid::ORDER), override_property_invalid::OVERRIDE_PROPERTY_INVALID),
+    (Some(override_target_ambiguous::ORDER), override_target_ambiguous::OVERRIDE_TARGET_AMBIGUOUS),
+    (Some(override_target_missing::ORDER), override_target_missing::OVERRIDE_TARGET_MISSING),
+    (Some(override_twice::ORDER), override_twice::OVERRIDE_TWICE),
     (Some(paragraph_holds::ORDER), paragraph_holds::PARAGRAPH_HOLDS),
     (Some(parameter_rest::ORDER), parameter_rest::PARAMETER_REST),
     (Some(parameter_type_missing::ORDER), parameter_type_missing::PARAMETER_TYPE_MISSING),
@@ -2079,6 +2100,13 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/overlay_anchor_duplicate.rs", overlay_anchor_duplicate::OVERLAY_ANCHOR_DUPLICATE),
     ("src/refusals/kinds/overlay_anchor_value.rs", overlay_anchor_value::OVERLAY_ANCHOR_VALUE),
     ("src/refusals/kinds/overlay_unknown_anchor.rs", overlay_unknown_anchor::OVERLAY_UNKNOWN_ANCHOR),
+    ("src/refusals/kinds/override_animated.rs", override_animated::OVERRIDE_ANIMATED),
+    ("src/refusals/kinds/override_dynamic_content.rs", override_dynamic_content::OVERRIDE_DYNAMIC_CONTENT),
+    ("src/refusals/kinds/override_outside_use.rs", override_outside_use::OVERRIDE_OUTSIDE_USE),
+    ("src/refusals/kinds/override_property_invalid.rs", override_property_invalid::OVERRIDE_PROPERTY_INVALID),
+    ("src/refusals/kinds/override_target_ambiguous.rs", override_target_ambiguous::OVERRIDE_TARGET_AMBIGUOUS),
+    ("src/refusals/kinds/override_target_missing.rs", override_target_missing::OVERRIDE_TARGET_MISSING),
+    ("src/refusals/kinds/override_twice.rs", override_twice::OVERRIDE_TWICE),
     ("src/refusals/kinds/paragraph_holds.rs", paragraph_holds::PARAGRAPH_HOLDS),
     ("src/refusals/kinds/parameter_rest.rs", parameter_rest::PARAMETER_REST),
     ("src/refusals/kinds/parameter_type_missing.rs", parameter_type_missing::PARAMETER_TYPE_MISSING),
@@ -3134,6 +3162,13 @@ const _: () = {
     let _: u32 = overlay_anchor_duplicate::ORDER;
     let _: u32 = overlay_anchor_value::ORDER;
     let _: u32 = overlay_unknown_anchor::ORDER;
+    let _: u32 = override_animated::ORDER;
+    let _: u32 = override_dynamic_content::ORDER;
+    let _: u32 = override_outside_use::ORDER;
+    let _: u32 = override_property_invalid::ORDER;
+    let _: u32 = override_target_ambiguous::ORDER;
+    let _: u32 = override_target_missing::ORDER;
+    let _: u32 = override_twice::ORDER;
     let _: u32 = paragraph_holds::ORDER;
     let _: u32 = parameter_rest::ORDER;
     let _: bool = parameter_rest::READER;

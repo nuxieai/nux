@@ -792,7 +792,86 @@ impl<'a> Checker<'a> {
                 known.then_some(weights)
             }
         };
-        self.font_face(file, element, is_run, (family, disabled), style, slants, weights).unwrap_or(FaceDecl::UPRIGHT)
+        let family_at = family.as_ref().map_or(element.tag.span, |f| self.written_on(element, &f.name.text));
+        self.font_face(file, family_at, is_run, (family, disabled), style, slants, weights).unwrap_or(FaceDecl::UPRIGHT)
+    }
+
+    /// Recomputes `FaceDecl` and expands `font` text-style shorthand for an
+    /// instance override targeting a text-showing element (`check/overrides.rs`).
+    /// Returns `(recomputed_face, override_face_from)` when any font attribute
+    /// (`font`, `font-family`, `font-style`, `font-weight`) was overridden.
+    pub(super) fn override_face_and_text_style(
+        &mut self,
+        file: usize,
+        target_el: &crate::checked::ElementDecl,
+        ov_attrs: &mut Vec<AttributeDecl>,
+    ) -> (Option<FaceDecl>, Vec<AttributeDecl>) {
+        // Expand `font="..."` shorthand into `font-size` and `font-weight`
+        // wherever the override did not already write them explicitly.
+        if let Some(font) = self.taken(ov_attrs, words::FONT) {
+            let parts: [(&str, fn(TextStyle) -> Calc); 2] = [
+                (words::FONT_SIZE, Calc::StyleSize),
+                (words::FONT_WEIGHT, Calc::StyleWeight),
+            ];
+            for (name, part) in parts { // unmetered: two
+                let already = self.meter.each(ov_attrs.iter()).any(|a| a.name.text == name);
+                if !already {
+                    let value = self.styled(&font.value, part);
+                    ov_attrs.push(AttributeDecl {
+                        span: font.span,
+                        name: syn::Name { text: name.to_owned(), span: font.name.span },
+                        value,
+                        from: font.from,
+                        disabled: None,
+                        lines: font.lines,
+                    });
+                }
+            }
+        }
+        let ov_family = self.taken(ov_attrs, words::FONT_FAMILY);
+        let ov_style = self.taken(ov_attrs, words::FONT_STYLE);
+        let ov_weight = self.meter.each(ov_attrs.iter()).find(|a| a.name.text == words::FONT_WEIGHT);
+        if ov_family.is_none() && ov_style.is_none() && ov_weight.is_none() {
+            return (None, Vec::new());
+        }
+        let mut face_from = Vec::new();
+        if let Some(f) = &ov_family {
+            face_from.push(f.clone());
+        }
+        if let Some(s) = &ov_style {
+            face_from.push(s.clone());
+        }
+        let family = ov_family.or_else(|| {
+            self.meter.each(&target_el.face_from).find(|a| a.name.text == words::FONT_FAMILY).cloned()
+        });
+        let style = ov_style.or_else(|| {
+            self.meter.each(&target_el.face_from).find(|a| a.name.text == words::FONT_STYLE).cloned()
+        });
+        let weight = ov_weight.or_else(|| {
+            self.meter.each(&target_el.attributes).find(|a| a.name.text == words::FONT_WEIGHT)
+        });
+        let disabled = target_el.disabled.as_ref();
+        let slants = match style.as_ref().map(|s| s.held(disabled)) {
+            None => (true, false),
+            Some((value, part)) => {
+                let (u, i) = self.slants(value);
+                let (pu, pi) = part.map_or((false, false), |(_, p)| self.slants(p));
+                (u || pu, i || pi)
+            }
+        };
+        let weights = match weight.map(|w| w.held(disabled)) {
+            None => Some(vec![primer_plan::property::words::NORMAL_WEIGHT]),
+            Some((value, part)) => {
+                let mut weights = Vec::new();
+                let known = self.weights(value, &mut weights) && part.is_none_or(|(_, p)| self.weights(p, &mut weights));
+                known.then_some(weights)
+            }
+        };
+        let family_at = family.as_ref().map_or(target_el.span, |f| f.name.span);
+        let face = self
+            .font_face(file, family_at, target_el.run, (family, disabled), style, slants, weights)
+            .unwrap_or(FaceDecl::UPRIGHT);
+        (Some(face), face_from)
     }
 
     /// [`Checker::face`] once `font-family` and `font-style` have left the
@@ -806,7 +885,7 @@ impl<'a> Checker<'a> {
     fn font_face(
         &mut self,
         file: usize,
-        element: &'a syn::Element,
+        family_at: Span,
         is_run: bool,
         (family, disabled): (Option<AttributeDecl>, Option<&Shown>),
         style: Option<AttributeDecl>,
@@ -827,7 +906,6 @@ impl<'a> Checker<'a> {
                     Some(name) => name,
                     None => {
                         let message = format!("`{}` here is not a font's name written out", words::FONT_FAMILY);
-                        let at = self.written_on(element, words::FONT_FAMILY);
                         let fix = if is_run {
                             Remedy::here(
                                 Written::FontRunsRun,
@@ -836,7 +914,7 @@ impl<'a> Checker<'a> {
                         } else {
                             ids::FONT_RUNS.remedy()
                         };
-                        self.refuse(file, at, ids::FONT_RUNS, message, fix);
+                        self.refuse(file, family_at, ids::FONT_RUNS, message, fix);
                         return None;
                     }
                 }
