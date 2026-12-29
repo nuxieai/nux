@@ -14,8 +14,9 @@ use std::sync::Arc;
 use nux_kernels::math::mat2d::Mat2D;
 use nux_render_api::shader_asset::{RSTB_MAGIC, RstbIndex};
 use nux_render_api::{
-    BlendMode, ColorInt, DeferredFrameCommitToken, Factory, GpuCanvasShaderProvenance,
-    ImageSampler, MAX_SHADER_AGGREGATE_TARGET_BYTES as RENDER_MAX_SHADER_AGGREGATE_TARGET_BYTES,
+    BlendMode, ColorInt, DeferredFrameCommitToken, DirectSurfaceBatchDraw, Factory,
+    GpuCanvasShaderProvenance, ImageSampler,
+    MAX_SHADER_AGGREGATE_TARGET_BYTES as RENDER_MAX_SHADER_AGGREGATE_TARGET_BYTES,
     Mat2D as RenderMat2D, NuxFrameUniforms, OreContextHandle, PaintGlyphMeta, PaintVertex,
     RenderCanvasHandle, RenderCanvasPool, RenderImage, Renderer, ShaderGeometryKind,
     ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookKind, ShaderHookPassParams,
@@ -190,6 +191,7 @@ pub struct ShaderPassEntry {
     pub has_feedback: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct CachedShaderRender {
     ore_context: WeakOreContextHandle,
     asset_id: u32,
@@ -303,6 +305,34 @@ pub struct ShaderAdvanceStats {
     pub needs_redraw: bool,
 }
 
+/// Maximum aggregate RGBA8 bytes retained in `ShaderTable`'s content-keyed
+/// shared static shader cache (`16 MiB`). Lets remounted and duplicate static
+/// (`!uses_time`) surface shaders (e.g. repeated stamps/badges across page
+/// transitions) share one cached output canvas with zero redundant GPU passes
+/// or texture allocations.
+const MAX_SHARED_STATIC_SHADER_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SHARED_STATIC_SHADER_ENTRIES: usize = 32;
+const SHARED_STATIC_SHADER_IDLE_EVICT_FRAMES: u64 = 600;
+
+struct SharedStaticShaderEntry {
+    key: CachedShaderRender,
+    canvas: RenderCanvasHandle,
+    bytes: u64,
+    last_used_frame: u64,
+    last_used_seq: u64,
+}
+
+/// One leading root-level surface `<shader>` draw queued by [`crate::draw_order::DrawOrder`]
+/// for direct-to-screen rendering in a single merged `targetView()` pass.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirectScreenShaderRequest {
+    pub shader_id: ShaderId,
+    pub width: f32,
+    pub height: f32,
+    pub viewport: [f32; 4],
+    pub scissor: [u32; 4],
+}
+
 /// Flat DOD shader table owned by [`crate::EngineScene`].
 pub struct ShaderTable {
     assets: CompactU64HashMap<u32, RegisteredShaderAsset>,
@@ -316,7 +346,15 @@ pub struct ShaderTable {
     owner_to_effect: CompactFastU64U32Map<NodeIdx, ShaderId>,
     owner_to_paint: CompactFastU64U32Map<NodeIdx, ShaderId>,
     node_to_shader: CompactFastU64U32Map<NodeIdx, ShaderId>,
+    /// Live `ShaderNodeRole::Surface` instance counts keyed by `asset_id` for
+    /// O(1) duplicate-sibling detection without scanning `self.shaders`.
+    surface_asset_counts: CompactU64HashMap<u32, u32>,
     gpu_cache: ShaderHookGpuCache,
+    shared_static_cache: Vec<SharedStaticShaderEntry>,
+    shared_static_cache_bytes: u64,
+    max_shared_static_cache_bytes: u64,
+    shared_static_frame: u64,
+    shared_static_use_seq: u64,
     prewarmed_assets: CompactFastU64HashSet<u64>,
     deferred_prewarm_done: bool,
     last_prewarm_ore: Option<WeakOreContextHandle>,
@@ -346,7 +384,13 @@ impl ShaderTable {
             owner_to_effect: CompactFastU64U32Map::new(),
             owner_to_paint: CompactFastU64U32Map::new(),
             node_to_shader: CompactFastU64U32Map::new(),
+            surface_asset_counts: CompactU64HashMap::new(),
             gpu_cache: ShaderHookGpuCache::new(),
+            shared_static_cache: Vec::new(),
+            shared_static_cache_bytes: 0,
+            max_shared_static_cache_bytes: MAX_SHARED_STATIC_SHADER_CACHE_BYTES,
+            shared_static_frame: 0,
+            shared_static_use_seq: 0,
             prewarmed_assets: CompactFastU64HashSet::new(),
             deferred_prewarm_done: false,
             last_prewarm_ore: None,
@@ -354,6 +398,263 @@ impl ShaderTable {
             pixel_ratio: 1.0,
             reduce_motion: false,
             flush_ore_before_draw: false,
+        }
+    }
+
+    /// Advances the frame counter for the content-keyed shared static shader
+    /// cache and evicts idle/abandoned entries.
+    pub(crate) fn begin_frame(&mut self, factory: &mut dyn Factory) {
+        self.shared_static_frame = self.shared_static_frame.saturating_add(1);
+        if self.shared_static_cache.is_empty() {
+            return;
+        }
+        let ore_opt = factory.ore();
+        let current_token = factory
+            .canvas_content_host()
+            .and_then(|h| h.borrow().deferred_frame_commit_token());
+        let now = self.shared_static_frame;
+        let mut retained = Vec::with_capacity(self.shared_static_cache.len());
+        let mut total_bytes = 0u64;
+        for entry in self.shared_static_cache.drain(..) {
+            let ore_ok = ore_opt
+                .as_ref()
+                .is_some_and(|ore| weak_ore_matches(&entry.key.ore_context, ore));
+            let token_ok = entry.key.commit_token.as_ref().is_none_or(|tok| {
+                tok.is_committed()
+                    || current_token
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(tok, cur))
+            });
+            let idle = now.saturating_sub(entry.last_used_frame)
+                >= SHARED_STATIC_SHADER_IDLE_EVICT_FRAMES;
+            if ore_ok && token_ok && !idle {
+                total_bytes = total_bytes.saturating_add(entry.bytes);
+                retained.push(entry);
+            }
+        }
+        self.shared_static_cache = retained;
+        self.shared_static_cache_bytes = total_bytes;
+    }
+
+    fn lookup_shared_static_shader_in(
+        cache: &mut [SharedStaticShaderEntry],
+        frame_counter: u64,
+        use_seq: &mut u64,
+        ore: &OreContextHandle,
+        candidate: &CachedShaderRender,
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
+    ) -> Option<(RenderCanvasHandle, bool)> {
+        let pos = cache.iter().position(|e| {
+            e.key.matches(ore, candidate)
+                && e.key.commit_token.as_ref().is_none_or(|tok| {
+                    tok.is_committed()
+                        || current_token.is_some_and(|cur| Arc::ptr_eq(tok, cur))
+                })
+        })?;
+        *use_seq = use_seq.saturating_add(1);
+        let entry = cache.get_mut(pos)?;
+        entry.last_used_frame = frame_counter;
+        entry.last_used_seq = *use_seq;
+        let same_frame_uncommitted = entry
+            .key
+            .commit_token
+            .as_ref()
+            .is_some_and(|tok| !tok.is_committed());
+        Some((Rc::clone(&entry.canvas), same_frame_uncommitted))
+    }
+
+    fn store_shared_static_shader(
+        &mut self,
+        ore: &OreContextHandle,
+        key: CachedShaderRender,
+        canvas: RenderCanvasHandle,
+    ) -> bool {
+        if self.max_shared_static_cache_bytes == 0 {
+            return false;
+        }
+        let (bw, bh) = {
+            let b = canvas.borrow();
+            (b.width(), b.height())
+        };
+        if bw != key.pixel_w || bh != key.pixel_h {
+            return false;
+        }
+        let Some(output_bytes) = u64::from(bw)
+            .checked_mul(u64::from(bh))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        // Charge both the output canvas AND any strong retained source images
+        // (`_retained_images`) against `max_shared_static_cache_bytes` so small
+        // static shaders sampling large images cannot pin unbounded texture RAM.
+        let mut bytes = output_bytes;
+        for img in &key._retained_images {
+            let img_bytes = u64::from(img.width())
+                .saturating_mul(u64::from(img.height()))
+                .saturating_mul(4);
+            bytes = bytes.saturating_add(img_bytes);
+        }
+        if bytes > self.max_shared_static_cache_bytes {
+            return false;
+        }
+        if let Some(existing) = self
+            .shared_static_cache
+            .iter_mut()
+            .find(|e| e.key.matches(ore, &key))
+        {
+            self.shared_static_use_seq = self.shared_static_use_seq.saturating_add(1);
+            self.shared_static_cache_bytes = self
+                .shared_static_cache_bytes
+                .saturating_sub(existing.bytes)
+                .saturating_add(bytes);
+            existing.key = key;
+            existing.canvas = canvas;
+            existing.bytes = bytes;
+            existing.last_used_frame = self.shared_static_frame;
+            existing.last_used_seq = self.shared_static_use_seq;
+            return true;
+        }
+        while self.shared_static_cache.len() >= MAX_SHARED_STATIC_SHADER_ENTRIES
+            || self.shared_static_cache_bytes.saturating_add(bytes)
+                > self.max_shared_static_cache_bytes
+        {
+            let Some(victim_idx) = self
+                .shared_static_cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (e.last_used_frame, e.last_used_seq))
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let removed = self.shared_static_cache.swap_remove(victim_idx);
+            self.shared_static_cache_bytes =
+                self.shared_static_cache_bytes.saturating_sub(removed.bytes);
+        }
+        self.shared_static_use_seq = self.shared_static_use_seq.saturating_add(1);
+        self.shared_static_cache_bytes = self.shared_static_cache_bytes.saturating_add(bytes);
+        self.shared_static_cache.push(SharedStaticShaderEntry {
+            key,
+            canvas,
+            bytes,
+            last_used_frame: self.shared_static_frame,
+            last_used_seq: self.shared_static_use_seq,
+        });
+        true
+    }
+
+    fn invalidate_shared_static_asset(&mut self, asset_id: u32) {
+        if self.shared_static_cache.is_empty() {
+            return;
+        }
+        let mut retained = Vec::with_capacity(self.shared_static_cache.len());
+        let mut total_bytes = 0u64;
+        for entry in self.shared_static_cache.drain(..) {
+            if entry.key.asset_id != asset_id {
+                total_bytes = total_bytes.saturating_add(entry.bytes);
+                retained.push(entry);
+            }
+        }
+        self.shared_static_cache = retained;
+        self.shared_static_cache_bytes = total_bytes;
+    }
+
+    #[inline]
+    fn bump_surface_asset_count(&mut self, old: Option<u32>, new: Option<u32>) {
+        if old == new {
+            return;
+        }
+        if let Some(prev) = old
+            && let Some(cnt) = self.surface_asset_counts.get_mut(&prev)
+        {
+            if *cnt <= 1 {
+                self.surface_asset_counts.remove(&prev);
+            } else {
+                *cnt = cnt.saturating_sub(1);
+            }
+        }
+        if let Some(next) = new {
+            let entry = self.surface_asset_counts.get_or_default(next);
+            if let Some(cnt) = entry {
+                *cnt = cnt.saturating_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    fn surface_asset_count(&self, asset_id: u32) -> u32 {
+        self.surface_asset_counts.get(&asset_id).copied().unwrap_or(0)
+    }
+
+    /// Returns `true` when at least one live `Surface` `<shader>` has a bound asset.
+    #[inline]
+    pub(crate) fn has_any_surface_shader(&self) -> bool {
+        !self.surface_asset_counts.is_empty()
+    }
+
+    fn touch_or_store_shared_static_shader(
+        &mut self,
+        ore: &OreContextHandle,
+        key: CachedShaderRender,
+        canvas: RenderCanvasHandle,
+    ) -> bool {
+        if let Some(existing) = self
+            .shared_static_cache
+            .iter_mut()
+            .find(|e| e.key.matches(ore, &key) && Rc::ptr_eq(&e.canvas, &canvas))
+        {
+            self.shared_static_use_seq = self.shared_static_use_seq.saturating_add(1);
+            existing.last_used_frame = self.shared_static_frame;
+            existing.last_used_seq = self.shared_static_use_seq;
+            return true;
+        }
+        self.store_shared_static_shader(ore, key, canvas)
+    }
+
+    /// Evicts any shared static shader cache entries that retain user image
+    /// textures so replaced or unloaded image assets are released immediately.
+    pub(crate) fn invalidate_shared_static_images(&mut self) {
+        if self.shared_static_cache.is_empty() {
+            return;
+        }
+        let mut retained = Vec::with_capacity(self.shared_static_cache.len());
+        let mut total_bytes = 0u64;
+        for entry in self.shared_static_cache.drain(..) {
+            if entry.key._retained_images.is_empty() {
+                total_bytes = total_bytes.saturating_add(entry.bytes);
+                retained.push(entry);
+            }
+        }
+        self.shared_static_cache = retained;
+        self.shared_static_cache_bytes = total_bytes;
+    }
+
+    /// Clears all entries retained in the content-keyed shared static shader
+    /// cache (called on full scene sleep to release 100% of GPU textures).
+    pub(crate) fn clear_shared_static_cache(&mut self) {
+        self.shared_static_cache.clear();
+        self.shared_static_cache_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_static_cache_count(&self) -> usize {
+        self.shared_static_cache.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_static_cache_canvas_ptrs(&self) -> Vec<usize> {
+        self.shared_static_cache
+            .iter()
+            .map(|e| Rc::as_ptr(&e.canvas) as usize)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_shared_static_cache_bytes(&mut self, max_bytes: u64) {
+        self.max_shared_static_cache_bytes = max_bytes;
+        if max_bytes == 0 {
+            self.clear_shared_static_cache();
         }
     }
 
@@ -831,6 +1132,7 @@ impl ShaderTable {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "shader asset has no NXIF hook interface section".to_owned())?;
         self.gpu_cache.invalidate_asset(asset_id);
+        self.invalidate_shared_static_asset(asset_id);
         for geom_tag in 0u8..=3u8 {
             self.prewarmed_assets
                 .remove(&Self::prewarm_key(asset_id, geom_tag, false));
@@ -852,6 +1154,7 @@ impl ShaderTable {
             },
         );
         // Re-resolve any shader or pass nodes referencing this asset by id or name.
+        let mut surface_asset_transitions: Vec<(Option<u32>, Option<u32>)> = Vec::new();
         for s in &mut self.shaders {
             if !s.alive {
                 continue;
@@ -859,6 +1162,9 @@ impl ShaderTable {
             let matches_id = s.asset_id == Some(asset_id);
             let matches_name = !name.is_empty() && s.asset_name.as_deref() == Some(name.as_str());
             if matches_id || matches_name {
+                if s.role == ShaderNodeRole::Surface && s.asset_id != Some(asset_id) {
+                    surface_asset_transitions.push((s.asset_id, Some(asset_id)));
+                }
                 s.asset_id = Some(asset_id);
                 s.surface_state.invalidate_feedback_history();
                 for gs in &mut s.glyph_states {
@@ -871,6 +1177,9 @@ impl ShaderTable {
                 s.last_cached_render = None;
                 s.last_error = None;
             }
+        }
+        for (old_aid, new_aid) in surface_asset_transitions {
+            self.bump_surface_asset_count(old_aid, new_aid);
         }
         for (pass_idx, p) in self.passes.iter_mut().enumerate() {
             if !p.alive {
@@ -998,6 +1307,9 @@ impl ShaderTable {
             return;
         }
         entry.alive = false;
+        let retired_surface_asset = (entry.role == ShaderNodeRole::Surface)
+            .then_some(entry.asset_id)
+            .flatten();
         self.node_to_shader.remove(&entry.node);
         if entry.role == ShaderNodeRole::Effect
             && self.owner_to_effect.get(&entry.owner_node) == Some(id)
@@ -1023,6 +1335,9 @@ impl ShaderTable {
         entry.glyph_states.clear();
         entry.last_cached_render = None;
         entry.last_rendered_size = None;
+        if let Some(old_aid) = retired_surface_asset {
+            self.bump_surface_asset_count(Some(old_aid), None);
+        }
         self.deferred_prewarm_done = false;
         self.free_shaders.push(id);
     }
@@ -1340,7 +1655,9 @@ impl ShaderTable {
             | PROP_SHADER_EFFECT_ASSET_ID
             | PROP_SHADER_PAINT_ASSET_ID => {
                 if let Some((aid, aname)) = resolved_asset {
-                    if entry.asset_id != aid {
+                    let prev_aid = entry.asset_id;
+                    let is_surface = entry.role == ShaderNodeRole::Surface;
+                    if prev_aid != aid {
                         entry.surface_state.invalidate_feedback_history();
                         for gs in &mut entry.glyph_states {
                             gs.invalidate_feedback_history();
@@ -1352,6 +1669,9 @@ impl ShaderTable {
                     entry.asset_id = aid;
                     entry.asset_name = aname;
                     entry.dirty = true;
+                    if is_surface {
+                        self.bump_surface_asset_count(prev_aid, aid);
+                    }
                     return true;
                 }
             }
@@ -1824,8 +2144,10 @@ impl ShaderTable {
     }
 
     /// Releases cached GPU render targets for every live shader currently asleep
-    /// in `tree` (called when `Sleep` puts a box or shader subtree to sleep).
+    /// in `tree` (called on full scene sleep). Also clears the content-keyed
+    /// shared static shader cache so full sleep releases all retained GPU memory.
     pub fn release_asleep_targets(&mut self, tree: &TreeTable) -> usize {
+        self.clear_shared_static_cache();
         self.release_asleep_targets_into_pool(tree, None)
     }
 
@@ -3062,7 +3384,10 @@ impl ShaderTable {
         let mut final_canvas: Option<RenderCanvasHandle> = None;
         let mut active_dims: Option<(u32, u32)> = None;
         let mut used_cached_render = false;
+        let mut shared_hit_same_frame_uncommitted = false;
         let mut new_cache_entry: Option<CachedShaderRender> = None;
+        let mut publish_new_to_shared = false;
+        let mut deferred_shared_publish: Option<(CachedShaderRender, RenderCanvasHandle)> = None;
         let mut err: Option<String> = None;
         let capture_dims = layer_canvas.map(|c| {
             let b = c.borrow();
@@ -3104,11 +3429,15 @@ impl ShaderTable {
                 let ore_opt = factory.ore();
                 let is_time_animated =
                     asset.interface.reads.uses_time && !paused && !self.reduce_motion;
+                let all_user_images_immutable = user_textures
+                    .iter()
+                    .all(|t| t.image.has_immutable_content());
                 let can_cache_static = ore_opt.is_some()
                     && pass_layer.is_none()
                     && paint_vertices.is_none()
                     && !is_stateful_feedback
                     && !has_video_input
+                    && all_user_images_immutable
                     && scissor_rect.is_none()
                     && !is_time_animated;
                 let retain_output = is_stateful_feedback || can_cache_static;
@@ -3149,6 +3478,26 @@ impl ShaderTable {
                         .iter()
                         .map(|t| t.image.retain_image())
                         .collect();
+                    let time_bits = if asset.interface.reads.uses_time {
+                        frame.time.to_bits()
+                    } else {
+                        0
+                    };
+                    let dt_bits = if asset.interface.reads.uses_time {
+                        frame.dt.to_bits()
+                    } else {
+                        0
+                    };
+                    let pointer_bits = if asset.interface.reads.uses_pointer {
+                        [frame.pointer[0].to_bits(), frame.pointer[1].to_bits()]
+                    } else {
+                        [0, 0]
+                    };
+                    let pointer_down_bits = if asset.interface.reads.uses_pointer {
+                        frame.pointer_down.to_bits()
+                    } else {
+                        0
+                    };
                     Some(CachedShaderRender {
                         ore_context: Rc::downgrade(ore),
                         asset_id,
@@ -3156,10 +3505,10 @@ impl ShaderTable {
                         pixel_h,
                         size_bits: [frame.size[0].to_bits(), frame.size[1].to_bits()],
                         dpi_bits: frame.dpi.to_bits(),
-                        time_bits: frame.time.to_bits(),
-                        dt_bits: frame.dt.to_bits(),
-                        pointer_bits: [frame.pointer[0].to_bits(), frame.pointer[1].to_bits()],
-                        pointer_down_bits: frame.pointer_down.to_bits(),
+                        time_bits,
+                        dt_bits,
+                        pointer_bits,
+                        pointer_down_bits,
                         scroll_bits: [frame.scroll[0].to_bits(), frame.scroll[1].to_bits()],
                         safe_area_bits: [
                             frame.safe_area[0].to_bits(),
@@ -3186,6 +3535,12 @@ impl ShaderTable {
                 // (or is this exact open frame), AND the backing target has settled to
                 // exact `(pixel_w, pixel_h)` (allowing oversized post-resize targets to
                 // run `execute_pass` and shrink back to exact dimensions after 4 frames).
+                let allows_shared_static = !asset.interface.reads.uses_pointer;
+                let entry_draw_count = self.shaders.get(id.as_usize()).map_or(0, |e| e.draw_count);
+                let has_live_asset_sibling = allows_shared_static
+                    && candidate_key.is_some()
+                    && entry_draw_count == 0
+                    && self.surface_asset_count(asset_id) >= 2;
                 let cache_commit_ok = |cached: &CachedShaderRender| {
                     cached.commit_token.as_ref().is_none_or(|tok| {
                         tok.is_committed()
@@ -3210,9 +3565,40 @@ impl ShaderTable {
                         .surface_state
                         .record_deferred_use(current_token.as_ref());
                     factory.ensure_canvas_backing(&canvas);
+                    // Promote to the cross-node shared static cache once inputs
+                    // stay unchanged across consecutive frames, and refresh or
+                    // restore shared-cache residency on subsequent local hits so
+                    // long-lived static producers never decay past the idle TTL.
+                    if allows_shared_static
+                        && let Some(cached_key) = entry.last_cached_render.clone()
+                    {
+                        deferred_shared_publish = Some((cached_key, Rc::clone(&canvas)));
+                    }
                     final_canvas = Some(canvas);
                     active_dims = Some((pixel_w, pixel_h));
                     used_cached_render = true;
+                } else if allows_shared_static
+                    && (!entry_dirty
+                        || self
+                            .shaders
+                            .get(id.as_usize())
+                            .is_some_and(|e| e.draw_count == 0 || e.last_cached_render.is_none()))
+                    && let Some(ref ore) = ore_opt
+                    && let Some(ref key) = candidate_key
+                    && let Some((shared_canvas, uncommitted)) = Self::lookup_shared_static_shader_in(
+                        &mut self.shared_static_cache,
+                        self.shared_static_frame,
+                        &mut self.shared_static_use_seq,
+                        ore,
+                        key,
+                        current_token.as_ref(),
+                    )
+                {
+                    factory.ensure_canvas_backing(&shared_canvas);
+                    final_canvas = Some(shared_canvas);
+                    active_dims = Some((pixel_w, pixel_h));
+                    used_cached_render = true;
+                    shared_hit_same_frame_uncommitted = uncommitted;
                 } else {
                     let allow_capacity_reuse =
                         matches!(role, ShaderNodeRole::Surface | ShaderNodeRole::Effect)
@@ -3250,6 +3636,7 @@ impl ShaderTable {
                             Ok(Some(out)) => {
                                 active_dims = Some((out.active_width, out.active_height));
                                 new_cache_entry = candidate_key;
+                                publish_new_to_shared = has_live_asset_sibling;
                                 final_canvas = Some(out.canvas);
                             }
                             Ok(None) => {
@@ -3390,11 +3777,32 @@ impl ShaderTable {
         }
 
         let succeeded = err.is_none() && final_canvas.is_some();
+        let mut published_to_shared_cache = false;
+        if succeeded
+            && !used_cached_render
+            && publish_new_to_shared
+            && let Some(ref key) = new_cache_entry
+            && let Some(ref canvas) = final_canvas
+            && let Some(ore) = factory.ore()
+        {
+            published_to_shared_cache =
+                self.store_shared_static_shader(&ore, key.clone(), Rc::clone(canvas));
+        } else if succeeded
+            && used_cached_render
+            && let Some((cached_key, cached_canvas)) = deferred_shared_publish
+            && let Some(ore) = factory.ore()
+        {
+            published_to_shared_cache =
+                self.touch_or_store_shared_static_shader(&ore, cached_key, cached_canvas);
+        }
         if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
             entry.dirty = false;
             entry.draw_count = entry.draw_count.saturating_add(1);
             entry.last_error = err;
             if succeeded {
+                if published_to_shared_cache {
+                    entry.surface_state.mark_front_shared_immutable();
+                }
                 if !used_cached_render {
                     entry.last_cached_render = new_cache_entry;
                 }
@@ -3407,14 +3815,20 @@ impl ShaderTable {
         if let Some(canvas) = final_canvas
             && succeeded
         {
-            if !used_cached_render
-                && self.flush_ore_before_draw
+            if self.flush_ore_before_draw
                 && let Some(host) = factory.canvas_content_host()
                 && host.borrow().supports_interleaved_ore()
             {
-                if layer_canvas.is_none() {
-                    host.borrow_mut().hoist_independent_ore(&canvas, ore_begin);
-                } else {
+                if !used_cached_render {
+                    if layer_canvas.is_none() {
+                        host.borrow_mut().hoist_independent_ore(&canvas, ore_begin);
+                    } else {
+                        host.borrow_mut().flush_interleaved_ore();
+                    }
+                } else if shared_hit_same_frame_uncommitted {
+                    // A same-frame uncommitted producer may still have pending
+                    // ORE commands in the trailing stream; flush before this
+                    // offscreen capture samples the shared output canvas!
                     host.borrow_mut().flush_interleaved_ore();
                 }
             }
@@ -3444,6 +3858,237 @@ impl ShaderTable {
             });
         }
         None
+    }
+
+    /// Returns `true` when `id` is a single-pass, time-animated, non-feedback,
+    /// non-depth `Surface` `Quad` shader that can render directly into the host
+    /// screen `targetView()` without an intermediate offscreen `RenderCanvas`.
+    ///
+    /// Static (`!uses_time` / paused) shaders stay on the offscreen static cache
+    /// path so they execute zero ORE passes on subsequent frames.
+    pub(crate) fn is_direct_screen_surface_eligible(&self, id: ShaderId) -> bool {
+        let Some(entry) = self.shader(id) else {
+            return false;
+        };
+        if !entry.enabled
+            || entry.role != ShaderNodeRole::Surface
+            || entry.geometry_kind != ShaderGeometryKind::Quad
+            || entry.has_feedback
+            || entry.depth
+            || (entry.resolution_scale - 1.0).abs() > 1e-4
+        {
+            return false;
+        }
+        let Some(asset_id) = entry.asset_id else {
+            return false;
+        };
+        let Some(asset) = self.assets.get(&asset_id) else {
+            return false;
+        };
+        if asset.interface.hook_kind != ShaderHookKind::Surface
+            || asset.interface.geometry != ShaderGeometryKind::Quad
+            || !asset.interface.passes.is_empty()
+            || asset.interface.effective_uses_prev()
+            || asset.interface.effective_uses_layer()
+        {
+            return false;
+        }
+        let is_time_animated =
+            asset.interface.reads.uses_time && !entry.paused && !self.reduce_motion;
+        if !is_time_animated {
+            return false;
+        }
+        let has_child_passes = self.passes.iter().any(|p| p.alive && p.owner == id);
+        !has_child_passes
+    }
+
+    /// Executes a batch of leading direct-to-screen surface `<shader>` requests
+    /// inside ONE merged `targetView()` ORE render pass.
+    ///
+    /// Returns `true` when every shader in `requests` was rendered directly into
+    /// `targetView()`, or `false` if direct rendering is unavailable (caller
+    /// falls back cleanly to the standard offscreen draw path).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_direct_screen_batch<'p>(
+        &mut self,
+        requests: &[DirectScreenShaderRequest],
+        expected_target_size: (u32, u32),
+        clear_color: ColorInt,
+        media: &MediaTable,
+        videos: &VideoTable,
+        mut output_pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+        factory: &mut dyn Factory,
+    ) -> bool {
+        if requests.is_empty() {
+            return false;
+        }
+        struct OwnedDrawInputs {
+            shader_id: ShaderId,
+            asset_id: u32,
+            frame: NuxFrameUniforms,
+            inputs_ubo: Vec<u8>,
+            has_video_input: bool,
+            viewport: [f32; 4],
+            scissor: [u32; 4],
+        }
+
+        let mut prepared_meta: Vec<OwnedDrawInputs> = Vec::with_capacity(requests.len());
+        let mut states: Vec<ShaderHookSurfaceState> = Vec::with_capacity(requests.len());
+
+        for req in requests {
+            let Some(entry) = self.shader(req.shader_id) else {
+                return false;
+            };
+            let Some(asset_id) = entry.asset_id else {
+                return false;
+            };
+            let Some((frame, inputs_ubo)) =
+                self.pack_frame_and_inputs(req.shader_id, req.width, req.height)
+            else {
+                return false;
+            };
+            let has_video_input = self.inputs.iter().any(|input| {
+                input.alive
+                    && input.owner == req.shader_id
+                    && matches!(input.value, ShaderInputSlotValue::VideoAsset(_))
+            });
+            prepared_meta.push(OwnedDrawInputs {
+                shader_id: req.shader_id,
+                asset_id,
+                frame,
+                inputs_ubo,
+                has_video_input,
+                viewport: req.viewport,
+                scissor: req.scissor,
+            });
+        }
+
+        // Move per-shader `ShaderHookSurfaceState`s out temporarily so
+        // `gpu_cache.execute_direct_surface_batch` can borrow all of them at once.
+        for item in &prepared_meta {
+            if let Some(entry) = self.shaders.get_mut(item.shader_id.as_usize()) {
+                states.push(std::mem::take(&mut entry.surface_state));
+            } else {
+                for (prev, st) in prepared_meta.iter().zip(states.into_iter()) {
+                    if let Some(e) = self.shaders.get_mut(prev.shader_id.as_usize()) {
+                        e.surface_state = st;
+                    }
+                }
+                return false;
+            }
+        }
+
+        let mut texture_lists: Vec<Vec<ShaderHookTextureBinding<'_>>> =
+            Vec::with_capacity(prepared_meta.len());
+        for item in &prepared_meta {
+            let mut out = Vec::new();
+            if let Some(asset) = self.assets.get(&item.asset_id) {
+                for tex_slot in &asset.interface.textures {
+                    if tex_slot.group != 1 || !(1..=7).contains(&tex_slot.binding) {
+                        continue;
+                    }
+                    for input in &self.inputs {
+                        if !input.alive
+                            || input.owner != item.shader_id
+                            || input.name != tex_slot.name
+                        {
+                            continue;
+                        }
+                        let found: Option<&dyn RenderImage> = match &input.value {
+                            ShaderInputSlotValue::ImageAsset(Some(ShaderAssetRef::Name(n))) => {
+                                media.render_image_by_name(n)
+                            }
+                            ShaderInputSlotValue::ImageAsset(Some(ShaderAssetRef::Id(aid))) => {
+                                media.render_image_by_asset_id(*aid)
+                            }
+                            ShaderInputSlotValue::VideoAsset(Some(ShaderAssetRef::Name(n))) => {
+                                input
+                                    .video_id
+                                    .and_then(|vid| videos.render_image_for_video(vid))
+                                    .or_else(|| videos.render_image_by_name(n))
+                            }
+                            ShaderInputSlotValue::VideoAsset(Some(ShaderAssetRef::Id(aid))) => {
+                                input
+                                    .video_id
+                                    .and_then(|vid| videos.render_image_for_video(vid))
+                                    .or_else(|| videos.render_image_by_asset_id(*aid))
+                            }
+                            _ => None,
+                        };
+                        if let Some(img) = found {
+                            out.push(ShaderHookTextureBinding {
+                                binding: tex_slot.binding,
+                                image: img,
+                            });
+                        }
+                    }
+                }
+            }
+            texture_lists.push(out);
+        }
+
+        let result = {
+            let mut batch: Vec<(&mut ShaderHookSurfaceState, DirectSurfaceBatchDraw<'_>)> =
+                Vec::with_capacity(prepared_meta.len());
+            let mut all_assets_found = true;
+            for ((item, state), texs) in prepared_meta
+                .iter()
+                .zip(states.iter_mut())
+                .zip(texture_lists.iter())
+            {
+                let Some(asset) = self.assets.get(&item.asset_id) else {
+                    all_assets_found = false;
+                    break;
+                };
+                batch.push((
+                    state,
+                    DirectSurfaceBatchDraw {
+                        asset_id: item.asset_id,
+                        artifact_bytes: &asset.artifact_bytes,
+                        provenance: asset.provenance.clone(),
+                        interface: &asset.interface,
+                        frame: item.frame,
+                        inputs_ubo: &item.inputs_ubo,
+                        user_textures: texs.as_slice(),
+                        allow_user_texture_cache: !item.has_video_input,
+                        viewport: item.viewport,
+                        scissor: item.scissor,
+                    },
+                ));
+            }
+            if all_assets_found {
+                self.gpu_cache.execute_direct_surface_batch(
+                    factory,
+                    &mut batch,
+                    expected_target_size,
+                    clear_color,
+                    output_pool.as_deref_mut(),
+                )
+            } else {
+                Ok(false)
+            }
+        };
+
+        let rendered_ok = matches!(result, Ok(true));
+        let err_msg = result.as_ref().err().cloned();
+        for (item, st) in prepared_meta.iter().zip(states.into_iter()) {
+            if let Some(entry) = self.shaders.get_mut(item.shader_id.as_usize()) {
+                entry.surface_state = st;
+                if rendered_ok {
+                    entry.dirty = false;
+                    entry.draw_count = entry.draw_count.saturating_add(1);
+                    entry.last_error = None;
+                    entry.last_cached_render = None;
+                    entry.last_rendered_size = Some((
+                        item.viewport[2].round().max(1.0) as u32,
+                        item.viewport[3].round().max(1.0) as u32,
+                    ));
+                } else if let Some(ref e) = err_msg {
+                    entry.last_error = Some(e.clone());
+                }
+            }
+        }
+        rendered_ok
     }
 }
 

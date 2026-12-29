@@ -1572,6 +1572,16 @@ impl EnginePlayer {
         self.scene.set_pixel_ratio(pixel_ratio)
     }
 
+    /// Configures the active screen target transform, pixel dimensions, and
+    /// clear color for the upcoming frame draw. Automatically cleared at the
+    /// end of `draw()`.
+    pub fn set_screen_target_context(
+        &mut self,
+        ctx: Option<crate::draw_order::ScreenTargetContext>,
+    ) {
+        self.scene.set_screen_target_context(ctx);
+    }
+
     #[inline]
     pub fn has_pending_pixel_ratio_resize(&self) -> bool {
         self.scene

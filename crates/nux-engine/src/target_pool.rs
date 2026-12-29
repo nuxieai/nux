@@ -445,7 +445,13 @@ impl OffscreenTargetPool {
                 if active_slack > 0 {
                     self.pressure_exact_only_frames = 2;
                     let exact_in_use = self.total_bytes.saturating_sub(active_slack);
-                    if allow_slack_rescue
+                    // Only grant over-cap exact rescue for pool-only callers
+                    // (`!decline_over_bucket_cap`). Transient output callers that
+                    // already have a retained per-surface fallback would otherwise
+                    // enter a steady-state alloc-then-evict loop at every
+                    // `begin_frame()` whenever simultaneous outputs exceed `max_bytes`.
+                    if !decline_over_bucket_cap
+                        && allow_slack_rescue
                         && exact_in_use.saturating_add(needed_bytes) <= self.max_bytes
                     {
                         break;
@@ -2520,5 +2526,46 @@ mod tests {
         assert_eq!(fast_pool.retained_count(), 1);
         assert_eq!(fast_pool.total_bytes(), 128 * 896 * 4);
         drop(f_ex);
+    }
+
+    #[test]
+    fn render_canvas_pool_declines_over_cap_slack_rescue_without_begin_frame_thrash() {
+        // Regression: when `output_pool` already holds active bucketed canvases
+        // with voluntary slack filling `max_bytes`, `RenderCanvasPool::acquire_exact_canvas`
+        // (`decline_over_bucket_cap == true`) MUST decline over-cap `exact_rescue`
+        // (letting the caller fall back to its own stable retained surface) rather
+        // than allocating over-cap and thrashing via `begin_frame()` eviction!
+        let mut pool = OffscreenTargetPool::with_max_bytes(4 * 1024 * 1024); // 4 MiB cap
+        let mut host = CountingHost { allocations: 0 };
+
+        // Frame 0: warm a 512x512 (1 MiB) canvas, then grow to 544x544 so
+        // `acquire_bucketed` allocates a 640x640 (1.6384 MiB) bucketed canvas with slack.
+        pool.begin_frame();
+        let (a0, _, _) = pool.acquire_bucketed(&mut host, 512, 512, 4096).unwrap();
+        drop(a0);
+        pool.begin_frame();
+        let (a1, aw, ah) = pool.acquire_bucketed(&mut host, 544, 544, 4096).unwrap();
+        assert!(aw > 544 || ah > 544, "growing request must create voluntary bucket slack");
+        // Fill remaining pool headroom with a second 768x768 (2.359 MiB) lease:
+        // total_bytes ~ 3.997 MiB <= 4 MiB, active_slack > 0.
+        let b1 = RenderCanvasPool::acquire_exact_canvas(&mut pool, &mut host, 768, 768).unwrap();
+        let allocs_before = host.allocations;
+
+        // Request an extra 384x384 (576 KiB) exact canvas via `RenderCanvasPool`:
+        // `exact_in_use` (544*544*4 + 768*768*4 = 3,543,040 B) + 589,824 B <= 4 MiB,
+        // while `total_bytes` (576*576*4 + 768*768*4 = 3,686,400 B) + 589,824 B > 4 MiB!
+        // `RenderCanvasPool` callers MUST decline over-cap slack rescue instead of
+        // entering an alloc-then-evict thrash loop at `begin_frame()`.
+        let declined = RenderCanvasPool::acquire_exact_canvas(&mut pool, &mut host, 384, 384);
+        assert!(
+            declined.is_none(),
+            "RenderCanvasPool caller with retained fallback must decline over-cap slack rescue instead of entering an alloc-then-evict thrash loop"
+        );
+        assert_eq!(host.allocations, allocs_before);
+        assert!(
+            pool.total_bytes() <= 4 * 1024 * 1024,
+            "pool must stay strictly within max_bytes"
+        );
+        drop((a1, b1));
     }
 }

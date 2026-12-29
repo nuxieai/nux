@@ -323,9 +323,28 @@ pub struct ShaderHookPassParams<'a> {
     pub allow_user_texture_cache: bool,
 }
 
+/// Parameters for one direct-to-screen surface `<shader>` draw batched into a
+/// single `targetView()` render pass (zero intermediate offscreen `RenderCanvas`
+/// allocation and zero Rive full-screen image-mesh compositing).
+pub struct DirectSurfaceBatchDraw<'a> {
+    pub asset_id: u32,
+    pub artifact_bytes: &'a [u8],
+    pub provenance: Option<GpuCanvasShaderProvenance>,
+    pub interface: &'a ShaderInterface,
+    pub frame: NuxFrameUniforms,
+    pub inputs_ubo: &'a [u8],
+    pub user_textures: &'a [ShaderHookTextureBinding<'a>],
+    pub allow_user_texture_cache: bool,
+    /// Target viewport in surface pixels `[x, y, width, height]`.
+    pub viewport: [f32; 4],
+    /// Target scissor rect in surface pixels `[x, y, width, height]`.
+    pub scissor: [u32; 4],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct HookPipelineKey {
     asset_id: u32,
+    format: u8,
     geom_tag: u8,
     depth: bool,
     vs_entry: String,
@@ -846,10 +865,13 @@ pub(crate) fn recycle_retained_target<'p>(
         canvas,
         domain,
         last_deferred_leases,
+        shared_immutable,
         ..
     } = target;
     drop(view);
-    if let Some(p) = pool {
+    if !shared_immutable
+        && let Some(p) = pool
+    {
         p.recycle_retained_canvas(canvas, Some(&domain), last_deferred_leases);
     }
 }
@@ -888,6 +910,11 @@ pub(crate) struct RetainedTarget {
     pub(crate) active_width: u32,
     pub(crate) active_height: u32,
     pub(crate) shrink_streak: u16,
+    /// `true` once `canvas` has been published into a cross-node shared static
+    /// cache, guaranteeing copy-on-write isolation (never rewritten in place or
+    /// recycled into a transient output pool where another consumer could alias
+    /// an overlapping deferred frame's shared reader).
+    pub(crate) shared_immutable: bool,
 }
 
 impl RetainedTarget {
@@ -1134,6 +1161,31 @@ impl ShaderHookSurfaceState {
     /// wrapped GPU texture views so superseded images are released immediately.
     pub fn clear_user_texture_bind_groups(&mut self) {
         self.cached_group1.retain(|e| e._retained_images.is_empty());
+    }
+
+    /// Marks the currently retained output target as published into a shared
+    /// immutable cache so future mutations detach a fresh target instead of
+    /// overwriting or pool-recycling a backing potentially read by other nodes.
+    pub fn mark_front_shared_immutable(&mut self) {
+        let slot = if self.last_rendered_in_prev {
+            &mut self.prev
+        } else {
+            &mut self.front
+        };
+        if let Some(target) = slot.as_mut() {
+            target.shared_immutable = true;
+        }
+    }
+
+    /// Returns `true` if the currently retained output target has been
+    /// published into a cross-node shared static cache.
+    pub fn is_front_shared_immutable(&self) -> bool {
+        let slot = if self.last_rendered_in_prev {
+            &self.prev
+        } else {
+            &self.front
+        };
+        slot.as_ref().is_some_and(|t| t.shared_immutable)
     }
 
     pub fn current_canvas(&self) -> Option<&RenderCanvasHandle> {
@@ -1904,6 +1956,7 @@ impl ShaderHookGpuCache {
         if interface.passes.is_empty() {
             let key = HookPipelineKey {
                 asset_id,
+                format: target_format as u8,
                 geom_tag: geom_tag_for(effective_geometry),
                 depth: allow_depth,
                 vs_entry: "vs_main".to_owned(),
@@ -1952,6 +2005,7 @@ impl ShaderHookGpuCache {
             };
             let key = HookPipelineKey {
                 asset_id,
+                format: target_format as u8,
                 geom_tag: geom_tag_for(step_geom),
                 depth: step_depth,
                 vs_entry: vs_cache_key,
@@ -2287,6 +2341,7 @@ impl ShaderHookGpuCache {
             };
             let key = HookPipelineKey {
                 asset_id: params.asset_id,
+                format: target_format as u8,
                 geom_tag: geom_tag_for(step.geometry),
                 depth: step.depth,
                 vs_entry: vs_cache_key,
@@ -3399,6 +3454,623 @@ impl ShaderHookGpuCache {
             active_height: final_h,
         }))
     }
+
+    /// Executes a batch of leading root-level single-pass `Surface` `Quad`
+    /// `<shader>` draws directly into `ore.targetView()` inside ONE merged ORE
+    /// render pass (`LoadOp::clear` to premultiplied `clear_color`, premultiplied
+    /// `SrcOver` alpha blending in tile memory), completely eliminating offscreen
+    /// full-screen `RenderCanvas` allocations, DRAM write/read round-trips, and
+    /// full-screen Rive atomic/PLS compositing draws.
+    ///
+    /// Returns `Ok(true)` when the batch rendered directly into `targetView()`
+    /// (caller must skip offscreen compositing for every draw in the batch), or
+    /// `Ok(false)` when `targetView()` is unavailable or mismatched so the caller
+    /// can cleanly fall back to the standard offscreen path.
+    pub fn execute_direct_surface_batch<'a, 'p>(
+        &mut self,
+        factory: &mut dyn Factory,
+        draws: &mut [(&mut ShaderHookSurfaceState, DirectSurfaceBatchDraw<'a>)],
+        expected_target_size: (u32, u32),
+        clear_color: crate::ColorInt,
+        mut output_pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    ) -> Result<bool, String> {
+        if draws.is_empty() || expected_target_size.0 == 0 || expected_target_size.1 == 0 {
+            return Ok(false);
+        }
+        let Some(ore) = factory.ore() else {
+            return Ok(false);
+        };
+        self.ensure_ore(&ore);
+        if let Some(pool) = output_pool.as_deref_mut() {
+            pool.sync_render_domain(factory);
+        }
+        let current_token = factory
+            .canvas_content_host()
+            .and_then(|h| h.borrow().deferred_frame_commit_token());
+        maybe_sweep_dead_canvas_bind_groups_for_frame(
+            &ore,
+            current_token.as_ref(),
+            factory.render_frame_id(),
+        );
+        let Some(target_view) = ore.borrow_mut().targetView() else {
+            return Ok(false);
+        };
+        let Some((target_w, target_h, target_format, sample_count)) =
+            target_view.textureViewBase().and_then(|tv| {
+                let tex = tv.texture();
+                let fmt = tex.format()?;
+                let samples = tex.sampleCount().unwrap_or(1);
+                Some((tv.width(), tv.height(), fmt, samples))
+            })
+        else {
+            return Ok(false);
+        };
+        if (target_w, target_h) != expected_target_size || sample_count != 1 {
+            return Ok(false);
+        }
+
+        let (profile, is_recording) = {
+            let ctx = ore.borrow();
+            (profile_for_target(ctx.shaderTarget()), ctx.isRecording())
+        };
+        let can_cache_bg = can_cache_deferred_bg(is_recording, current_token.as_ref());
+        let effective_token = if is_recording {
+            current_token.as_ref()
+        } else {
+            None
+        };
+        let entry_token = effective_token.cloned();
+
+        // Resolve shared linear sampler & 1x1 fallback texture once for the batch.
+        if self
+            .linear_sampler
+            .as_ref()
+            .is_some_and(|(_, tok)| !deferred_token_live(tok.as_ref(), current_token.as_ref()))
+        {
+            self.linear_sampler = None;
+        }
+        if self
+            .fallback_tex
+            .as_ref()
+            .is_some_and(|(_, tok)| !deferred_token_live(tok.as_ref(), current_token.as_ref()))
+        {
+            self.fallback_tex = None;
+        }
+        if self.linear_sampler.is_none() || self.fallback_tex.is_none() {
+            let shared = ore
+                .borrow()
+                .contextBase()
+                .sharedCache::<SharedShaderHookCache>();
+            let pruned = shared.borrow_mut().prune_abandoned(current_token.as_ref());
+            if pruned {
+                ore.borrow().clearInternedBindGroupLayouts();
+            }
+            if self.linear_sampler.is_none()
+                && let Some((s, tok)) = shared.borrow().linear_sampler.clone()
+                && deferred_token_live(tok.as_ref(), current_token.as_ref())
+            {
+                self.linear_sampler = Some((s, tok));
+            }
+            if self.fallback_tex.is_none()
+                && let Some((ft, tok)) = shared.borrow().fallback_tex.clone()
+                && deferred_token_live(tok.as_ref(), current_token.as_ref())
+            {
+                self.fallback_tex = Some((ft, tok));
+            }
+            if self.linear_sampler.is_none() {
+                let s = {
+                    let mut ctx = ore.borrow_mut();
+                    ctx.clearLastError();
+                    ctx.makeSampler(&SamplerDesc {
+                        minFilter: Filter::linear,
+                        magFilter: Filter::linear,
+                        wrapU: WrapMode::clampToEdge,
+                        wrapV: WrapMode::clampToEdge,
+                        maxLod: 0.0,
+                        ..SamplerDesc::default()
+                    })
+                    .ok_or_else(|| format!("shader hook sampler failed: {}", ctx.lastError()))?
+                };
+                shared.borrow_mut().linear_sampler = Some((s.clone(), current_token.clone()));
+                self.linear_sampler = Some((s, current_token.clone()));
+            }
+            if self.fallback_tex.is_none() {
+                let ft = {
+                    let mut ctx = ore.borrow_mut();
+                    crate::model3d_runner::make_solid_1x1_texture(
+                        &mut *ctx,
+                        [0, 0, 0, 0],
+                        "nux.fallback.transparent",
+                    )?
+                };
+                shared.borrow_mut().fallback_tex = Some((ft.clone(), current_token.clone()));
+                self.fallback_tex = Some((ft, current_token.clone()));
+            }
+        }
+
+        // Phase 1: Compile/fetch pipelines, upload UBOs, and build bind groups for
+        // EVERY draw BEFORE opening the single ORE render pass.
+        struct PreparedDirectDraw {
+            pipeline: Rc<CompiledHookPipeline>,
+            group0: Option<AnyResourceHandle>,
+            group1: Option<AnyResourceHandle>,
+            pending_group0: Option<CachedGroup0Entry>,
+            pending_group1: Option<CachedGroup1Entry>,
+            viewport: [f32; 4],
+            scissor: [u32; 4],
+            skip_draw: bool,
+        }
+
+        let mut prepared = Vec::with_capacity(draws.len());
+        let mut any_visible = false;
+        for (state, draw) in draws.iter_mut() {
+            if state.last_asset_id != Some(draw.asset_id) {
+                state.invalidate_feedback_history();
+                state.clear_bind_group_caches();
+                state.last_asset_id = Some(draw.asset_id);
+            }
+            // Recycle any previously retained offscreen targets when transitioning
+            // into the direct-to-screen path so VRAM is returned promptly.
+            if state.front.is_some() || state.prev.is_some() {
+                if let Some(pool) = output_pool.as_deref_mut() {
+                    state.release_targets_into_pool(pool);
+                } else {
+                    state.release_targets();
+                }
+            }
+            let same_surface_ore = state
+                .ore
+                .as_ref()
+                .is_some_and(|w| weak_ore_matches(w, &ore))
+                && state.ore_format == Some(target_format);
+            if !same_surface_ore {
+                state.clear_gpu_resources();
+                state.ore = Some(stable_ore_weak(&ore));
+                state.ore_format = Some(target_format);
+                state.bg_sweeper_registry = None;
+            } else if is_recording
+                && state
+                    .resources_commit_token
+                    .as_ref()
+                    .is_some_and(|tok| !deferred_token_live(Some(tok), effective_token))
+            {
+                state.clear_gpu_resources();
+            }
+
+            let key = HookPipelineKey {
+                asset_id: draw.asset_id,
+                format: target_format as u8,
+                geom_tag: 0u8,
+                depth: false,
+                vs_entry: "vs_main".to_owned(),
+                fs_entry: "fs_main".to_owned(),
+            };
+            let compiled = if let Some(hit) = self.get_pipeline(&key, current_token.as_ref()) {
+                hit
+            } else {
+                let artifact_id = shared_artifact_identity(
+                    draw.artifact_bytes,
+                    draw.provenance.as_ref(),
+                    profile,
+                );
+                self.resolve_or_compile_pipeline(
+                    &ore,
+                    current_token.as_ref(),
+                    key,
+                    artifact_id,
+                    draw.asset_id,
+                    draw.artifact_bytes,
+                    draw.provenance.clone(),
+                    profile,
+                    target_format,
+                    ShaderHookDrawGeometry::Quad,
+                    false,
+                    None,
+                    false,
+                    "fs_main",
+                    false,
+                )?
+            };
+
+            let ubo_size = draw.interface.ubo_size;
+            let mut allocated_surface_resource = false;
+            {
+                let mut ctx = ore.borrow_mut();
+                let frame_bytes = draw.frame.to_le_bytes();
+                if ensure_fixed_uniform_buffer(
+                    &mut *ctx,
+                    &mut state.frame_ubo,
+                    &frame_bytes,
+                    "nux.frame",
+                    "NuxFrame UBO",
+                )? {
+                    allocated_surface_resource = true;
+                }
+                if ubo_size > 0 {
+                    let upload = if draw.inputs_ubo.len() == ubo_size as usize {
+                        draw.inputs_ubo.to_vec()
+                    } else {
+                        let mut padded = vec![0u8; ubo_size as usize];
+                        let copy_len = draw.inputs_ubo.len().min(ubo_size as usize);
+                        if let (Some(dst), Some(src)) =
+                            (padded.get_mut(..copy_len), draw.inputs_ubo.get(..copy_len))
+                        {
+                            dst.copy_from_slice(src);
+                        }
+                        padded
+                    };
+                    if state.inputs_ubo.is_none() || state.inputs_ubo_size != ubo_size {
+                        state.cached_group1.clear();
+                        let buf = make_ore_buffer(
+                            &mut *ctx,
+                            BufferUsage::uniform,
+                            &upload,
+                            false,
+                            "nux.inputs",
+                            "Inputs UBO",
+                        )?;
+                        state.inputs_ubo = Some(buf);
+                        state.inputs_ubo_size = ubo_size;
+                        allocated_surface_resource = true;
+                    } else if let Some(buf) = &state.inputs_ubo {
+                        let _ = buf.update(&upload, ubo_size, 0);
+                    }
+                }
+            }
+            if allocated_surface_resource && is_recording {
+                state.resources_commit_token = current_token.clone();
+            }
+
+            let Some((sampler, _)) = self.linear_sampler.as_ref() else {
+                return Err("missing linear sampler".to_owned());
+            };
+            let Some(((_, fallback_view), _)) = self.fallback_tex.as_ref() else {
+                return Err("missing fallback texture".to_owned());
+            };
+            let sampler_key = ore_resource_key(sampler);
+            let fallback_view_key = ore_resource_key(fallback_view);
+
+            if !can_cache_bg {
+                state.clear_bind_group_caches();
+            } else {
+                state.group0_cache.borrow_mut().cached_group0.retain(|entry| {
+                    entry.key.sampler == sampler_key
+                        && deferred_token_live(entry.commit_token.as_ref(), effective_token)
+                        && entry.canvas_weaks.iter().all(|w| w.strong_count() > 0)
+                });
+                state.cached_group1.retain(|entry| {
+                    entry.key.sampler == sampler_key
+                        && entry.key.fallback_view == fallback_view_key
+                        && deferred_token_live(entry.commit_token.as_ref(), effective_token)
+                });
+            }
+
+            let mut pending_group0: Option<CachedGroup0Entry> = None;
+            let mut pending_group1: Option<CachedGroup1Entry> = None;
+            let (group0, group1) = {
+                let mut ctx = ore.borrow_mut();
+
+                let group0 = if let Some(ref layout0) = compiled.group0_layout {
+                    let mut has_frame_ubo = false;
+                    let mut tex_bindings: Vec<u32> = Vec::new();
+                    let mut sampler_bindings: Vec<u32> = Vec::new();
+                    if let Some(base) = layout0.bindGroupLayoutBase() {
+                        for entry in base.entries() {
+                            match (entry.binding, entry.kind) {
+                                (0, BindingKind::uniformBuffer) => has_frame_ubo = true,
+                                (_, BindingKind::sampledTexture) => tex_bindings.push(entry.binding),
+                                (_, BindingKind::sampler) => sampler_bindings.push(entry.binding),
+                                _ => {}
+                            }
+                        }
+                    }
+                    crate::compact_sort::sort_unstable(&mut tex_bindings);
+                    let mut g0_cache = state.group0_cache.borrow_mut();
+                    let g0_key = (can_cache_bg
+                        && tex_bindings.len() <= crate::nxif::MAX_NXIF_PASS_READS)
+                        .then(|| {
+                            let mut key_bindings = [0u32; crate::nxif::MAX_NXIF_PASS_READS];
+                            let mut key_views =
+                                [None; crate::nxif::MAX_NXIF_PASS_READS];
+                            for (i, &b) in tex_bindings.iter().enumerate() {
+                                if let (Some(kb), Some(kv)) =
+                                    (key_bindings.get_mut(i), key_views.get_mut(i))
+                                {
+                                    *kb = b;
+                                    *kv = Some(fallback_view_key);
+                                }
+                            }
+                            CachedGroup0Key {
+                                layout: ore_resource_key(layout0),
+                                frame_ubo: has_frame_ubo
+                                    .then(|| state.frame_ubo.as_ref().map(ore_resource_key))
+                                    .flatten(),
+                                paint_meta_ubo: None,
+                                sampler: sampler_key,
+                                read_count: tex_bindings.len() as u8,
+                                read_bindings: key_bindings,
+                                read_views: key_views,
+                            }
+                        });
+                    if let Some(key) = g0_key
+                        && let Some(pos) = g0_cache.cached_group0.iter().position(|e| e.key == key)
+                    {
+                        if pos != 0
+                            && let Some(slice) = g0_cache.cached_group0.get_mut(..=pos)
+                        {
+                            slice.rotate_right(1);
+                        }
+                        g0_cache.cached_group0.first().map(|e| e.bind_group.clone())
+                    } else {
+                        drop(g0_cache);
+                        let mut ubos = Vec::new();
+                        if has_frame_ubo
+                            && let Some(ref frame_buf) = state.frame_ubo
+                        {
+                            ubos.push(UBOEntry {
+                                slot: 0,
+                                buffer: Some(frame_buf),
+                                offset: 0,
+                                size: 0,
+                            });
+                        }
+                        let textures: Vec<TexEntry<'_>> = tex_bindings
+                            .into_iter()
+                            .map(|slot| TexEntry {
+                                slot,
+                                view: Some(fallback_view),
+                            })
+                            .collect();
+                        let samplers: Vec<SampEntry<'_>> = sampler_bindings
+                            .into_iter()
+                            .map(|slot| SampEntry {
+                                slot,
+                                sampler: Some(sampler),
+                            })
+                            .collect();
+                        let bg = make_ore_bind_group(
+                            &mut *ctx,
+                            layout0,
+                            &ubos,
+                            &textures,
+                            &samplers,
+                            "nux.group0",
+                            "Group 0 bind group",
+                        )?;
+                        if let Some(key) = g0_key {
+                            pending_group0 = Some(CachedGroup0Entry {
+                                key,
+                                bind_group: bg.clone(),
+                                _wrapped_views: Vec::new(),
+                                canvas_weaks: Vec::new(),
+                                commit_token: entry_token.clone(),
+                            });
+                        }
+                        Some(bg)
+                    }
+                } else {
+                    None
+                };
+
+                let group1 = if let Some(ref layout1) = compiled.group1_layout {
+                    let inputs_ubo = if ubo_size > 0 {
+                        state.inputs_ubo.as_ref()
+                    } else {
+                        None
+                    };
+                    let layout1_key = ore_resource_key(layout1);
+                    let (active_user_textures, active_tex_count) =
+                        collect_hook_group1_user_textures(
+                            layout1,
+                            &draw.interface.textures,
+                            draw.user_textures,
+                        );
+                    let can_cache_group1 = can_cache_bg
+                        && (active_tex_count == 0
+                            || (draw.allow_user_texture_cache
+                                && (!is_recording
+                                    || active_user_textures
+                                        .iter()
+                                        .flatten()
+                                        .all(|tex| tex.image.has_immutable_content()))));
+                    if can_cache_group1 {
+                        let mut user_tex_keys = [None; MAX_GROUP1_USER_TEXTURES];
+                        for (idx, tex_opt) in active_user_textures.iter().enumerate() {
+                            if let (Some(tex), Some(slot)) = (tex_opt, user_tex_keys.get_mut(idx)) {
+                                *slot = Some(CachedGroup1TextureKey {
+                                    binding: tex.binding,
+                                    image_identity: tex.image.image_identity(),
+                                    deferred_id: tex.image.deferred_image_id(),
+                                    deferred_generation: tex.image.deferred_image_generation(),
+                                    width: tex.image.width(),
+                                    height: tex.image.height(),
+                                });
+                            }
+                        }
+                        let g1_key = CachedGroup1Key {
+                            layout: layout1_key,
+                            inputs_ubo: inputs_ubo.map(ore_resource_key),
+                            sampler: sampler_key,
+                            fallback_view: fallback_view_key,
+                            user_textures: user_tex_keys,
+                        };
+                        if let Some(cached) = state
+                            .cached_group1
+                            .iter()
+                            .find(|entry| entry.key == g1_key)
+                        {
+                            Some(cached.bind_group.clone())
+                        } else {
+                            let mut views = Vec::with_capacity(active_tex_count);
+                            let mut retained_images = Vec::with_capacity(active_tex_count);
+                            let mut all_wrapped = true;
+                            for tex in active_user_textures.iter().flatten() {
+                                if let Some(view) = wrap_image_for_sampling(&mut *ctx, tex.image) {
+                                    retained_images.push(tex.image.retain_image());
+                                    views.push((tex.binding, view));
+                                } else {
+                                    all_wrapped = false;
+                                }
+                            }
+                            let bg = build_group1_bind_group(
+                                &mut *ctx,
+                                layout1,
+                                inputs_ubo,
+                                &views,
+                                fallback_view,
+                                sampler,
+                                "nux.group1",
+                                "Group 1 bind group",
+                            )?;
+                            if all_wrapped {
+                                pending_group1 = Some(CachedGroup1Entry {
+                                    key: g1_key,
+                                    bind_group: bg.clone(),
+                                    _wrapped_views: views,
+                                    _retained_images: retained_images,
+                                    commit_token: entry_token.clone(),
+                                });
+                            } else {
+                                state.cached_group1.retain(|e| {
+                                    e.key.layout != layout1_key || e._retained_images.is_empty()
+                                });
+                            }
+                            Some(bg)
+                        }
+                    } else {
+                        state.cached_group1.retain(|e| {
+                            e.key.layout != layout1_key || e._retained_images.is_empty()
+                        });
+                        let mut views = Vec::with_capacity(active_tex_count);
+                        for tex in active_user_textures.iter().flatten() {
+                            if let Some(view) = wrap_image_for_sampling(&mut *ctx, tex.image) {
+                                views.push((tex.binding, view));
+                            }
+                        }
+                        let bg = build_group1_bind_group(
+                            &mut *ctx,
+                            layout1,
+                            inputs_ubo,
+                            &views,
+                            fallback_view,
+                            sampler,
+                            "nux.group1",
+                            "Group 1 bind group",
+                        )?;
+                        Some(bg)
+                    }
+                } else {
+                    None
+                };
+                (group0, group1)
+            };
+
+            let [sx, sy, sw, sh] = draw.scissor;
+            let x0 = sx.min(target_w);
+            let y0 = sy.min(target_h);
+            let x1 = sx.saturating_add(sw).min(target_w);
+            let y1 = sy.saturating_add(sh).min(target_h);
+            let skip_draw =
+                x1 <= x0 || y1 <= y0 || draw.viewport[2] <= 0.0 || draw.viewport[3] <= 0.0;
+            if !skip_draw {
+                any_visible = true;
+            }
+            prepared.push(PreparedDirectDraw {
+                pipeline: compiled,
+                group0,
+                group1,
+                pending_group0,
+                pending_group1,
+                viewport: draw.viewport,
+                scissor: [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)],
+                skip_draw,
+            });
+        }
+
+        if !any_visible {
+            return Ok(true);
+        }
+
+        // Phase 2: Open ONE merged ORE render pass on `targetView()` and draw
+        // every prepared shader directly in tile memory with premultiplied SrcOver.
+        // If prior passes in this frame (e.g. a scripted `GPUTarget:beginRenderPass()`)
+        // already rendered into `targetView()`, preserve those pixels with
+        // `LoadOp::load` instead of clearing them.
+        let target_already_drawn = ore.borrow().targetDrawn();
+        let ca = f32::from(((clear_color >> 24) & 0xFF) as u8) / 255.0;
+        let cr = (f32::from(((clear_color >> 16) & 0xFF) as u8) / 255.0) * ca;
+        let cg = (f32::from(((clear_color >> 8) & 0xFF) as u8) / 255.0) * ca;
+        let cb = (f32::from((clear_color & 0xFF) as u8) / 255.0) * ca;
+        let mut pass_desc = RenderPassDesc {
+            colorCount: 1,
+            label: Some("nuxie.shader.direct_screen"),
+            ..RenderPassDesc::default()
+        };
+        pass_desc.colorAttachments[0] = ColorAttachment {
+            view: Some(&target_view),
+            resolveTarget: None,
+            loadOp: if target_already_drawn {
+                LoadOp::load
+            } else {
+                LoadOp::clear
+            },
+            storeOp: StoreOp::store,
+            clearColor: ClearColor {
+                r: cr,
+                g: cg,
+                b: cb,
+                a: ca,
+            },
+        };
+        let Some(mut pass) = beginRecordedRenderPass(ore.clone(), &pass_desc) else {
+            return Ok(false);
+        };
+        for item in &prepared {
+            if item.skip_draw {
+                continue;
+            }
+            let [vx, vy, vw, vh] = item.viewport;
+            let [sx, sy, sw, sh] = item.scissor;
+            pass.setViewport(vx, vy, vw, vh, 0.0, 1.0);
+            pass.setScissorRect(sx, sy, sw, sh);
+            pass.setPipeline(Some(&item.pipeline.pipeline));
+            if let Some(ref bg0) = item.group0 {
+                pass.setBindGroup(0, Some(bg0), None, 0);
+            }
+            if let Some(ref bg1) = item.group1 {
+                pass.setBindGroup(1, Some(bg1), None, 0);
+            }
+            pass.draw(3, 1, 0, 0);
+        }
+        pass.finish();
+
+        // Phase 3: Commit cached bind groups only after the pass finished cleanly.
+        for ((state, _), item) in draws.iter_mut().zip(prepared.into_iter()) {
+            if item.skip_draw {
+                continue;
+            }
+            if let Some(entry) = item.pending_group0 {
+                let mut g0_cache = state.group0_cache.borrow_mut();
+                if let Some(existing) = g0_cache
+                    .cached_group0
+                    .iter_mut()
+                    .find(|e| e.key == entry.key)
+                {
+                    *existing = entry;
+                } else {
+                    if g0_cache.cached_group0.len() >= MAX_CACHED_GROUP0_ENTRIES {
+                        let _ = g0_cache.cached_group0.pop();
+                    }
+                    g0_cache.cached_group0.insert(0, entry);
+                }
+            }
+            if let Some(entry) = item.pending_group1 {
+                upsert_cached_group1(&mut state.cached_group1, 1, entry);
+            }
+        }
+        factory.scrub_state_after_ore();
+        Ok(true)
+    }
 }
 
 /// Rounds a dynamic GPU buffer allocation up to a bucketed capacity so
@@ -4145,7 +4817,7 @@ fn apply_retained_target_decision_with_pool_ex<'p>(
             if !allow_reuse_while_in_flight
                 && slot
                     .as_ref()
-                    .is_some_and(|t| t.last_deferred_leases.is_in_flight()) =>
+                    .is_some_and(|t| t.shared_immutable || t.last_deferred_leases.is_in_flight()) =>
         {
             BucketedTargetDecision::Allocate {
                 backing_w: width,
@@ -4235,6 +4907,7 @@ fn apply_retained_target_decision_with_pool_ex<'p>(
                 active_width: width,
                 active_height: height,
                 shrink_streak: 0,
+                shared_immutable: false,
             }) {
                 recycle_retained_target(old, pool);
             }

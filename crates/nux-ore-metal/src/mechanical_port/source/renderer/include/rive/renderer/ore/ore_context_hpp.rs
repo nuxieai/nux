@@ -378,6 +378,13 @@ pub trait ContextApi {
     fn exposesTarget(&self) -> bool {
         false
     }
+    /// Returns `true` if a render pass has already drawn into `targetView()`
+    /// during the current frame (e.g. a script `GPUTarget:beginRenderPass()`),
+    /// so subsequent direct-to-screen passes must preserve prior contents with
+    /// `LoadOp::load` instead of clearing the target.
+    fn targetDrawn(&self) -> bool {
+        false
+    }
     fn setRenderTarget(&self, target: Option<RenderTargetInfo>) {
         *self.contextBase().renderTarget.borrow_mut() = target;
     }

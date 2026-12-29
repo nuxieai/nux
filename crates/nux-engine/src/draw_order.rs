@@ -21,7 +21,8 @@ use nux_render_api::{
 
 use crate::compact_map::{CompactFastU64HashMap, CompactFastU64HashSet};
 use crate::filter::{
-    CachedClipBoxKey, CachedCssFilterSpecKey, FilterTable, StaticLeafImageFilterKey, norm_f32_bits,
+    CachedBoxPaintLayerKey, CachedClipBoxKey, CachedCssFilterSpecKey, FilterTable,
+    StaticLeafBoxFilterKey, StaticLeafImageFilterKey, norm_f32_bits,
 };
 use crate::flight::{DepartedRowSnapshot, FlightTable, PaintLayerKey, SnapIsolation};
 use crate::id::{
@@ -35,7 +36,7 @@ use crate::model3d::Model3dTable;
 use crate::nxcb::BorrowedValue;
 use crate::scene3d::Scene3dTable;
 use crate::script::ScriptTable;
-use crate::shader::{RenderedOreCanvas, ShaderTable};
+use crate::shader::{DirectScreenShaderRequest, RenderedOreCanvas, ShaderTable};
 use crate::shape::{PaintKind, ShapeTable, color_modulate_opacity};
 use crate::target_pool::OffscreenTargetPool;
 use crate::text::TextTable;
@@ -2892,7 +2893,28 @@ pub struct DrawOrder {
     output_pool: OffscreenTargetPool,
     pixel_ratio: f32,
     allow_occlusion_culling: bool,
+    screen_target_context: Option<ScreenTargetContext>,
+    direct_screen_rendered_shaders: Vec<ShaderId>,
+    /// Per-frame `ctx_id`-indexed cache of `find_ctx_full_viewport_occluder`
+    /// results computed while checking direct-to-screen shader eligibility so
+    /// `draw_ctx` reuses them in O(1) with zero duplicate scene traversals.
+    precomputed_occluders: Vec<Option<usize>>,
     top_layer_overlays: Vec<NodeIdx>,
+}
+
+/// Host screen target parameters for a single `DrawOrder::draw()` invocation,
+/// enabling direct-to-screen rendering of leading root-level `<shader>` layers
+/// into `ore.targetView()` with zero offscreen `RenderCanvas` allocation.
+#[derive(Clone, Copy, Debug)]
+pub struct ScreenTargetContext {
+    /// Artboard-to-surface-pixel affine transform (`[xx, xy, yx, yy, tx, ty]`).
+    pub transform: [f32; 6],
+    /// Target surface width in pixels.
+    pub width_px: u32,
+    /// Target surface height in pixels.
+    pub height_px: u32,
+    /// Target surface ARGB clear color.
+    pub clear_color: nux_render_api::ColorInt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3305,8 +3327,16 @@ impl DrawOrder {
             output_pool: OffscreenTargetPool::new(),
             pixel_ratio: 1.0,
             allow_occlusion_culling: false,
+            screen_target_context: None,
+            direct_screen_rendered_shaders: Vec::new(),
+            precomputed_occluders: Vec::new(),
             top_layer_overlays: Vec::new(),
         }
+    }
+
+    /// Configures the host screen target context for the next `draw()` call.
+    pub fn set_screen_target_context(&mut self, ctx: Option<ScreenTargetContext>) {
+        self.screen_target_context = ctx;
     }
 
     /// Sync active non-hidden top-layer overlay root nodes (painted after root tree).
@@ -5395,7 +5425,11 @@ impl DrawOrder {
         self.target_pool.begin_frame();
         self.output_pool.begin_frame();
         self.static_path_cache.begin_draw_pass(factory);
+        shaders.begin_frame(factory);
         filters.begin_frame_with_pool(Some(&mut self.output_pool));
+        self.direct_screen_rendered_shaders.clear();
+        self.precomputed_occluders.clear();
+        let screen_target_ctx = self.screen_target_context.take();
         shaders.prewarm_mounted_assets(factory);
         scene3d.prewarm_builtin_shaders(factory);
         scene3d.prewarm_registered_materials(factory);
@@ -5506,6 +5540,95 @@ impl DrawOrder {
             }
         }
         self.allow_occlusion_culling = !needs_scene_tex && factory.ore().is_some();
+        // Fast path: merge leading root-level time-animated `Surface` `<shader>`
+        // layers (before any Rive draw, rounded clip, isolation, or filter) into
+        // ONE direct `targetView()` ORE render pass — zero offscreen full-screen
+        // `RenderCanvas` allocations, zero DRAM write/read round-trips, and zero
+        // full-screen Rive atomic/PLS image-mesh compositing.
+        if let Some(screen_ctx) = screen_target_ctx
+            && !needs_scene_tex
+            && direct_backdrop.is_none()
+            && effect_stack.is_empty()
+            && screen_ctx.width_px > 0
+            && screen_ctx.height_px > 0
+            && shaders.has_any_surface_shader()
+            && !scripts.has_any_awake_script(tree)
+            && factory.ore().is_some()
+        {
+            let mut direct_requests = Vec::new();
+            let mut visited_ctxs = Vec::new();
+            let mut direct_clip_stack = vec![[
+                0.0f32,
+                0.0f32,
+                screen_ctx.width_px as f32,
+                screen_ctx.height_px as f32,
+            ]];
+            let mut keep_scanning = true;
+            collect_leading_direct_screen_shaders(
+                &self.ctxs,
+                StackingCtxId::ROOT,
+                &screen_ctx,
+                tree,
+                transforms,
+                layout,
+                shaders,
+                filters,
+                input,
+                flights,
+                &mut direct_clip_stack,
+                &mut visited_ctxs,
+                &mut direct_requests,
+                &mut keep_scanning,
+            );
+            if !direct_requests.is_empty() {
+                let mut any_occluded = false;
+                if self.allow_occlusion_culling {
+                    self.precomputed_occluders.resize(self.ctxs.len(), None);
+                    for &cid in &visited_ctxs {
+                        let slot = cid.as_usize();
+                        let occ = if let Some(cached) =
+                            self.precomputed_occluders.get(slot).copied().flatten()
+                        {
+                            cached
+                        } else {
+                            let v = find_ctx_full_viewport_occluder(
+                                &self.ctxs,
+                                cid,
+                                tree,
+                                transforms,
+                                layout,
+                                shapes,
+                                flights,
+                            );
+                            if let Some(entry) = self.precomputed_occluders.get_mut(slot) {
+                                *entry = Some(v);
+                            }
+                            v
+                        };
+                        if occ > 0 {
+                            any_occluded = true;
+                            break;
+                        }
+                    }
+                }
+                if !any_occluded
+                    && shaders.execute_direct_screen_batch(
+                        &direct_requests,
+                        (screen_ctx.width_px, screen_ctx.height_px),
+                        screen_ctx.clear_color,
+                        media,
+                        videos,
+                        Some(&mut self.output_pool),
+                        factory,
+                    )
+                {
+                    for req in &direct_requests {
+                        self.direct_screen_rendered_shaders.push(req.shader_id);
+                    }
+                    stats.shaders_drawn = stats.shaders_drawn.saturating_add(direct_requests.len());
+                }
+            }
+        }
         self.draw_ctx(
             StackingCtxId::ROOT,
             tree,
@@ -5550,6 +5673,8 @@ impl DrawOrder {
             &mut stats,
         );
         self.allow_occlusion_culling = false;
+        self.direct_screen_rendered_shaders.clear();
+        self.precomputed_occluders.clear();
         if pushed_direct_viewport_clip {
             renderer.restore();
         }
@@ -5629,7 +5754,11 @@ impl DrawOrder {
         self.target_pool.begin_frame();
         self.output_pool.begin_frame();
         self.static_path_cache.begin_draw_pass(factory);
+        shaders.begin_frame(factory);
         filters.begin_frame_with_pool(Some(&mut self.output_pool));
+        self.direct_screen_rendered_shaders.clear();
+        self.precomputed_occluders.clear();
+        let _ = self.screen_target_context.take();
         shaders.prewarm_mounted_assets(factory);
         scene3d.prewarm_builtin_shaders(factory);
         scene3d.prewarm_registered_materials(factory);
@@ -5887,8 +6016,57 @@ impl DrawOrder {
                         }
                     }
                     StaticLeafImageCacheOutcome::Ineligible { invalidate } => {
-                        if invalidate {
-                            filters.invalidate_static_image_cache(filter_id);
+                        match try_resolve_static_leaf_box_filter(
+                            self.pixel_ratio,
+                            node,
+                            filter_id,
+                            inner_ops,
+                            tree,
+                            transforms,
+                            layout,
+                            shapes,
+                            shaders,
+                            filters,
+                            input,
+                            flights,
+                            effect_stack,
+                            Some(&mut self.output_pool),
+                            factory,
+                        ) {
+                            StaticLeafBoxCacheOutcome::Hit(hit) => {
+                                composite_cached_static_image_filter(
+                                    &hit,
+                                    effect_stack,
+                                    renderer,
+                                    factory,
+                                    &mut self.static_path_cache,
+                                    stats,
+                                );
+                                op_idx = pop_idx.saturating_add(1);
+                                continue;
+                            }
+                            StaticLeafBoxCacheOutcome::MissEligible(plan) => {
+                                if self.capture_and_cache_static_leaf_box_filter(
+                                    filter_id,
+                                    &plan,
+                                    layout,
+                                    filters,
+                                    effect_stack,
+                                    renderer,
+                                    factory,
+                                    stats,
+                                ) {
+                                    op_idx = pop_idx.saturating_add(1);
+                                    continue;
+                                }
+                            }
+                            StaticLeafBoxCacheOutcome::Ineligible {
+                                invalidate: box_invalidate,
+                            } => {
+                                if invalidate && box_invalidate {
+                                    filters.invalidate_static_image_cache(filter_id);
+                                }
+                            }
                         }
                     }
                 }
@@ -6429,15 +6607,24 @@ impl DrawOrder {
                 .iter()
                 .any(|c| c.canvas.is_some() || c.world_opacity < 1.0 - (0.5 / 255.0))
         {
-            find_ctx_full_viewport_occluder(
-                &self.ctxs,
-                ctx_id,
-                tree,
-                transforms,
-                layout,
-                shapes,
-                flights,
-            )
+            if let Some(cached) = self
+                .precomputed_occluders
+                .get(ctx_id.as_usize())
+                .copied()
+                .flatten()
+            {
+                cached
+            } else {
+                find_ctx_full_viewport_occluder(
+                    &self.ctxs,
+                    ctx_id,
+                    tree,
+                    transforms,
+                    layout,
+                    shapes,
+                    flights,
+                )
+            }
         } else {
             0
         };
@@ -6507,8 +6694,66 @@ impl DrawOrder {
                         }
                     }
                     StaticLeafImageCacheOutcome::Ineligible { invalidate } => {
-                        if invalidate {
-                            filters.invalidate_static_image_cache(filter_id);
+                        let box_outcome = self.ctxs.get(ctx_id.as_usize()).and_then(|c| {
+                            let inner_ops = c.items.get(i.saturating_add(1)..pop_idx)?;
+                            Some(try_resolve_static_leaf_box_filter(
+                                self.pixel_ratio,
+                                node,
+                                filter_id,
+                                inner_ops,
+                                tree,
+                                transforms,
+                                layout,
+                                shapes,
+                                shaders,
+                                filters,
+                                input,
+                                flights,
+                                effect_stack,
+                                Some(&mut self.output_pool),
+                                factory,
+                            ))
+                        });
+                        match box_outcome {
+                            Some(StaticLeafBoxCacheOutcome::Hit(hit)) => {
+                                composite_cached_static_image_filter(
+                                    &hit,
+                                    effect_stack,
+                                    renderer,
+                                    factory,
+                                    &mut self.static_path_cache,
+                                    stats,
+                                );
+                                i = pop_idx.saturating_add(1);
+                                continue;
+                            }
+                            Some(StaticLeafBoxCacheOutcome::MissEligible(plan)) => {
+                                if self.capture_and_cache_static_leaf_box_filter(
+                                    filter_id,
+                                    &plan,
+                                    layout,
+                                    filters,
+                                    effect_stack,
+                                    renderer,
+                                    factory,
+                                    stats,
+                                ) {
+                                    i = pop_idx.saturating_add(1);
+                                    continue;
+                                }
+                            }
+                            Some(StaticLeafBoxCacheOutcome::Ineligible {
+                                invalidate: box_invalidate,
+                            }) => {
+                                if invalidate && box_invalidate {
+                                    filters.invalidate_static_image_cache(filter_id);
+                                }
+                            }
+                            None => {
+                                if invalidate {
+                                    filters.invalidate_static_image_cache(filter_id);
+                                }
+                            }
                         }
                     }
                 }
@@ -6783,6 +7028,175 @@ impl DrawOrder {
         } else {
             // Graceful degradation when ORE execution fails: composite the
             // captured source unfiltered so UI stays visible.
+            let img = plan
+                .host
+                .borrow_mut()
+                .content_canvas_image(&canvas)
+                .unwrap_or_else(|| canvas.borrow().render_image());
+            let (aw, ah) =
+                bucket_clip_px.unwrap_or_else(|| (img.width().max(1), img.height().max(1)));
+            draw_subrect_image_with_clip_cache(
+                factory,
+                renderer,
+                img.as_ref(),
+                aw,
+                ah,
+                plan.geom.w,
+                plan.geom.h,
+                plan.geom.world,
+                plan.composite_opacity,
+                Some(&mut self.static_path_cache),
+            );
+            stats.images_drawn = stats.images_drawn.saturating_add(1);
+        }
+        true
+    }
+
+    /// Captures a pure static leaf `<box filter="...">` directly in owner-local
+    /// coordinates (`S(sx, sy) * T(-min_x, -min_y)`), runs its ORE filter pass,
+    /// caches the result in [`FilterTable`], and composites onto the active target.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn capture_and_cache_static_leaf_box_filter(
+        &mut self,
+        filter_id: FilterId,
+        plan: &StaticLeafBoxMissPlan,
+        layout: &mut LayoutTable,
+        filters: &mut FilterTable,
+        effect_stack: &mut [ActiveOffscreenCapture],
+        root_renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+        stats: &mut DrawStats,
+    ) -> bool {
+        let max_dim = plan.host.borrow().max_canvas_dim().max(1);
+        let filter_retained = filters.estimate_element_retained_bytes(
+            filter_id,
+            plan.geom.exact_w,
+            plan.geom.exact_h,
+            plan.geom.sx,
+            plan.geom.sy,
+            plan.flight_blur,
+        );
+        let max_bucket_bytes =
+            nux_render_api::MAX_SHADER_AGGREGATE_TARGET_BYTES.saturating_sub(filter_retained);
+        let Some((canvas, target_w, target_h)) = self.target_pool.acquire_for_isolation_with_cap(
+            &mut *plan.host.borrow_mut(),
+            plan.geom.exact_w,
+            plan.geom.exact_h,
+            max_dim,
+            max_bucket_bytes,
+        ) else {
+            return false;
+        };
+        let Some(mut cap_renderer) = plan
+            .host
+            .borrow_mut()
+            .begin_canvas_content(canvas.clone(), 0x0000_0000)
+        else {
+            self.target_pool.release_unused(&canvas);
+            return false;
+        };
+        let bucket_clip_px = (target_w > plan.geom.exact_w || target_h > plan.geom.exact_h)
+            .then_some((plan.geom.exact_w, plan.geom.exact_h));
+        if let Some((clip_w, clip_h)) = bucket_clip_px
+            && let Some(clip_rp) = self.static_path_cache.get_or_build_origin_rect(
+                factory,
+                clip_w as f32,
+                clip_h as f32,
+            )
+        {
+            cap_renderer.clip_path(clip_rp);
+        }
+        #[allow(clippy::arithmetic_side_effects)]
+        let base_local_xform = Mat2D::from_scale(plan.geom.sx, plan.geom.sy)
+            * Mat2D::from_translate(-plan.geom.min_x, -plan.geom.min_y);
+        cap_renderer.transform(RenderMat2D(*base_local_xform.values()));
+
+        layout.ensure_box_render_path(plan.box_id, factory);
+        let border_box = Aabb::new(0.0, 0.0, plan.rect_w, plan.rect_h);
+        let pad_box = layout.box_padding_box(plan.box_id);
+        let inner = inner_radii(plan.radii, plan.border);
+        let paint_handle = self
+            .border_paint
+            .get_or_insert_with(|| factory.make_render_paint());
+        for layer in &plan.key.paints {
+            let modulated = color_modulate_opacity(layer.color, plan.box_capture_opacity);
+            if (modulated >> 24) == 0 {
+                continue;
+            }
+            paint_handle.style(RenderPaintStyle::Fill);
+            paint_handle.color(modulated);
+            paint_handle.blend_mode(layer.blend_mode);
+            if layer.is_border {
+                let sides = layer.border_sides & 15;
+                if let Some((ring_rp, clip_rp)) = self.static_path_cache.get_or_build_box_border(
+                    factory,
+                    border_box,
+                    plan.radii,
+                    pad_box,
+                    inner,
+                    sides,
+                ) {
+                    if let Some(clip_rp) = clip_rp {
+                        cap_renderer.save();
+                        cap_renderer.clip_path(clip_rp);
+                        cap_renderer.draw_path(ring_rp, paint_handle.as_ref());
+                        cap_renderer.restore();
+                    } else {
+                        cap_renderer.draw_path(ring_rp, paint_handle.as_ref());
+                    }
+                }
+            } else if let Some(render_path) = layout.box_render_path(plan.box_id) {
+                cap_renderer.draw_path(render_path, paint_handle.as_ref());
+            }
+        }
+        drop(cap_renderer);
+        plan.host.borrow_mut().end_canvas_content(&canvas);
+
+        let outer_capture_host = top_active_capture(effect_stack).and_then(|c| c.host.clone());
+        let commit_token = plan.host.borrow().deferred_frame_commit_token();
+        let renderer = active_renderer(effect_stack, root_renderer);
+        if let Some(filtered) = filters.execute_element_filter_for_static_cache(
+            filter_id,
+            &canvas,
+            bucket_clip_px,
+            plan.geom.sx,
+            plan.geom.sy,
+            plan.flight_blur,
+            Some(&mut self.output_pool),
+            factory,
+        ) {
+            filters.store_static_box_filter(
+                filter_id,
+                plan.key.clone(),
+                filtered.active_width,
+                filtered.active_height,
+                commit_token,
+                Some(&mut self.output_pool),
+            );
+            if let Some(outer_host) = outer_capture_host {
+                outer_host.borrow_mut().flush_interleaved_ore();
+            }
+            let img = plan
+                .host
+                .borrow_mut()
+                .content_canvas_image(&filtered.canvas)
+                .unwrap_or_else(|| filtered.canvas.borrow().render_image());
+            draw_subrect_image_with_clip_cache(
+                factory,
+                renderer,
+                img.as_ref(),
+                filtered.active_width,
+                filtered.active_height,
+                plan.geom.w,
+                plan.geom.h,
+                plan.geom.world,
+                plan.composite_opacity,
+                Some(&mut self.static_path_cache),
+            );
+            stats.images_drawn = stats.images_drawn.saturating_add(1);
+            stats.filters_applied = stats.filters_applied.saturating_add(1);
+        } else {
             let img = plan
                 .host
                 .borrow_mut()
@@ -9091,6 +9505,10 @@ impl DrawOrder {
                 }
             }
             DrawOp::Shader { node, shader_id } => {
+                if at_root_effect_depth && self.direct_screen_rendered_shaders.contains(&shader_id)
+                {
+                    return;
+                }
                 if !node_is_drawable(tree, node) {
                     return;
                 }
@@ -12423,6 +12841,608 @@ fn composite_cached_static_image_filter(
     stats.images_drawn = stats.images_drawn.saturating_add(1);
     stats.filters_applied = stats.filters_applied.saturating_add(1);
     stats.static_filter_cache_hits = stats.static_filter_cache_hits.saturating_add(1);
+}
+
+struct StaticLeafBoxMissPlan {
+    key: StaticLeafBoxFilterKey,
+    host: DeferredCanvasHostHandle,
+    box_id: BoxId,
+    rect_w: f32,
+    rect_h: f32,
+    border: [f32; 4],
+    radii: Radii,
+    box_capture_opacity: f32,
+    geom: ElementFilterCaptureGeometry,
+    flight_blur: Option<f32>,
+    composite_opacity: f32,
+}
+
+enum StaticLeafBoxCacheOutcome {
+    Hit(CachedStaticImageHit),
+    MissEligible(Box<StaticLeafBoxMissPlan>),
+    Ineligible { invalidate: bool },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_resolve_static_leaf_box_filter<'p>(
+    pixel_ratio: f32,
+    node: NodeIdx,
+    filter_id: FilterId,
+    inner_ops: &[DrawOp],
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    shapes: &ShapeTable,
+    shaders: &ShaderTable,
+    filters: &mut FilterTable,
+    input: &InputTable,
+    flights: &FlightTable,
+    effect_stack: &[ActiveOffscreenCapture],
+    pool: Option<&mut (dyn nux_render_api::RenderCanvasPool + 'p)>,
+    factory: &mut dyn Factory,
+) -> StaticLeafBoxCacheOutcome {
+    let flags = tree.flags(node);
+    if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: false };
+    }
+    if tree.kind(node) != NodeKind::Box {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    }
+    let Some(ore): Option<OreContextHandle> = factory.ore() else {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    };
+    let Some(host) = factory.canvas_content_host() else {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    };
+    let top_cap = top_active_capture(effect_stack);
+    let inside_active_capture = top_cap.is_some();
+    let supports_interleaved = host.borrow().supports_interleaved_ore();
+    if (inside_active_capture && !supports_interleaved)
+        || !collect_direct_shader_effects(tree, shaders, node).is_empty()
+        || filters
+            .active_backdrop_filter_for(
+                node,
+                tree,
+                flights.render_override(node).and_then(|o| o.backdrop_blur),
+            )
+            .is_some()
+        || subtree_has_active_ore_dependency(tree, shaders, filters, node, supports_interleaved)
+    {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    }
+
+    // Match pure leaf `<box>` inner ops: exactly one `DrawOp::BoxPaint` for `node`
+    // itself (plus optional no-op clips/boxes on `node`, zero painted children).
+    let mut matched_box_id: Option<BoxId> = None;
+    let mut clip_depth = 0usize;
+    for &op in inner_ops {
+        match op {
+            DrawOp::BoxPaint {
+                node: paint_node,
+                box_id,
+            } => {
+                if paint_node == node && matched_box_id.is_none() && clip_depth == 0 {
+                    matched_box_id = Some(box_id);
+                } else if !box_paint_is_guaranteed_noop(
+                    paint_node, box_id, tree, layout, shaders, filters, input, flights,
+                ) {
+                    return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+                }
+            }
+            DrawOp::PushClipBox {
+                node: clip_node, ..
+            } if clip_node == node => {
+                clip_depth = clip_depth.saturating_add(1);
+            }
+            DrawOp::PopClip if clip_depth > 0 => {
+                clip_depth = clip_depth.saturating_sub(1);
+            }
+            _ => return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true },
+        }
+    }
+    let Some(box_id) = matched_box_id else {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    };
+    if clip_depth != 0 {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    }
+    if !node_is_drawable(tree, node)
+        || layout.press_amount(box_id) > 0.0
+        || layout.is_hovered(box_id)
+        || layout.fade_outside(box_id) >= 2
+        || shaders.owner_paint_awake(node, tree).is_some()
+        || flights
+            .render_override(node)
+            .is_some_and(|o| o.shadow.is_some() || o.opacity.is_some())
+        || input.focused_node().is_some_and(|focused| {
+            (focused == node || (tree.is_idx_alive(focused) && tree.parent(focused) == node))
+                && layout.focus_ring_color(box_id).is_some()
+        })
+    {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    }
+
+    let (_, composite_opacity, _) =
+        compute_group_opacity(tree, transforms, layout, flights, effect_stack, node);
+    if composite_opacity <= 0.0 {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: false };
+    }
+    // Inside a filter isolation capture, `DrawOp::BoxPaint` paints the owner
+    // box at `effective_hover_opacity` (the element/ancestor opacity is applied
+    // once when compositing the filtered output at `composite_opacity`).
+    let box_capture_opacity = layout.effective_hover_opacity(tree, node);
+    if !box_capture_opacity.is_finite() || box_capture_opacity <= 0.0 {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    }
+
+    let rect = layout.solved_rect(box_id);
+    if !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    }
+
+    let border = layout.solved_border(box_id);
+    let radii = layout.box_radii(box_id);
+    let box_paints = layout.box_paints(box_id);
+    let mut paint_keys = Vec::with_capacity(box_paints.len());
+    for &paint_id in box_paints {
+        let Some(paint) = shapes.paint(paint_id) else {
+            return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+        };
+        if !paint.visible {
+            continue;
+        }
+        let PaintKind::Fill { fill_rule } = paint.kind else {
+            return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+        };
+        if paint.gradient.is_some()
+            || paint.feather.is_some()
+            || paint.shadow_spread.abs() > 1e-4
+        {
+            return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+        }
+        if paint.has_box_border {
+            // Only cache solid borders (dashed/dotted mark paths fall back cleanly).
+            if paint.box_border_style != 0 {
+                return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+            }
+            let sides = (paint.box_border_sides as u8) & 15;
+            let has_width = (0..4).any(|s| {
+                (sides & (1 << s)) != 0 && border.get(s).copied().unwrap_or(0.0) > 0.0
+            });
+            if sides == 0 || !has_width {
+                continue;
+            }
+            paint_keys.push(CachedBoxPaintLayerKey {
+                color: paint.color,
+                blend_mode: paint.blend_mode,
+                fill_rule: u8::from(fill_rule == FillRule::EvenOdd),
+                is_border: true,
+                border_sides: sides,
+                border_style: paint.box_border_style as u8,
+            });
+        } else {
+            if paint.render_paint.is_none() {
+                continue;
+            }
+            paint_keys.push(CachedBoxPaintLayerKey {
+                color: paint.color,
+                blend_mode: paint.blend_mode,
+                fill_rule: u8::from(fill_rule == FillRule::EvenOdd),
+                is_border: false,
+                border_sides: 0,
+                border_style: 0,
+            });
+        }
+    }
+    if paint_keys.is_empty() {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    }
+
+    let flight_blur = flights.render_override(node).and_then(|o| o.filter_blur);
+    let dpi = pixel_ratio.max(1.0);
+    let max_dim = host.borrow().max_canvas_dim().max(1);
+    let Some(entry) = filters.entry(filter_id) else {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    };
+    let (pad_l, pad_t, pad_r, pad_b) = entry.element_halo_outset_pt(flight_blur);
+    let max_pad = pad_l.max(pad_t).max(pad_r).max(pad_b);
+    let raw_local_bounds = (0.0f32, 0.0f32, rect.width, rect.height);
+    let padded_bounds = (
+        raw_local_bounds.0 - pad_l,
+        raw_local_bounds.1 - pad_t,
+        raw_local_bounds.2 + pad_r,
+        raw_local_bounds.3 + pad_b,
+    );
+    // Still cull completely off-screen boxes without invalidating cached textures.
+    if !inside_active_capture
+        && clamp_bounds_to_viewport(transforms, node, padded_bounds, max_pad).is_none()
+    {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: false };
+    }
+    // Use unclamped owner-local padded bounds whenever the whole blurred box fits
+    // within `max_dim` and the 64 MiB filter target budget so animating ancestors
+    // (translate/rotate/scale across viewport edges) never jitter capture pixel
+    // dimensions or invalidate the cached blurred texture.
+    let unclamped_w = (padded_bounds.2 - padded_bounds.0).max(0.0);
+    let unclamped_h = (padded_bounds.3 - padded_bounds.1).max(0.0);
+    let unclamped_px_w = (unclamped_w * dpi).ceil();
+    let unclamped_px_h = (unclamped_h * dpi).ceil();
+    let use_unclamped = unclamped_px_w.is_finite()
+        && unclamped_px_h.is_finite()
+        && unclamped_px_w >= 1.0
+        && unclamped_px_h >= 1.0
+        && unclamped_px_w <= max_dim as f32
+        && unclamped_px_h <= max_dim as f32
+        && {
+            let ew = unclamped_px_w as u32;
+            let eh = unclamped_px_h as u32;
+            let src_bytes = u64::from(ew).saturating_mul(u64::from(eh)).saturating_mul(4);
+            let retained = filters.estimate_element_retained_bytes(
+                filter_id,
+                ew,
+                eh,
+                ew as f32 / unclamped_w.max(1e-3),
+                eh as f32 / unclamped_h.max(1e-3),
+                flight_blur,
+            );
+            src_bytes.saturating_add(retained)
+                <= nux_render_api::MAX_SHADER_AGGREGATE_TARGET_BYTES
+        };
+    let Some(entry) = filters.entry(filter_id) else {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    };
+    let Some(geom) = finalize_element_filter_capture_geometry(
+        transforms,
+        node,
+        entry,
+        Some(raw_local_bounds),
+        dpi,
+        max_dim,
+        flight_blur,
+        inside_active_capture || use_unclamped,
+    ) else {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: false };
+    };
+    let Some(spec) = entry.build_element_spec(geom.sx, geom.sy, flight_blur) else {
+        return StaticLeafBoxCacheOutcome::Ineligible { invalidate: true };
+    };
+
+    let key = StaticLeafBoxFilterKey {
+        ore_context: Rc::downgrade(&ore),
+        rect_bits: [norm_f32_bits(rect.width), norm_f32_bits(rect.height)],
+        border_bits: [
+            norm_f32_bits(border[0]),
+            norm_f32_bits(border[1]),
+            norm_f32_bits(border[2]),
+            norm_f32_bits(border[3]),
+        ],
+        radii_bits: [
+            norm_f32_bits(radii[0].x),
+            norm_f32_bits(radii[0].y),
+            norm_f32_bits(radii[1].x),
+            norm_f32_bits(radii[1].y),
+            norm_f32_bits(radii[2].x),
+            norm_f32_bits(radii[2].y),
+            norm_f32_bits(radii[3].x),
+            norm_f32_bits(radii[3].y),
+        ],
+        box_capture_opacity_bits: norm_f32_bits(box_capture_opacity),
+        paints: paint_keys,
+        capture_bounds_bits: [
+            norm_f32_bits(geom.min_x),
+            norm_f32_bits(geom.min_y),
+            norm_f32_bits(geom.w),
+            norm_f32_bits(geom.h),
+        ],
+        exact_px: (geom.exact_w, geom.exact_h),
+        filter_spec: CachedCssFilterSpecKey::from_spec(&spec),
+    };
+
+    if let Some(output) = filters.try_hit_static_box_filter(filter_id, &ore, &key, pool, factory) {
+        return StaticLeafBoxCacheOutcome::Hit(CachedStaticImageHit {
+            output,
+            host,
+            w: geom.w,
+            h: geom.h,
+            world: geom.world,
+            composite_opacity,
+        });
+    }
+    StaticLeafBoxCacheOutcome::MissEligible(Box::new(StaticLeafBoxMissPlan {
+        key,
+        host,
+        box_id,
+        rect_w: rect.width,
+        rect_h: rect.height,
+        border,
+        radii,
+        box_capture_opacity,
+        geom,
+        flight_blur,
+        composite_opacity,
+    }))
+}
+
+/// Walks the leading prefix of `StackingCtxId::ROOT` (descending into leading
+/// child contexts and axis-aligned unrounded `PushClipBox`es while no screen
+/// pixel has been painted yet) and collects consecutive direct-to-screen
+/// eligible `<shader>` layers to execute inside one merged `targetView()` pass.
+#[allow(clippy::too_many_arguments)]
+fn collect_leading_direct_screen_shaders(
+    ctxs: &[StackingCtx],
+    ctx_id: StackingCtxId,
+    screen_ctx: &ScreenTargetContext,
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    shaders: &ShaderTable,
+    filters: &FilterTable,
+    input: &InputTable,
+    flights: &FlightTable,
+    clip_stack: &mut Vec<[f32; 4]>,
+    visited_ctxs: &mut Vec<StackingCtxId>,
+    out: &mut Vec<DirectScreenShaderRequest>,
+    keep_scanning: &mut bool,
+) {
+    let Some(ctx) = ctxs.get(ctx_id.as_usize()).filter(|c| c.alive) else {
+        return;
+    };
+    visited_ctxs.push(ctx_id);
+    let screen_mat = Mat2D::new(
+        screen_ctx.transform[0],
+        screen_ctx.transform[1],
+        screen_ctx.transform[2],
+        screen_ctx.transform[3],
+        screen_ctx.transform[4],
+        screen_ctx.transform[5],
+    );
+    let target_w = screen_ctx.width_px as f32;
+    let target_h = screen_ctx.height_px as f32;
+    let mut pushed_clips = 0usize;
+
+    for &op in &ctx.items {
+        if !*keep_scanning {
+            break;
+        }
+        match op {
+            DrawOp::BoxPaint { node, box_id } => {
+                if !node_is_drawable(tree, node)
+                    || box_paint_is_guaranteed_noop(
+                        node, box_id, tree, layout, shaders, filters, input, flights,
+                    )
+                {
+                    continue;
+                }
+                *keep_scanning = false;
+                break;
+            }
+            DrawOp::PushClipBox { node, box_id } => {
+                if !node_is_drawable(tree, node) {
+                    *keep_scanning = false;
+                    break;
+                }
+                let (clip_box, inner, (clip_x, clip_y)) = compute_clip_box_geometry(layout, box_id);
+                let has_rounded_corner = inner
+                    .iter()
+                    .any(|r| r.x.abs() > 1e-4 || r.y.abs() > 1e-4);
+                if has_rounded_corner {
+                    *keep_scanning = false;
+                    break;
+                }
+                #[allow(clippy::arithmetic_side_effects)]
+                let m = screen_mat * transforms.world(node);
+                let mv = m.values();
+                let max_clip_x = clip_box.min_x.abs().max(clip_box.max_x.abs());
+                let max_clip_y = clip_box.min_y.abs().max(clip_box.max_y.abs());
+                if !mv.iter().all(|v| v.is_finite())
+                    || (mv[1].abs() * max_clip_x) > 1e-3
+                    || (mv[2].abs() * max_clip_y) > 1e-3
+                    || mv[0] <= 0.0
+                    || mv[3] <= 0.0
+                {
+                    *keep_scanning = false;
+                    break;
+                }
+                let cur = clip_stack
+                    .last()
+                    .copied()
+                    .unwrap_or([0.0, 0.0, target_w, target_h]);
+                let raw_x0 = if clip_x {
+                    cur[0].max(mv[4] + clip_box.min_x * mv[0])
+                } else {
+                    cur[0]
+                };
+                let raw_y0 = if clip_y {
+                    cur[1].max(mv[5] + clip_box.min_y * mv[3])
+                } else {
+                    cur[1]
+                };
+                let raw_x1 = if clip_x {
+                    cur[2].min(mv[4] + clip_box.max_x * mv[0])
+                } else {
+                    cur[2]
+                };
+                let raw_y1 = if clip_y {
+                    cur[3].min(mv[5] + clip_box.max_y * mv[3])
+                } else {
+                    cur[3]
+                };
+                if raw_x1 <= raw_x0 || raw_y1 <= raw_y0 {
+                    clip_stack.push([0.0, 0.0, 0.0, 0.0]);
+                    pushed_clips = pushed_clips.saturating_add(1);
+                } else {
+                    let nx0 = raw_x0.clamp(0.0, target_w);
+                    let ny0 = raw_y0.clamp(0.0, target_h);
+                    let nx1 = raw_x1.clamp(0.0, target_w);
+                    let ny1 = raw_y1.clamp(0.0, target_h);
+                    // Require pixel-aligned clip boundaries so hardware integer
+                    // scissor matches Rive's anti-aliased path clip bit-for-bit.
+                    if (nx0 - nx0.round()).abs() > 1e-3
+                        || (ny0 - ny0.round()).abs() > 1e-3
+                        || (nx1 - nx1.round()).abs() > 1e-3
+                        || (ny1 - ny1.round()).abs() > 1e-3
+                    {
+                        *keep_scanning = false;
+                        break;
+                    }
+                    clip_stack.push([nx0.round(), ny0.round(), nx1.round(), ny1.round()]);
+                    pushed_clips = pushed_clips.saturating_add(1);
+                }
+            }
+            DrawOp::PopClip => {
+                if pushed_clips > 0 {
+                    let _ = clip_stack.pop();
+                    pushed_clips = pushed_clips.saturating_sub(1);
+                } else {
+                    *keep_scanning = false;
+                    break;
+                }
+            }
+            DrawOp::ChildCtx(child_cid) => {
+                collect_leading_direct_screen_shaders(
+                    ctxs,
+                    child_cid,
+                    screen_ctx,
+                    tree,
+                    transforms,
+                    layout,
+                    shaders,
+                    filters,
+                    input,
+                    flights,
+                    clip_stack,
+                    visited_ctxs,
+                    out,
+                    keep_scanning,
+                );
+            }
+            DrawOp::Shader { node, shader_id } => {
+                if !node_is_drawable(tree, node) {
+                    continue;
+                }
+                let opacity = transforms.render_opacity(node)
+                    * layout.effective_hover_opacity(tree, node);
+                if opacity <= 0.0 {
+                    continue;
+                }
+                if (opacity - 1.0).abs() > 1e-4
+                    || !shaders.is_direct_screen_surface_eligible(shader_id)
+                    || out.iter().any(|r| r.shader_id == shader_id)
+                {
+                    *keep_scanning = false;
+                    break;
+                }
+                let Some(entry_dpi) = shaders.shader(shader_id).map(|e| e.dpi.max(1.0)) else {
+                    *keep_scanning = false;
+                    break;
+                };
+                let (w, h) = shader_node_dimensions(tree, layout, transforms, node);
+                if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                    *keep_scanning = false;
+                    break;
+                }
+                let node_world = transforms.world(node);
+                // Preserve artboard viewport cropping: if the normal `DrawOp::Shader`
+                // path would crop this shader against the root artboard viewport
+                // (e.g. when the physical target is larger than the artboard), fall
+                // back cleanly rather than painting pixels outside the artboard.
+                if let Some((lx0, ly0, lx1, ly1)) =
+                    compute_shader_visible_local_bounds(transforms, node_world, w, h)
+                    && (lx0 > 1e-3 || ly0 > 1e-3 || lx1 < w - 1e-3 || ly1 < h - 1e-3)
+                {
+                    *keep_scanning = false;
+                    break;
+                }
+                let raw_off_w = (w * entry_dpi).round();
+                let raw_off_h = (h * entry_dpi).round();
+                if !raw_off_w.is_finite()
+                    || !raw_off_h.is_finite()
+                    || raw_off_w < 1.0
+                    || raw_off_h < 1.0
+                    || raw_off_w > 4096.0
+                    || raw_off_h > 4096.0
+                {
+                    *keep_scanning = false;
+                    break;
+                }
+                let off_w = raw_off_w as u32;
+                let off_h = raw_off_h as u32;
+                #[allow(clippy::arithmetic_side_effects)]
+                let m = screen_mat * node_world;
+                let mv = m.values();
+                if !mv.iter().all(|v| v.is_finite())
+                    || (mv[1].abs() * w) > 1e-3
+                    || (mv[2].abs() * h) > 1e-3
+                    || mv[0] <= 0.0
+                    || mv[3] <= 0.0
+                {
+                    *keep_scanning = false;
+                    break;
+                }
+                let vx0 = mv[4];
+                let vy0 = mv[5];
+                let vw = w * mv[0];
+                let vh = h * mv[3];
+                // Require exact origin `(0, 0)` placement and exact raster match
+                // to the offscreen `RenderCanvas` dimensions (`round(w * dpi)`)
+                // within `targetView()` so BOTH `in.uv` and `@builtin(position).xy` /
+                // derivatives match the offscreen path bit-for-bit across all backends.
+                if vx0.abs() > 1e-3
+                    || vy0.abs() > 1e-3
+                    || (vw - off_w as f32).abs() > 1e-2
+                    || (vh - off_h as f32).abs() > 1e-2
+                    || off_w > screen_ctx.width_px
+                    || off_h > screen_ctx.height_px
+                {
+                    *keep_scanning = false;
+                    break;
+                }
+                let cur_clip = clip_stack
+                    .last()
+                    .copied()
+                    .unwrap_or([0.0, 0.0, target_w, target_h]);
+                let ix0 = 0.0f32.max(cur_clip[0]);
+                let iy0 = 0.0f32.max(cur_clip[1]);
+                let ix1 = (off_w as f32).min(cur_clip[2]);
+                let iy1 = (off_h as f32).min(cur_clip[3]);
+                let scissor = if ix1 <= ix0 || iy1 <= iy0 {
+                    [0, 0, 0, 0]
+                } else {
+                    if (ix0 - ix0.round()).abs() > 1e-3
+                        || (iy0 - iy0.round()).abs() > 1e-3
+                        || (ix1 - ix1.round()).abs() > 1e-3
+                        || (iy1 - iy1.round()).abs() > 1e-3
+                    {
+                        *keep_scanning = false;
+                        break;
+                    }
+                    let sx0 = ix0.round().max(0.0) as u32;
+                    let sy0 = iy0.round().max(0.0) as u32;
+                    let sx1 = ix1.round().max(0.0) as u32;
+                    let sy1 = iy1.round().max(0.0) as u32;
+                    [sx0, sy0, sx1.saturating_sub(sx0), sy1.saturating_sub(sy0)]
+                };
+                out.push(DirectScreenShaderRequest {
+                    shader_id,
+                    width: w,
+                    height: h,
+                    viewport: [0.0, 0.0, off_w as f32, off_h as f32],
+                    scissor,
+                });
+            }
+            _ => {
+                *keep_scanning = false;
+                break;
+            }
+        }
+    }
+    for _ in 0..pushed_clips {
+        let _ = clip_stack.pop();
+    }
 }
 
 /// Returns `true` when `owner` or any awake descendant requires ORE execution
