@@ -877,13 +877,16 @@ component App
       Page
 
 component Page
+  action home
+    text_ignored = 1
+  state text_ignored = 0
   view
-    text \"Hi\"
+    text `${text_ignored}`
 ";
     fs::write(dir.join("main.pr"), main_src).unwrap();
     let dir_str = dir.to_str().unwrap();
 
-    // 1. `nux callers home` returns uniquely resolvable `route:App.home` and `action:App.home`.
+    // 1. `nux callers home` returns uniquely resolvable `route:App.home`, `action:App.home`, and `Page.home`.
     let (amb_code, amb_out) = invoke(&["callers", dir_str, "home", "--json"]);
     assert_eq!(amb_code, REFUSED, "bare `home` must be ambiguous:\n{amb_out}");
     let amb_json: serde_json::Value = serde_json::from_str(&amb_out).expect("json");
@@ -895,6 +898,21 @@ component Page
         .collect();
     assert!(names.contains(&"route:App.home"), "expected route:App.home: {names:?}");
     assert!(names.contains(&"action:App.home"), "expected action:App.home: {names:?}");
+    assert!(names.contains(&"Page.home"), "expected Page.home: {names:?}");
+
+    // 1b. Filtered query `nux callers action:home --json` STILL checks the full symbol index
+    //     so it suggests `action:App.home` (NOT ambiguous `App.home`) and `Page.home`!
+    let (act_amb_code, act_amb_out) = invoke(&["callers", dir_str, "action:home", "--json"]);
+    assert_eq!(act_amb_code, REFUSED, "`action:home` must be ambiguous:\n{act_amb_out}");
+    let act_amb_json: serde_json::Value = serde_json::from_str(&act_amb_out).expect("json");
+    let act_names: Vec<&str> = act_amb_json["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["qualified_name"].as_str())
+        .collect();
+    assert!(act_names.contains(&"action:App.home"), "must suggest `action:App.home`, not `App.home`: {act_names:?}");
+    assert!(act_names.contains(&"Page.home"), "expected `Page.home`: {act_names:?}");
 
     // 2. Passing suggested `route:App.home` to `nux callers` resolves cleanly.
     let (rc_code, rc_out) = invoke(&["callers", dir_str, "route:App.home", "--json"]);

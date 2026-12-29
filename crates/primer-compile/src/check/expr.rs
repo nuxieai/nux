@@ -1553,7 +1553,14 @@ impl<'a> Checker<'a> {
                     let message = format!("`?.{field_name}` cannot produce an optional route `params`; take the entry apart with `{}` first", words::MATCH);
                     return self.refused_with(cx, span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
                 }
-                Some(found) => found,
+                Some(found) => {
+                    if matches!(found.0, out::Field::Entry(out::EntryField::Name))
+                        && let Some(refs) = self.symbol_refs.as_mut()
+                    {
+                        refs.record_entry_name_read(cx.file(), span);
+                    }
+                    found
+                }
                 None => return super::poisoned(span),
             },
             Ty::Params => match self.entry_param(cx, name, row_entry(cx, &of)) {
@@ -4516,71 +4523,37 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Whether `expr` can evaluate to a stack entry's `.name` string
-    /// (directly, through `As`/`Unwrap`, `??` coalescing, `match` arms,
-    /// `if`/ternary branches, or a component `derive` / `matched` read).
-    pub(super) fn is_entry_name_expr(&self, component: Option<usize>, expr: &Expr) -> bool {
-        self.is_entry_name_expr_depth(component, expr, 0)
-    }
-
-    fn is_entry_name_expr_depth(&self, component: Option<usize>, expr: &Expr, depth: usize) -> bool {
-        if depth >= 32 || !self.meter.charge(1) {
-            return false;
-        }
-        match &expr.kind {
-            ExprKind::Field { field: out::Field::Entry(out::EntryField::Name), .. } => true,
-            ExprKind::As(inner) | ExprKind::Unwrap(inner) => {
-                self.is_entry_name_expr_depth(component, inner, depth.saturating_add(1))
-            }
-            ExprKind::If { then, otherwise, .. } => {
-                self.is_entry_name_expr_depth(component, then, depth.saturating_add(1))
-                    || self.is_entry_name_expr_depth(component, otherwise, depth.saturating_add(1))
-            }
-            ExprKind::Match { value, cases } => {
-                let mut subject_propagated = false;
-                for case in self.meter.each(cases) {
-                    if self.is_entry_name_expr_depth(component, &case.value, depth.saturating_add(1)) {
-                        return true;
-                    }
-                    if let Some(id) = case.declares
-                        && self.expr_returns_matched(&case.value, id)
-                    {
-                        subject_propagated = true;
-                    }
-                }
-                subject_propagated
-                    && self.is_entry_name_expr_depth(component, value, depth.saturating_add(1))
-            }
-            ExprKind::Read(Read::Derive(idx)) => component
-                .and_then(|comp| self.components.get(comp))
-                .and_then(|info| info.derive_values.get(*idx))
-                .and_then(Option::as_ref)
-                .is_some_and(|body| {
-                    self.is_entry_name_expr_depth(component, body, depth.saturating_add(1))
-                }),
-            ExprKind::Read(Read::Matched(id)) => self
-                .matched
-                .get(*id)
-                .and_then(Option::as_ref)
-                .is_some_and(|body| {
-                    self.is_entry_name_expr_depth(component, body, depth.saturating_add(1))
-                }),
-            _ => false,
-        }
-    }
-
-    /// Whether `expr` returns `Read::Matched(id)` directly (possibly wrapped in
-    /// `As` / `Unwrap`, as `coalesce` lowers `opt ?? fallback`).
-    fn expr_returns_matched(&self, expr: &Expr, id: usize) -> bool {
+    /// Returns the `Field` span when `expr` is a direct `entry.name` or
+    /// `top(nav)?.name` optional-chain read (never coalescing, general `match`,
+    /// `if`, or indirect reads), so route renames can prove exhaustively which
+    /// `entry.name` reads are safely consumed by direct literal comparisons.
+    fn direct_entry_name_span(&self, expr: &Expr) -> Option<Span> {
         let mut cur = expr;
         loop {
             if !self.meter.charge(1) {
-                return false;
+                return None;
             }
             match &cur.kind {
                 ExprKind::As(inner) | ExprKind::Unwrap(inner) => cur = inner,
-                ExprKind::Read(Read::Matched(found)) => return *found == id,
-                _ => return false,
+                ExprKind::Match { cases, .. }
+                    if matches!(
+                        cases.as_slice(),
+                        [
+                            out::Case {
+                                pattern: out::Pattern::None | out::Pattern::NotGiven,
+                                value: Expr { kind: ExprKind::None, .. },
+                                ..
+                            },
+                            out::Case { pattern: out::Pattern::Else, .. },
+                        ]
+                    ) =>
+                {
+                    cur = &cases.get(1)?.value;
+                }
+                ExprKind::Field { field: out::Field::Entry(out::EntryField::Name), .. } => {
+                    return Some(cur.span);
+                }
+                _ => return None,
             }
         }
     }
@@ -4710,18 +4683,26 @@ impl<'a> Checker<'a> {
         }
         self.problem_compared(cx.file(), span, &left_expr, &right_expr);
         if self.collect_refs {
-            let comp = cx.component();
             for (written, other) in [(left_held, &right_expr), (right_held, &left_expr)] { // unmetered: the two sides
                 if let syn::ExprKind::Text(route_name) = &written.kind
-                    && self.is_entry_name_expr(comp, other)
-                    && let Some(route_idx) = self.table.as_ref().and_then(|t| t.by_name.get(route_name.as_str()).copied())
+                    && let Some(field_span) = self.direct_entry_name_span(other)
                 {
-                    self.record_quoted_ref(
-                        cx.file(),
-                        written.span,
-                        crate::refs::SymbolId::Route { component: out::ComponentId(self.root), index: route_idx },
-                        crate::refs::RefKind::RouteRef,
-                    );
+                    if let Some(refs) = self.symbol_refs.as_mut() {
+                        refs.record_direct_route_compare(
+                            cx.file(),
+                            field_span,
+                            written.span,
+                            route_name.clone(),
+                        );
+                    }
+                    if let Some(route_idx) = self.table.as_ref().and_then(|t| t.by_name.get(route_name.as_str()).copied()) {
+                        self.record_quoted_ref(
+                            cx.file(),
+                            written.span,
+                            crate::refs::SymbolId::Route { component: out::ComponentId(self.root), index: route_idx },
+                            crate::refs::RefKind::RouteRef,
+                        );
+                    }
                 }
             }
         }

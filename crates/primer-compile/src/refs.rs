@@ -316,6 +316,17 @@ pub enum SelectorResolution<'a> {
     NotFound,
 }
 
+/// A direct comparison (`entry.name == "<lit>"`, `entry.name != "<lit>"`, or
+/// `top(nav)?.name == some("<lit>")`) that consumes a specific `entry.name`
+/// field read without letting the route-name string escape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectRouteCompare {
+    pub file: FileId,
+    pub field_span: Span,
+    pub literal_span: Span,
+    pub literal: String,
+}
+
 /// Complete compiler-backed symbol and reference index attached to
 /// [`crate::checked::Checked`] when [`crate::CheckOptions::collect_refs`] is enabled.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -324,6 +335,12 @@ pub struct SymbolIndex {
     pub refs: Vec<SymbolRef>,
     pub implicit_spread_copies: Vec<ImplicitSpreadCopy>,
     pub file_aliases: Vec<FileAlias>,
+    /// Every dynamic `entry.name` (`Field::Entry(EntryField::Name)`) read
+    /// outside built-in `for e in stack(nav)` row dispatch.
+    pub entry_name_reads: Vec<(FileId, Span)>,
+    /// Subset of [`Self::entry_name_reads`] directly consumed by an equality/
+    /// inequality comparison against a string literal.
+    pub direct_route_compares: Vec<DirectRouteCompare>,
 }
 
 impl SymbolIndex {
@@ -433,41 +450,42 @@ impl SymbolIndex {
         SelectorResolution::Ambiguous(if local.len() > 1 { local } else { by_name })
     }
 
-    /// Formats a canonical disambiguated selector for `candidate` that
-    /// uniquely resolves back to `candidate` among `candidates` when passed
-    /// to [`Self::resolve_selector`] (including kind-qualification such as
-    /// `route:App.home` vs `action:App.home` or `style:main.pr::Card`).
+    /// Formats a canonical disambiguated selector for `candidate` and verifies
+    /// via round-trip [`Self::resolve_selector`] against the entire symbol index
+    /// that it uniquely resolves back to `candidate` (including kind-qualified
+    /// forms like `action:App.home` or `style:main.pr::Card`).
     pub fn disambiguated_selector(
         &self,
         candidate: &SymbolDef,
-        candidates: &[&SymbolDef],
         file_paths: &[String],
     ) -> String {
         let file = file_paths
             .get(candidate.file.0)
             .map_or("<unknown>", String::as_str);
-        let same_qname_other_file = candidates.iter().any(|other| {
-            other.id != candidate.id
-                && other.qualified_name == candidate.qualified_name
-                && other.file != candidate.file
-        });
-        let same_qname_same_file = candidates.iter().any(|other| {
-            other.id != candidate.id
-                && other.qualified_name == candidate.qualified_name
-                && other.file == candidate.file
-        });
-
-        let base = if candidate.owner.is_none() || same_qname_other_file {
-            format!("{file}::{}", candidate.qualified_name)
-        } else {
-            candidate.qualified_name.clone()
-        };
-
-        if same_qname_same_file {
-            format!("{}:{base}", candidate.kind.as_str())
-        } else {
-            base
+        let kind = candidate.kind.as_str();
+        let proposals = [
+            if candidate.owner.is_some() {
+                Some(candidate.qualified_name.clone())
+            } else {
+                None
+            },
+            Some(format!("{file}::{}", candidate.qualified_name)),
+            if candidate.owner.is_some() {
+                Some(format!("{kind}:{}", candidate.qualified_name))
+            } else {
+                None
+            },
+            Some(format!("{kind}:{file}::{}", candidate.qualified_name)),
+        ];
+        for proposal in proposals.into_iter().flatten() {
+            if matches!(
+                self.resolve_selector(&proposal, file_paths),
+                SelectorResolution::Exact(found) if found.id == candidate.id
+            ) {
+                return proposal;
+            }
         }
+        format!("{kind}:{file}::{}", candidate.qualified_name)
     }
 
     /// Returns all references to `id` in deterministic `(file, span, kind)` order.
@@ -532,6 +550,25 @@ impl SymbolIndex {
                 .then_with(|| a.dst_shape.cmp(&b.dst_shape))
                 .then_with(|| a.src_shape.cmp(&b.src_shape))
         });
+
+        self.entry_name_reads.sort_by(|(fa, sa), (fb, sb)| {
+            fa.cmp(fb)
+                .then_with(|| sa.start.line.cmp(&sb.start.line))
+                .then_with(|| sa.start.column.cmp(&sb.start.column))
+                .then_with(|| sa.end.line.cmp(&sb.end.line))
+                .then_with(|| sa.end.column.cmp(&sb.end.column))
+        });
+        self.entry_name_reads.dedup();
+
+        self.direct_route_compares.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.field_span.start.line.cmp(&b.field_span.start.line))
+                .then_with(|| a.field_span.start.column.cmp(&b.field_span.start.column))
+                .then_with(|| a.literal_span.start.line.cmp(&b.literal_span.start.line))
+                .then_with(|| a.literal_span.start.column.cmp(&b.literal_span.start.column))
+        });
+        self.direct_route_compares.dedup();
     }
 }
 
@@ -542,6 +579,24 @@ pub(crate) struct SymbolCollector {
 }
 
 impl SymbolCollector {
+    pub(crate) fn record_entry_name_read(&mut self, file: usize, field_span: Span) {
+        self.index.entry_name_reads.push((FileId(file), field_span));
+    }
+
+    pub(crate) fn record_direct_route_compare(
+        &mut self,
+        file: usize,
+        field_span: Span,
+        literal_span: Span,
+        literal: String,
+    ) {
+        self.index.direct_route_compares.push(DirectRouteCompare {
+            file: FileId(file),
+            field_span,
+            literal_span,
+            literal,
+        });
+    }
     pub(crate) fn is_alias_in_file(&self, file: usize, written: &str, symbol: SymbolId) -> bool {
         let fid = FileId(file);
         self.index
