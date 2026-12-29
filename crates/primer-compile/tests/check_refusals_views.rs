@@ -2072,6 +2072,46 @@ fn instance_overrides_refuse_invalid_targets_properties_animations_and_dynamic_c
         "main.pr",
         &shell("keyframes pulse\n  from\n    border-top-width=1\n  to\n    border-top-width=4\ncomponent Card\n  view\n    box id=\"badge\" border-top-width=2 border-top-style=\"solid\" border-top-color=#111111 animation=\"pulse 1s infinite\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        border-left-style=\"none\""),
     )]);
+
+    // 13. Round 3 regressions:
+    // (a) Wrapper passing `if has_slot(extra) { text "X" }` into `Card press=hit` where `Card`'s
+    //     `else` arm holds an `input`: unknown slot condition MUST NOT hide `input.in_button`.
+    refused_nth(
+        &shell("component Card\n  slot\n  state v = \"\"\n  action set_v(s: string)\n    v = s\n  view\n    box\n      if has_slot()\n        children\n      else\n        input value=v change=set_v label=\"Name\"\ncomponent Wrap\n  slot extra\n  state n = 0\n  action hit\n    n = n + 1\n  view\n    Card press=hit\n      if has_slot(extra)\n        text \"Filled\"\ncomponent Home\n  view\n    Wrap"),
+        "input.in_button",
+        "hit",
+        1,
+    );
+    // (b) Combined `Para font-family="Brand"` + `override "label" { font-weight=700 }` enforces `asset.too_large`
+    //     on the combined 33.5 MB Brand bold face.
+    {
+        let src = shell("font \"Brand\"\n  400 = \"assets/brand-regular.ttf\"\n  700 = \"assets/brand-bold.ttf\"\ncomponent Para\n  view\n    text font-size=16\n      text \"Lead \"\n      text \"Label\" id=\"label\"\ncomponent Home\n  view\n    Para font-family=\"Brand\"\n      override \"label\"\n        font-weight=700");
+        let assets = [
+            primer_compile::Asset { path: "assets/brand-regular.ttf", kind: primer_compile::AssetKind::Font, bytes: 1024 },
+            primer_compile::Asset { path: "assets/brand-bold.ttf", kind: primer_compile::AssetKind::Font, bytes: 33_554_433 },
+        ];
+        let refusals = primer_compile::check_in(&[("main.pr", &src)], &assets, &[], "main")
+            .err()
+            .map(|r| r.refusals)
+            .unwrap_or_default();
+        assert_eq!(refusals.len(), 1, "expected 1 asset.too_large refusal, got: {refusals:#?}");
+        assert_eq!(refusals[0].id, "asset.too_large");
+    }
+    // (c) Enter animation keying `border-top-width` refuses `border-top-style="none"` override.
+    refused_nth(
+        &shell("keyframes pulse\n  from\n    border-top-width=1\n  to\n    border-top-width=4\ncomponent Card\n  view\n    box id=\"badge\" border-top-width=2 border-top-style=\"solid\" border-top-color=#111111 -primer-enter-animation=\"pulse 1s\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        border-top-style=\"none\""),
+        "override.animated",
+        "border-top-style",
+        1,
+    );
+    // (d) Nested same-component slot fill (`Wrap` renders `Card { Card { input } }`) detects `input.in_button`
+    //     instead of misclassifying the inner `Card` as a recursive use.
+    refused_nth(
+        &shell("component Card\n  slot\n  view\n    box\n      children\ncomponent Wrap\n  state v = \"\"\n  action set_v(s: string)\n    v = s\n  view\n    Card\n      Card\n        input value=v change=set_v label=\"Nested\"\ncomponent Home\n  state n = 0\n  action hit\n    n = n + 1\n  view\n    Wrap press=hit"),
+        "input.in_button",
+        "hit",
+        1,
+    );
 }
 
 

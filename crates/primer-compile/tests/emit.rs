@@ -10223,5 +10223,92 @@ component Home
         .flat_map(|o| gt.constants.get(o.constants.start as usize..(o.constants.start + o.constants.len) as usize).unwrap_or(&[]))
         .any(|c| matches!(c.value, primer_plan::EngineValue::Number(v) if (v - 4.0).abs() < 1e-3));
     assert!(has_width_4, "expected recovered border-width 4.0 on DisabledBorderBox$spec_");
+
+    // Round 3 regressions:
+    // (1) Font override inside a nested component's slot fill (`Wrap` contains `Frame { text "Hi" id="label" }`)
+    //     recomputes the slotted text's face to `"System Italic"`.
+    // (2) Partial inheritance on a conditional run class (`class=(bold ? Bold : Dim)` where `Bold` is italic and
+    //     `Dim` is color-only) inherits paragraph `font-style="italic"` on the `Dim` branch -> `"System Italic"`.
+    let r3_src = r##"routes nav
+  home "/"
+
+event client started()
+
+style Bold
+  font-style="italic"
+
+style Dim
+  color=#666666
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Frame
+  slot
+  view
+    box
+      children
+
+component SlotWrap
+  view
+    Frame
+      text "Slotted" id="label"
+
+component CondPara
+  props
+    bold: boolean
+  view
+    text font-size=16
+      text "Dynamic" class=(bold ? Bold : Dim)
+
+component Home
+  state flag = false
+  view
+    column
+      SlotWrap
+        override "label"
+          font-style="italic"
+      CondPara(bold=flag) font-style="italic"
+"##;
+    let r3_files = [("main.pr", r3_src)];
+    let (r3_plan, _, _) = primer_compile::compile_with_scene_in(&r3_files, &[], &[], "main", &HEADER)
+        .unwrap_or_else(|e| panic!("R3 emit failed:\n{}", e.text(&r3_files)));
+    let r3t = r3_plan.tables();
+    let cond_para_fonts = component_font_assets(r3t, "CondPara$spec_");
+    assert_eq!(
+        cond_para_fonts,
+        vec!["System Italic"],
+        "expected CondPara$spec_ run to be purely System Italic once Dim branch inherits italic, got: {cond_para_fonts:?}"
+    );
+    let slot_fill_has_italic = r3t
+        .components
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| r3t.string(c.name).is_some_and(|n| n.starts_with("SlotWrap$slot_")))
+        .any(|(i, _)| {
+            let cid = ComponentId(i as u32);
+            let fonts: Vec<String> = r3t
+                .elements
+                .iter()
+                .filter(|e| e.component == cid)
+                .flat_map(|e| r3t.element_objects.get(e.objects.start as usize..(e.objects.start + e.objects.len) as usize).unwrap_or(&[]))
+                .flat_map(|o| r3t.constants.get(o.constants.start as usize..(o.constants.start + o.constants.len) as usize).unwrap_or(&[]))
+                .filter_map(|c| match c.value {
+                    primer_plan::EngineValue::Asset(s) => r3t.string(s).map(str::to_owned),
+                    _ => None,
+                })
+                .collect();
+            fonts == vec!["System Italic"]
+        });
+    assert!(
+        slot_fill_has_italic,
+        "expected specialized SlotWrap$slot_* component to emit System Italic for overridden slotted text"
+    );
 }
 
