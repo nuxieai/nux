@@ -2842,29 +2842,26 @@ impl<'a> Extractor<'a> {
                 }
                 ViewNode::Match { arm, cases, .. } => {
                     let reachable = Self::reachable_has_slot_arms(arm, cases.len(), &prop_env.filled_slots, 0);
-                    if let checked::SlotArms::Subset(ref set) = reachable {
-                        if set.is_empty() {
-                            continue;
-                        }
-                        if set.len() == 1
-                            && let Some(&only) = set.iter().next()
-                            && let Some(case) = cases.get(only)
-                        {
-                            self.walk_nodes(
-                                route_name,
-                                use_site_path,
-                                comp_id,
-                                prop_env,
-                                slot_env,
-                                core::slice::from_ref(case.shows.as_ref()),
-                                view_guards,
-                                tag_counts,
-                                use_counts,
-                                for_count,
-                                visited,
-                            );
-                            continue;
-                        }
+                    if reachable.is_empty() {
+                        continue;
+                    }
+                    if let Some(only) = reachable.unconditional_single()
+                        && let Some(case) = cases.get(only)
+                    {
+                        self.walk_nodes(
+                            route_name,
+                            use_site_path,
+                            comp_id,
+                            prop_env,
+                            slot_env,
+                            core::slice::from_ref(case.shows.as_ref()),
+                            view_guards,
+                            tag_counts,
+                            use_counts,
+                            for_count,
+                            visited,
+                        );
+                        continue;
                     }
                     let arm_fp = self.norm_expr(comp_id, prop_env, arm);
                     for (case_idx, case) in cases.iter().enumerate() {
@@ -4783,6 +4780,35 @@ impl<'a> Extractor<'a> {
                     );
                 }
             }
+            ExprKind::Not(_) => {
+                if Self::eval_has_slot_bool(expr, &prop_env.filled_slots, 0).is_some() {
+                    return;
+                }
+            }
+            ExprKind::Binary { operator, left, right } => {
+                if Self::eval_has_slot_bool(expr, &prop_env.filled_slots, 0).is_some() {
+                    return;
+                }
+                if *operator == crate::syntax::Operator::And {
+                    if Self::eval_has_slot_bool(left, &prop_env.filled_slots, 0) == Some(true) {
+                        self.collect_expr_resource_needs_inner(comp_id, prop_env, right, visited, out);
+                        return;
+                    }
+                    if Self::eval_has_slot_bool(right, &prop_env.filled_slots, 0) == Some(true) {
+                        self.collect_expr_resource_needs_inner(comp_id, prop_env, left, visited, out);
+                        return;
+                    }
+                } else if *operator == crate::syntax::Operator::Or {
+                    if Self::eval_has_slot_bool(left, &prop_env.filled_slots, 0) == Some(false) {
+                        self.collect_expr_resource_needs_inner(comp_id, prop_env, right, visited, out);
+                        return;
+                    }
+                    if Self::eval_has_slot_bool(right, &prop_env.filled_slots, 0) == Some(false) {
+                        self.collect_expr_resource_needs_inner(comp_id, prop_env, left, visited, out);
+                        return;
+                    }
+                }
+            }
             ExprKind::If { condition, then, otherwise } => {
                 if let Some(b) = Self::eval_has_slot_bool(condition, &prop_env.filled_slots, 0) {
                     self.collect_expr_resource_needs_inner(
@@ -4909,6 +4935,41 @@ impl<'a> Extractor<'a> {
                         branch_path,
                         acc,
                     );
+                });
+            }
+            ExprKind::Not(_) => {
+                if Self::eval_has_slot_bool(expr, &prop_env.filled_slots, 0).is_some() {
+                    return;
+                }
+                expr.each_part(&mut |child| {
+                    self.collect_nav_ops(comp_id, prop_env, bound_params, locals, child, branch_path, acc);
+                });
+            }
+            ExprKind::Binary { operator, left, right } => {
+                if Self::eval_has_slot_bool(expr, &prop_env.filled_slots, 0).is_some() {
+                    return;
+                }
+                if *operator == crate::syntax::Operator::And {
+                    if Self::eval_has_slot_bool(left, &prop_env.filled_slots, 0) == Some(true) {
+                        self.collect_nav_ops(comp_id, prop_env, bound_params, locals, right, branch_path, acc);
+                        return;
+                    }
+                    if Self::eval_has_slot_bool(right, &prop_env.filled_slots, 0) == Some(true) {
+                        self.collect_nav_ops(comp_id, prop_env, bound_params, locals, left, branch_path, acc);
+                        return;
+                    }
+                } else if *operator == crate::syntax::Operator::Or {
+                    if Self::eval_has_slot_bool(left, &prop_env.filled_slots, 0) == Some(false) {
+                        self.collect_nav_ops(comp_id, prop_env, bound_params, locals, right, branch_path, acc);
+                        return;
+                    }
+                    if Self::eval_has_slot_bool(right, &prop_env.filled_slots, 0) == Some(false) {
+                        self.collect_nav_ops(comp_id, prop_env, bound_params, locals, left, branch_path, acc);
+                        return;
+                    }
+                }
+                expr.each_part(&mut |child| {
+                    self.collect_nav_ops(comp_id, prop_env, bound_params, locals, child, branch_path, acc);
                 });
             }
             ExprKind::If {

@@ -9608,5 +9608,114 @@ component Home
     let mixed_host = primer_compile::emit_for_host(&mixed_checked, &mixed_files, &Header { app: "app", experience: "exp", version: 1 })
         .unwrap_or_else(|e| panic!("mixed else-if emit failed: {}", e.text(&mixed_files)));
     assert_eq!(mixed_host.tests[0].steps.len(), 3);
+
+    // 3. Codex R2 regressions:
+    //    (a) String equality `(has_slot(a) ? "yes" : "no") == "yes"` folds during emission too,
+    //        dropping an empty forwarded fill so receiver falls back to `"FallbackEq"`.
+    //    (b) Mixed chain `if has_slot(a) { text "A" } else if n == 0 { children a }` with `a` omitted
+    //        drops the entire match because its only reachable arm (`children a`) is empty, so
+    //        receiver falls back to `"FallbackMixed"`.
+    //    (c) No-`else` mixed chain `if has_slot(a) { ... } else if n == 0 { text "Cond" }` preserves
+    //        its runtime guard on `expect text` lines (does NOT strip the `n == 0` guard).
+    let r2_main = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component ReceiverEq
+  slot badge
+  view
+    box id="eq-box"
+      text (has_slot(badge) ? "FilledEq" : "FallbackEq")
+
+component FwdEq
+  slot a
+  view
+    ReceiverEq
+      slot badge
+        if (has_slot(a) ? "yes" : "no") == "yes"
+          text "ShouldDrop"
+
+component ReceiverMixed
+  slot badge
+  view
+    box id="mix-box"
+      text (has_slot(badge) ? "FilledMixed" : "FallbackMixed")
+
+component FwdMixed
+  slot a
+  state n = 0
+  view
+    ReceiverMixed
+      slot badge
+        if has_slot(a)
+          text "A"
+        else if n == 0
+          children a
+
+component NoElseChain
+  slot a
+  state n = 0
+  view
+    box id="noelse-box"
+      if has_slot(a)
+        text "HasA"
+      else if n == 0
+        text "WhenZero"
+
+component Home
+  view
+    column
+      FwdEq
+      FwdMixed
+      NoElseChain
+"##;
+    let r2_test = r##"test "R2 slot equality, empty mixed fill, and no-else guard"
+  event started
+  expect text "eq-box" == "FallbackEq"
+  expect text "mix-box" == "FallbackMixed"
+  expect text "noelse-box" == "WhenZero"
+"##;
+    let r2_files = [("main.pr", r2_main), ("main.test.pr", r2_test)];
+    let r2_checked = primer_compile::check(&r2_files, "main")
+        .unwrap_or_else(|e| panic!("R2 check failed: {}", e.text(&r2_files)));
+    let r2_host = primer_compile::emit_for_host(&r2_checked, &r2_files, &Header { app: "app", experience: "exp", version: 1 })
+        .unwrap_or_else(|e| panic!("R2 emit failed: {}", e.text(&r2_files)));
+    let mut found_eq = false;
+    let mut found_mix = false;
+    let mut found_noelse_guarded = false;
+    for step in &r2_host.tests[0].steps {
+        if let primer_compile::Act::ExpectText { element, words } = &step.act {
+            match element.id.as_str() {
+                "eq-box" => {
+                    assert!(matches!(&element.on[0].lines[0].words, primer_compile::Words::Written(w) if w == words));
+                    found_eq = true;
+                }
+                "mix-box" => {
+                    assert!(matches!(&element.on[0].lines[0].words, primer_compile::Words::Written(w) if w == words));
+                    found_mix = true;
+                }
+                "noelse-box" => {
+                    assert!(
+                        !element.on[0].lines[0].under.is_empty(),
+                        "no-else mixed chain must preserve runtime `n == 0` guard on text line: {:?}",
+                        element.on[0].lines[0]
+                    );
+                    found_noelse_guarded = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(found_eq && found_mix && found_noelse_guarded);
 }
 

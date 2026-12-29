@@ -656,20 +656,62 @@ pub(crate) enum SlotArms {
     /// No arm was pruned by `has_slot` (all arms remain reachable).
     All,
     /// At least one arm/branch was pruned by `has_slot`; only the indices in
-    /// this set remain reachable.
-    Subset(std::collections::BTreeSet<usize>),
+    /// `arms` remain reachable, and `can_miss` is true if the selector can
+    /// still evaluate out-of-range (e.g. a no-`else` `else if` chain).
+    Subset {
+        arms: std::collections::BTreeSet<usize>,
+        can_miss: bool,
+    },
 }
 
 impl SlotArms {
     pub(crate) fn contains(&self, arm: usize) -> bool {
         match self {
             SlotArms::All => true,
-            SlotArms::Subset(set) => set.contains(&arm),
+            SlotArms::Subset { arms, .. } => arms.contains(&arm),
         }
     }
 
     pub(crate) fn pruned(&self) -> bool {
-        matches!(self, SlotArms::Subset(_))
+        matches!(self, SlotArms::Subset { .. })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, SlotArms::Subset { arms, .. } if arms.is_empty())
+    }
+
+    /// Returns `Some(arm)` only when `arm` is guaranteed to render
+    /// unconditionally (a single reachable arm with no miss path).
+    pub(crate) fn unconditional_single(&self) -> Option<usize> {
+        match self {
+            SlotArms::Subset { arms, can_miss: false } if arms.len() == 1 => arms.first().copied(),
+            _ => None,
+        }
+    }
+}
+
+/// Extracts a [`SlotConst`] from an already-constant literal expression.
+pub(crate) fn slot_const_of_literal(expr: &Expr) -> Option<SlotConst> {
+    match &expr.kind {
+        ExprKind::Boolean(b) => Some(SlotConst::Bool(*b)),
+        ExprKind::Number(n) => Some(SlotConst::Number(*n)),
+        ExprKind::Text(s) => Some(SlotConst::Text(s.clone())),
+        ExprKind::None => Some(SlotConst::None),
+        ExprKind::Read(Read::Value { of, value }) => Some(SlotConst::Enum(*of, *value)),
+        _ => None,
+    }
+}
+
+/// Shared compile-time equality semantics for [`SlotConst`] values used by
+/// both checking/diffing (`eval_slot_const`) and lowering (`HasSlotFolder`).
+pub(crate) fn slot_consts_eq(a: &SlotConst, b: &SlotConst) -> Option<bool> {
+    match (a, b) {
+        (SlotConst::Bool(x), SlotConst::Bool(y)) => Some(x == y),
+        (SlotConst::Text(x), SlotConst::Text(y)) => Some(x == y),
+        (SlotConst::Number(x), SlotConst::Number(y)) => Some(x == y),
+        (SlotConst::Enum(ox, vx), SlotConst::Enum(oy, vy)) if ox == oy => Some(vx == vy),
+        (SlotConst::None, SlotConst::None) => Some(true),
+        _ => None,
     }
 }
 
@@ -824,14 +866,7 @@ pub(crate) fn eval_slot_const(
         ExprKind::Binary { operator: op @ (Operator::Equal | Operator::NotEqual), left, right } => {
             let (lv, lh) = eval_slot_const(left, lookup, meter, next)?;
             let (rv, rh) = eval_slot_const(right, lookup, meter, next)?;
-            let eq = match (&lv, &rv) {
-                (SlotConst::Bool(a), SlotConst::Bool(b)) => a == b,
-                (SlotConst::Text(a), SlotConst::Text(b)) => a == b,
-                (SlotConst::Number(a), SlotConst::Number(b)) => a == b,
-                (SlotConst::Enum(oa, va), SlotConst::Enum(ob, vb)) if oa == ob => va == vb,
-                (SlotConst::None, SlotConst::None) => true,
-                _ => return None,
-            };
+            let eq = slot_consts_eq(&lv, &rv)?;
             Some((SlotConst::Bool(if *op == Operator::Equal { eq } else { !eq }), lh || rh))
         }
         ExprKind::If { condition, then, otherwise } => {
@@ -905,6 +940,7 @@ pub(crate) fn reachable_slot_arms(
     meter: Option<&crate::check::meter::Meter>,
     depth: usize,
 ) -> SlotArms {
+    #[allow(clippy::too_many_arguments)]
     fn collect(
         expr: &Expr,
         num_cases: usize,
@@ -912,6 +948,7 @@ pub(crate) fn reachable_slot_arms(
         meter: Option<&crate::check::meter::Meter>,
         depth: usize,
         out: &mut std::collections::BTreeSet<usize>,
+        can_miss: &mut bool,
         pruned: &mut bool,
     ) -> bool {
         if depth > 16 {
@@ -926,16 +963,18 @@ pub(crate) fn reachable_slot_arms(
                 let idx = *n as usize;
                 if idx < num_cases {
                     out.insert(idx);
+                } else {
+                    *can_miss = true;
                 }
                 true
             }
             ExprKind::If { condition, then, otherwise } => {
                 if let Some(b) = eval_slot_bool(condition, lookup, meter, next) {
                     *pruned = true;
-                    collect(if b { then } else { otherwise }, num_cases, lookup, meter, next, out, pruned)
+                    collect(if b { then } else { otherwise }, num_cases, lookup, meter, next, out, can_miss, pruned)
                 } else {
-                    collect(then, num_cases, lookup, meter, next, out, pruned)
-                        && collect(otherwise, num_cases, lookup, meter, next, out, pruned)
+                    collect(then, num_cases, lookup, meter, next, out, can_miss, pruned)
+                        && collect(otherwise, num_cases, lookup, meter, next, out, can_miss, pruned)
                 }
             }
             ExprKind::Match { value, cases } => {
@@ -944,10 +983,10 @@ pub(crate) fn reachable_slot_arms(
                     && let Some(case) = cases.get(idx)
                 {
                     *pruned = true;
-                    return collect(&case.value, num_cases, lookup, meter, next, out, pruned);
+                    return collect(&case.value, num_cases, lookup, meter, next, out, can_miss, pruned);
                 }
                 for case in cases { // unmetered: metered inside recursive collect
-                    if !collect(&case.value, num_cases, lookup, meter, next, out, pruned) {
+                    if !collect(&case.value, num_cases, lookup, meter, next, out, can_miss, pruned) {
                         return false;
                     }
                 }
@@ -958,12 +997,60 @@ pub(crate) fn reachable_slot_arms(
     }
 
     let mut out = std::collections::BTreeSet::new();
+    let mut can_miss = false;
     let mut pruned = false;
-    if collect(arm, num_cases, lookup, meter, depth, &mut out, &mut pruned) && pruned {
-        SlotArms::Subset(out)
+    if collect(arm, num_cases, lookup, meter, depth, &mut out, &mut can_miss, &mut pruned) && pruned {
+        SlotArms::Subset { arms: out, can_miss }
     } else {
         SlotArms::All
     }
+}
+
+/// Collects the set of case indices (`< num_cases`) that appear in an
+/// already-folded `ViewNode::Match::arm` selector expression, returning `None`
+/// if the selector shape is opaque.
+pub(crate) fn reachable_folded_arms(
+    arm: &Expr,
+    num_cases: usize,
+    meter: &crate::check::meter::Meter,
+    depth: usize,
+) -> Option<std::collections::BTreeSet<usize>> {
+    fn walk(
+        expr: &Expr,
+        num_cases: usize,
+        meter: &crate::check::meter::Meter,
+        depth: usize,
+        out: &mut std::collections::BTreeSet<usize>,
+    ) -> bool {
+        if depth > 16 || !meter.charge(1) {
+            return false;
+        }
+        let next = depth.saturating_add(1);
+        match &expr.kind {
+            ExprKind::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+                let idx = *n as usize;
+                if idx < num_cases {
+                    out.insert(idx);
+                }
+                true
+            }
+            ExprKind::If { then, otherwise, .. } => {
+                walk(then, num_cases, meter, next, out) && walk(otherwise, num_cases, meter, next, out)
+            }
+            ExprKind::Match { cases, .. } => {
+                for case in meter.each(cases) {
+                    if !walk(&case.value, num_cases, meter, next, out) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let mut out = std::collections::BTreeSet::new();
+    walk(arm, num_cases, meter, depth, &mut out).then_some(out)
 }
 
 /// Evaluates whether a string expression (`text` content or `label=`) may

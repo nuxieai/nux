@@ -4482,26 +4482,17 @@ impl<'a> Checker<'a> {
             ViewNode::Match { span, arm, chosen, cases } => {
                 let lookup = |slot: &Option<String>| Some(filled_slots.contains(slot));
                 let reachable = crate::checked::reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), 0);
-                if let crate::checked::SlotArms::Subset(ref set) = reachable {
-                    if set.len() == 1
-                        && let Some(&only) = set.first()
-                        && let Some(case) = cases.get(only)
-                    {
+                if let Some(only) = reachable.unconditional_single() {
+                    if let Some(case) = cases.get(only) {
                         self.lines_of(&case.shows, filled_slots, under, lines);
-                    } else {
-                        for (arm_idx, case) in self.meter.each(cases.iter().enumerate()) {
-                            if reachable.contains(arm_idx) {
-                                under.push(self.under_case(*span, chosen, cases, arm_idx, case));
-                                self.lines_of(&case.shows, filled_slots, under, lines);
-                                under.pop();
-                            }
-                        }
                     }
                 } else {
                     for (arm_idx, case) in self.meter.each(cases.iter().enumerate()) {
-                        under.push(self.under_case(*span, chosen, cases, arm_idx, case));
-                        self.lines_of(&case.shows, filled_slots, under, lines);
-                        under.pop();
+                        if reachable.contains(arm_idx) {
+                            under.push(self.under_case(*span, chosen, cases, arm_idx, case));
+                            self.lines_of(&case.shows, filled_slots, under, lines);
+                            under.pop();
+                        }
                     }
                 }
             }
