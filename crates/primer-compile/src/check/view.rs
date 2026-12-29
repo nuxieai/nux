@@ -9411,6 +9411,8 @@ impl<'a> Checker<'a> {
                     content: None,
                     face: None,
                     face_from: Vec::new(),
+                    run_faces: Vec::new(),
+                    symbol_box: None,
                 });
             }
         }

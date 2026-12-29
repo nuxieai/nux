@@ -99,6 +99,12 @@ pub struct UseOverride {
     pub face: Option<FaceDecl>,
     /// Overridden `font-family` / `font-style` attributes preserved for map/editor inspection.
     pub face_from: Vec<AttributeDecl>,
+    /// Recomputed `(run_span, FaceDecl, caller_owns_slant)` entries for child text runs
+    /// when a paragraph's inherited typography is overridden.
+    pub run_faces: Vec<(Span, FaceDecl, bool)>,
+    /// Recomputed `(size, least, written)` symbol box geometry when an override
+    /// replaces a `symbol` or changes its width/height/padding/border dimensions.
+    pub symbol_box: Option<((f64, f64), (Option<f64>, Option<f64>), (bool, bool))>,
 }
 
 /// What chooses the case a view's [`ViewNode::Match`] shows, as written.

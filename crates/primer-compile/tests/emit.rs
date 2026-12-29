@@ -9950,5 +9950,93 @@ component Home
         )
     });
     assert!(saw_best_value, "expected test ExpectText for overridden badge_text == \"Best value\"");
+
+    // Round 1 regressions:
+    // (1) Dynamic caller `font-style`,
+    // (2) Receiver-scoped border prop preserved when overriding another border side,
+    // (3) Shorthand replacement (`gap=3` -> `gap=x` dynamic, `border-radius=8` -> `border-top-left-radius=24`),
+    // (4) Paragraph look override propagated into runs while preserving explicit run attributes,
+    // (5) Symbol box geometry recalculated on overridden `width`/`height`.
+    let r1_src = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component TextRoot
+  view
+    text "Hello"
+
+component BorderCard
+  props
+    w: number
+  view
+    box border-top-width=w border-top-style="solid" border-top-color=#111111
+      text "Border"
+
+component GapCard
+  view
+    column gap=3 border-radius=8
+      text "A"
+      text "B"
+
+component ParaCard
+  view
+    text font-size=12
+      text "Inherited "
+      text "Fixed" font-weight=700
+
+component IconCard
+  view
+    symbol "close" id="glyph"
+
+component Home
+  state slanted = true
+  state dyn_gap = 12
+  view
+    column
+      TextRoot font-style=(slanted ? "italic" : "normal")
+      BorderCard(w=5) border-left-width=3 border-left-style="solid" border-left-color=#16A34A
+      GapCard gap=dyn_gap border-top-left-radius=24
+      ParaCard font-size=26 font-style="italic"
+      IconCard
+        override "glyph"
+          width=48
+          height=48
+"##;
+    let r1_files = [("main.pr", r1_src)];
+    let r1_checked = primer_compile::check_in(&r1_files, &[], &drawings, "main")
+        .unwrap_or_else(|e| panic!("R1 override check failed:\n{}", e.text(&r1_files)));
+    let r1_plan = primer_compile::emit(&r1_checked, &Header { app: "app", experience: "exp", version: 1 })
+        .unwrap_or_else(|e| panic!("R1 override emit failed:\n{}", e.text(&r1_files)));
+    let r1_t = r1_plan.tables();
+    assert!(
+        r1_t.components.iter().filter_map(|c| r1_t.string(c.name)).any(|n| n.starts_with("TextRoot$spec_")),
+        "expected specialized TextRoot"
+    );
+    assert!(
+        r1_t.components.iter().filter_map(|c| r1_t.string(c.name)).any(|n| n.starts_with("BorderCard$spec_")),
+        "expected specialized BorderCard"
+    );
+    assert!(
+        r1_t.components.iter().filter_map(|c| r1_t.string(c.name)).any(|n| n.starts_with("GapCard$spec_")),
+        "expected specialized GapCard"
+    );
+    assert!(
+        r1_t.components.iter().filter_map(|c| r1_t.string(c.name)).any(|n| n.starts_with("ParaCard$spec_")),
+        "expected specialized ParaCard"
+    );
+    assert!(
+        r1_t.components.iter().filter_map(|c| r1_t.string(c.name)).any(|n| n.starts_with("IconCard$spec_")),
+        "expected specialized IconCard"
+    );
 }
 

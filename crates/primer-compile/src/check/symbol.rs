@@ -166,12 +166,22 @@ impl<'a> Checker<'a> {
         Some(Symbol { set: drawn.set, name: drawn.name, view: drawn.view, size: fitted.size, least: fitted.least, written: fitted.written, shapes: drawn.shapes })
     }
 
+    /// Runs symbol geometry sizing & `symbol.size` validation for an instance
+    /// override against the merged `(target_el + override)` attributes.
+    pub(super) fn symbol_sized_override(&mut self, file: usize, view: (f64, f64), attributes: &[AttributeDecl]) -> Option<Fitted> {
+        self.drawing_sized_inner(file, None, Sizing::Symbol, Some(view), attributes)
+    }
+
     /// The box of a drawing `sizing` names, of `view`'s shape when it has
     /// one, as [`Self::symbol_sized`] works out a `symbol`'s; each mistake
     /// refused under its own id (`symbol.size`, `svg.size`). An `svg`
     /// writes at least one side, both with no `viewBox`, whose numbers are
     /// then its box's own: refused at its tag otherwise (`svg.size`).
     pub(super) fn drawing_sized(&mut self, file: usize, element: &'a syn::Element, sizing: Sizing, view: Option<(f64, f64)>, attributes: &[AttributeDecl]) -> Option<Fitted> {
+        self.drawing_sized_inner(file, Some(element), sizing, view, attributes)
+    }
+
+    fn drawing_sized_inner(&mut self, file: usize, element: Option<&'a syn::Element>, sizing: Sizing, view: Option<(f64, f64)>, attributes: &[AttributeDecl]) -> Option<Fitted> {
         let (tag, kind) = match sizing {
             Sizing::Symbol => (words::SYMBOL, ids::SYMBOL_SIZE),
             Sizing::Svg => (words::SVG, ids::SVG_SIZE),
@@ -200,7 +210,7 @@ impl<'a> Checker<'a> {
                     // number.
                     let such = if side.starts_with("min-") || side.starts_with("max-") { format!(", such as `{side}=24`") } else { String::new() };
                     let message = format!("{} `{tag}`'s `{side}` is a number of points the compiler can work out{such}.", article(tag));
-                    refused.push((message, kind.remedy(), attribute.span, self.on_the_tag(element, side)));
+                    refused.push((message, kind.remedy(), attribute.span, element.is_none_or(|el| self.on_the_tag(el, side))));
                 }
             }
         }
@@ -252,17 +262,19 @@ impl<'a> Checker<'a> {
                     Remedy::written(by, format!("Write the {what} as a number.")),
                 ),
             };
-            refused.push((message, fix, attribute.span, self.on_the_tag(element, name)));
+            refused.push((message, fix, attribute.span, element.is_none_or(|el| self.on_the_tag(el, name))));
         }
         if refused_before && refused.is_empty() {
             return None;
         }
         if refused.is_empty() {
-            return self.drawing_boxed(file, element, sizing, view, attributes, &limits);
+            return self.drawing_boxed(file, sizing, view, attributes, &limits);
         }
         // Once at each place: the sides of one `padding` share its place,
         // and every value a style gives is refused at the `class=`.
-        let class = self.meter.each(&element.attributes).find(|written| written.name.text == words::CLASS).map(|class| class.span);
+        let class = element
+            .and_then(|el| self.meter.each(&el.attributes).find(|written| written.name.text == words::CLASS))
+            .map(|class| class.span);
         let mut places: Vec<Span> = Vec::new();
         for (message, fix, given, written) in self.meter.each(refused) {
             let at = if written { given } else { class.unwrap_or(given) };
@@ -287,7 +299,7 @@ impl<'a> Checker<'a> {
     /// known or not written, and its padding and border on a side written,
     /// or limited, known. (`svg_decl` validates `svg.size` upfront before
     /// calling `drawing_sized` for statically-sized `svg`s.)
-    fn drawing_boxed(&mut self, _file: usize, _element: &syn::Element, sizing: Sizing, view: Option<(f64, f64)>, attributes: &[AttributeDecl], limits: &Limits) -> Option<Fitted> {
+    fn drawing_boxed(&mut self, _file: usize, sizing: Sizing, view: Option<(f64, f64)>, attributes: &[AttributeDecl], limits: &Limits) -> Option<Fitted> {
         if sizing == Sizing::Svg && view.is_none() && (limits.width.is_none() || limits.height.is_none()) {
             return None;
         }

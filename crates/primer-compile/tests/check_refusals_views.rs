@@ -1972,6 +1972,68 @@ fn instance_overrides_refuse_invalid_targets_properties_animations_and_dynamic_c
     // 10. Declared prop takes precedence over root look / press attribute on use line
     let prop_wins = shell("component Chip\n  props\n    opacity: number\n    press: action\n  view\n    button press=press opacity=opacity\n      text \"Chip\"\ncomponent Home\n  state n = 0\n  action hit\n    n = n + 1\n  view\n    Chip(opacity=0.8, press=hit)");
     clean(&[("main.pr", &prop_wins)]);
+
+    // 11. Round 1 regressions:
+    // (a) Wrapper press collision (`Wrap` root `Card press=inside` + caller `Wrap press=outside`)
+    refused_nth(
+        &shell("component Card\n  view\n    box\n      text \"Hi\"\ncomponent Wrap\n  state a = 0\n  action inside\n    a = a + 1\n  view\n    Card press=inside\ncomponent Home\n  state b = 0\n  action outside\n    b = b + 1\n  view\n    Wrap press=outside"),
+        "override.property_invalid",
+        "outside",
+        1,
+    );
+    // (b) Root alias collision (`Card` root has `id="card_root"`, caller writes both inline root and `override "card_root"`)
+    refused_nth(
+        &shell("component Card\n  view\n    box id=\"card_root\"\n      text \"Hi\"\ncomponent Home\n  state n = 0\n  action hit_a\n    n = n + 1\n  action hit_b\n    n = n + 2\n  view\n    Card press=hit_a\n      override \"card_root\"\n        press=hit_b"),
+        "override.twice",
+        "\"card_root\"",
+        1,
+    );
+    // (c) Nested input inside pressed override target -> `input.in_button` (both direct and via slot)
+    refused_nth(
+        &shell("component Card\n  state v = \"\"\n  action set_v(s: string)\n    v = s\n  view\n    box\n      input value=v change=set_v label=\"Name\" placeholder=\"Name\"\ncomponent Home\n  state n = 0\n  action submit_card\n    n = n + 1\n  view\n    Card press=submit_card"),
+        "input.in_button",
+        "submit_card",
+        1,
+    );
+    refused_nth(
+        &shell("component Card\n  slot\n  view\n    box\n      children\ncomponent Home\n  state v = \"\"\n  state n = 0\n  action set_v(s: string)\n    v = s\n  action submit_slot\n    n = n + 1\n  view\n    Card press=submit_slot\n      input value=v change=set_v label=\"Name\" placeholder=\"Name\""),
+        "input.in_button",
+        "submit_slot",
+        1,
+    );
+    // (d) All text-only look properties rejected at check time (`font-size` on non-text `box`)
+    refused(
+        &shell("component Card\n  view\n    box id=\"badge\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        font-size=20"),
+        "override.property_invalid",
+        "font-size",
+    );
+    // (e) Independent animated border property does NOT falsely reject unrelated border override
+    clean(&[(
+        "main.pr",
+        &shell("keyframes pulse\n  from\n    border-top-width=1\n  to\n    border-top-width=4\ncomponent Card\n  view\n    box id=\"badge\" border-top-width=2 border-top-style=\"solid\" border-top-color=#111111 animation=\"pulse 1s infinite\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        border-left-color=#16A34A"),
+    )]);
+    // (f) Root ID inside a `stack` preserves `parent_is_stack` consistently with `override "root"`
+    clean(&[(
+        "main.pr",
+        &shell("component Card\n  view\n    box id=\"target\"\n      text \"Hi\"\ncomponent Home\n  view\n    stack\n      Card\n        override \"target\"\n          top=10"),
+    )]);
+    // (g) Dynamic symbol size override fails check with `symbol.size`
+    {
+        let src = shell("component IconCard\n  view\n    symbol \"lucide:star\" id=\"icon\" width=24 height=24\ncomponent Home\n  state big = false\n  view\n    IconCard\n      override \"icon\"\n        width=(big ? 48 : 24)");
+        let drawings = [primer_compile::Drawing {
+            set: "lucide",
+            name: "star",
+            width: 24.0,
+            height: 24.0,
+            body: r#"<path fill="none" stroke="currentColor" stroke-width="2" d="M12 2l3 7h7l-5.5 4.5L18 21l-6-4-6 4 1.5-7.5L2 9h7z"/>"#,
+        }];
+        let refusals = primer_compile::check_in(&[("main.pr", &src)], &[], &drawings, "main")
+            .err()
+            .map(|r| r.refusals)
+            .unwrap_or_default();
+        assert_eq!(refusals.len(), 1, "expected 1 symbol.size refusal, got: {refusals:#?}");
+        assert_eq!(refusals[0].id, "symbol.size");
+    }
 }
 
 
