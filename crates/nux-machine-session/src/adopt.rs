@@ -976,6 +976,9 @@ fn remap_kept_value(
             ) else {
                 return Err(AdoptRefused::IncompatibleState("missing tagged enum variant fields".to_owned()));
             };
+            if old_fields.len() != new_fields.len() || old_fields.len().checked_add(1) != Some(items.len()) {
+                return Err(AdoptRefused::IncompatibleState("tagged enum payload field count mismatch".to_owned()));
+            }
             let mut out = Vec::with_capacity(items.len());
             out.push(Value::Text(tag.clone()));
             for ((of, nf), item) in old_fields.iter().zip(new_fields).zip(items.iter().skip(1)) {

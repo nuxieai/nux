@@ -5891,13 +5891,14 @@ impl<'a> Checker<'a> {
             return super::poisoned(span);
         };
         let Some(info) = self.tagged_enums.get(enum_id.0) else { return super::poisoned(span) };
+        let field_len = info.variants.get(variant).map_or(0, |v| v.fields.len());
+        self.meter.charge(field_len);
         let fields: Vec<out::FieldDecl> = info.variants.get(variant).map(|v| v.fields.clone()).unwrap_or_default();
         let field_syntaxes: Vec<&'a syn::VariantField> = info
             .variants
             .get(variant)
             .map(|v| self.meter.each(&v.syntax.fields).collect())
             .unwrap_or_default();
-        self.meter.charge(fields.len());
         if fields.is_empty() {
             let message = format!(
                 "`{enum_name}.{}` takes no payload: write `{}` or `{enum_name}.{}` without `( )`",
@@ -6022,7 +6023,7 @@ impl<'a> Checker<'a> {
         qualifier: Option<&'a syn::Name>,
         variant_name: &str,
         variant_span: Span,
-        binders: &'a [syn::Name],
+        binders: Option<&'a [syn::Name]>,
         in_if_case: bool,
     ) -> Option<(usize, Vec<(&'a syn::Name, usize, Ty)>)> {
         let file = cx.file();
@@ -6060,20 +6061,26 @@ impl<'a> Checker<'a> {
             crate::refs::RefKind::Pattern,
             None,
         );
+        let field_len = self
+            .tagged_enums
+            .get(enum_id.0)
+            .and_then(|info| info.variants.get(vid))
+            .map_or(0, |v| v.fields.len());
+        self.meter.charge(field_len);
         let fields: Vec<out::FieldDecl> = self
             .tagged_enums
             .get(enum_id.0)
             .and_then(|info| info.variants.get(vid))
             .map(|v| v.fields.clone())
             .unwrap_or_default();
-        self.meter.charge(fields.len());
-        if fields.is_empty() && !binders.is_empty() {
+        if fields.is_empty() && binders.is_some() {
             let message = format!(
                 "`{enum_name}.{variant_name}` carries no payload: write `{variant_name}` without `( )`"
             );
             self.refuse(file, pat_span, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
             return None;
         }
+        let binders = binders.unwrap_or(&[]);
         if !fields.is_empty() && binders.is_empty() {
             let names_list: Vec<&str> = self.meter.each(&fields).map(|f| f.name.text.as_str()).collect();
             let underscores: Vec<&str> = self.meter.each(&fields).map(|_| "_").collect();
@@ -6198,7 +6205,7 @@ impl<'a> Checker<'a> {
                         wildcard_spans.push((item_span, true));
                     }
                     syn::Pattern::Name(name) => {
-                        match self.check_tagged_variant_pattern(cx, enum_id, item_span, None, name.as_str(), item_span, &[], false) {
+                        match self.check_tagged_variant_pattern(cx, enum_id, item_span, None, name.as_str(), item_span, None, false) {
                             Some((vid, bound)) => {
                                 if !covered.insert(vid) {
                                     refused = true;
@@ -6240,7 +6247,7 @@ impl<'a> Checker<'a> {
                             qualifier.as_deref(),
                             name.text.as_str(),
                             name.span,
-                            binders.as_deref().unwrap_or(&[]),
+                            binders.as_deref(),
                             false,
                         ) {
                             Some((vid, bound)) => {
@@ -6262,12 +6269,14 @@ impl<'a> Checker<'a> {
                                     }
                                     let mut field_indices = Vec::new();
                                     let mut ok = by_name.len() == canon.len();
+                                    let mut type_mismatched = false;
                                     if ok {
                                         for (cname, cty) in self.meter.each(canon) {
                                             match by_name.get(cname.text.as_str()) {
                                                 Some((fidx, fty)) if fty == cty => field_indices.push(*fidx),
                                                 Some((_, fty)) => {
                                                     ok = false;
+                                                    type_mismatched = true;
                                                     let message = format!(
                                                         "shared `{CASE}` binding `{}` has type `{}` here but `{}` in an earlier case of this arm",
                                                         cname.text,
@@ -6284,16 +6293,25 @@ impl<'a> Checker<'a> {
                                             }
                                         }
                                     }
-                                    if !ok && field_indices.len() != canon.len() {
+                                    if !ok {
                                         refused = true;
-                                        let expected_names: Vec<&str> = self.meter.each(canon).map(|(n, _)| n.text.as_str()).collect();
-                                        self.meter.charge(expected_names.len());
-                                        let message = format!(
-                                            "every case in a shared `{CASE}` arm must bind the exact same names ({}) with matching types",
-                                            expected_names.join(", "), // unmetered: charged above
-                                        );
-                                        self.refuse(file, item_span, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
-                                    } else if ok {
+                                        if !type_mismatched {
+                                            let message = if canon.is_empty() {
+                                                format!(
+                                                    "earlier cases in this shared `{CASE}` arm bind nothing, so `{}` cannot introduce bindings",
+                                                    name.text,
+                                                )
+                                            } else {
+                                                let expected_names: Vec<&str> = self.meter.each(canon).map(|(n, _)| n.text.as_str()).collect();
+                                                self.meter.charge(expected_names.len());
+                                                format!(
+                                                    "every case in a shared `{CASE}` arm must bind the exact same names ({}) with matching types",
+                                                    expected_names.join(", "), // unmetered: charged above
+                                                )
+                                            };
+                                            self.refuse(file, item_span, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
+                                        }
+                                    } else {
                                         alts.push(out::TaggedVariantAlt { variant: vid, field_indices });
                                     }
                                 } else {
@@ -6462,7 +6480,7 @@ impl<'a> Checker<'a> {
                     qualifier.as_deref(),
                     name.text.as_str(),
                     name.span,
-                    binders.as_deref().unwrap_or(&[]),
+                    binders.as_deref(),
                     true,
                 ) {
                     Some((variant, bound)) => CheckedIfCase {
@@ -6482,7 +6500,7 @@ impl<'a> Checker<'a> {
                 }
             }
             syn::Pattern::Name(name) => {
-                match self.check_tagged_variant_pattern(cx, enum_id, head.pattern_at, None, name.as_str(), head.pattern_at, &[], true) {
+                match self.check_tagged_variant_pattern(cx, enum_id, head.pattern_at, None, name.as_str(), head.pattern_at, None, true) {
                     Some((variant, bound)) => CheckedIfCase {
                         subject,
                         of: enum_id,

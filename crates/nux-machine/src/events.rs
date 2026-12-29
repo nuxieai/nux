@@ -499,7 +499,11 @@ fn prop(t: &Tables, ty: TypeId, value: &Value) -> Option<Prop> {
             let mut named = BTreeMap::new();
             named.insert("case".to_owned(), Prop::Text(tag.clone()));
             for (field, item) in fields.iter().zip(items.iter().skip(1)) {
-                named.insert(t.string(field.name)?.to_owned(), prop(t, field.ty, item)?);
+                let fname = t.string(field.name)?;
+                if fname == "case" {
+                    return None;
+                }
+                named.insert(fname.to_owned(), prop(t, field.ty, item)?);
             }
             Prop::Fields(named)
         }

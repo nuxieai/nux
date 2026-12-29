@@ -449,7 +449,14 @@ pub(crate) fn router_holds(t: &Tables, meter: &mut Meter) -> LoadResult<Option<H
         return Ok(None);
     };
     let count = t.types.len();
-    meter.charge(count.saturating_add(t.fields.len()).saturating_add(t.variant_fields.len()), Table::Types, 0)?;
+    meter.charge(
+        count
+            .saturating_add(t.fields.len())
+            .saturating_add(t.variants.len())
+            .saturating_add(t.variant_fields.len()),
+        Table::Types,
+        0,
+    )?;
     // For each type, the types that hold it.
     let mut holders: Vec<Vec<u32>> = vec![Vec::new(); count];
     let mut add = |inner: TypeId, holder: usize| {
@@ -580,6 +587,7 @@ pub(crate) fn kept_slots(t: &Tables, meter: &mut Meter) -> LoadResult<Vec<SlotId
         t.types
             .len()
             .saturating_add(t.fields.len())
+            .saturating_add(t.variants.len())
             .saturating_add(t.variant_fields.len())
             .saturating_add(t.slots.len()),
         Table::Types,
@@ -1445,7 +1453,15 @@ pub(crate) fn check_router_handing(t: &Tables, meter: &mut Meter) -> LoadResult<
     let Some(holds) = router_holds(t, meter)? else {
         return Ok(());
     };
-    meter.charge(t.types.len().saturating_add(t.fields.len()).saturating_add(t.variant_fields.len()), Table::Types, 0)?;
+    meter.charge(
+        t.types
+            .len()
+            .saturating_add(t.fields.len())
+            .saturating_add(t.variants.len())
+            .saturating_add(t.variant_fields.len()),
+        Table::Types,
+        0,
+    )?;
     let kept = kept_types(t, holds.types);
     let marked = |ty: TypeId| kept.get(ty.index()).copied().unwrap_or(false);
     // Tagged enums may not hold router/place/entry payloads.

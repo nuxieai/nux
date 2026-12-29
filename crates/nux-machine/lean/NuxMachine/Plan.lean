@@ -884,8 +884,12 @@ def largestKept (p : Plan) : Value → Nat → Option Nat
       | some (.map _ value), .record items => largestKeptAll p items value
       | some (.taggedEnum variants), .record (.text tag :: rest) =>
         match p.findVariant? variants tag with
-        | some row => largestKeptVariantFields p rest row.fields.start
-        | none => some 0
+        | some row =>
+          if rest.length == row.fields.len then
+            largestKeptVariantFields p rest row.fields.start
+          else none
+        | none => none
+      | some (.taggedEnum _), _ => none
       | _, _ => some 0
 
 def largestKeptAll (p : Plan) : List Value → Nat → Option Nat
