@@ -1937,7 +1937,7 @@ fn explain_registers_haptics_recipe() {
         recipe_answers.iter().any(|a| {
             a["kind"].as_str() == Some("recipe")
                 && a["name"].as_str() == Some("haptics")
-                && a["file"].as_str() == Some("interaction/references/haptics.md")
+                && a["file"].as_str() == Some("docs/primer/haptics.md")
         }),
         "expected haptics recipe answer: {recipe_json}"
     );
@@ -1956,7 +1956,7 @@ fn explain_registers_haptics_recipe() {
             answers.iter().any(|a| {
                 a["kind"].as_str() == Some("recipe")
                     && a["name"].as_str() == Some("haptics")
-                    && a["file"].as_str() == Some("interaction/references/haptics.md")
+                    && a["file"].as_str() == Some("docs/primer/haptics.md")
             }),
             "expected `{word}` to point to haptics recipe: {json}"
         );
@@ -1971,7 +1971,7 @@ fn explain_registers_haptics_recipe() {
             .as_array()
             .expect("recipes array")
             .iter()
-            .any(|r| r["name"].as_str() == Some("haptics") && r["file"].as_str() == Some("interaction/references/haptics.md")),
+            .any(|r| r["name"].as_str() == Some("haptics") && r["file"].as_str() == Some("docs/primer/haptics.md")),
         "expected haptics in explain --json recipes list"
     );
 }
