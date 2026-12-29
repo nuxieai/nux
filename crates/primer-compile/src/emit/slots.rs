@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::check::meter::Meter;
 use crate::checked::{
     AttributeDecl, Call, Checked, ComponentDecl, ComponentId, Content, ElementDecl, Environed, Expr, ExprKind, FaceDecl, FieldDecl, Fill,
-    ForDecl, MatchedExtract, Part, Pattern, Press, Read, RouterCall, Scheme, Shown, Step as ActionStep, Ty, UseDecl, ViewNode,
+    ForDecl, MatchedExtract, Part, Press, Read, RouterCall, Scheme, Shown, SlotConst, Step as ActionStep, Ty, UseDecl, ViewNode,
+    match_slot_case,
 };
 use crate::syntax::{Name, Operator, Pos, Span};
 use crate::words;
@@ -224,7 +225,7 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
             continue;
         };
         let empty_filled: BTreeSet<Option<String>> = BTreeSet::new();
-        let folded_text_map = if comp.uses_has_slot {
+        let (folded_text_map, folded_cond_spans) = if comp.uses_has_slot {
             fold_has_slot_in_component(
                 comp,
                 &empty_filled,
@@ -233,7 +234,7 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
                 meter,
             )
         } else {
-            HashMap::new()
+            (HashMap::new(), HashSet::new())
         };
         let mut view = core::mem::take(&mut comp.view);
         comp.slots = Vec::new();
@@ -253,6 +254,7 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
             &mut out.matched_extract,
             &mut info,
             &folded_text_map,
+            &folded_cond_spans,
             &mut view,
             false,
             0,
@@ -1161,7 +1163,7 @@ fn lower_enhanced_use(
     }
 
     let filled_keys: BTreeSet<Option<String>> = meter.each(slot_specs.keys()).cloned().collect();
-    let folded_text_map = if spec_comp.uses_has_slot {
+    let (folded_text_map, folded_cond_spans) = if spec_comp.uses_has_slot {
         fold_has_slot_in_component(
             &mut spec_comp,
             &filled_keys,
@@ -1170,7 +1172,7 @@ fn lower_enhanced_use(
             meter,
         )
     } else {
-        HashMap::new()
+        (HashMap::new(), HashSet::new())
     };
 
     spec_comp.slot = any_has_children.then_some(used.span);
@@ -1192,6 +1194,7 @@ fn lower_enhanced_use(
         matched_extract,
         info,
         &folded_text_map,
+        &folded_cond_spans,
         &mut spec_view,
         false,
         0,
@@ -1258,6 +1261,7 @@ fn specialize_slots_in_nodes(
     matched_extract: &mut Vec<Option<MatchedExtract>>,
     info: &mut LoweredInfo,
     owner_folded_text: &HashMap<Span, String>,
+    folded_cond_spans: &HashSet<Span>,
     nodes: &mut Vec<ViewNode>,
     in_use_children: bool,
     in_for: u32,
@@ -1306,7 +1310,7 @@ fn specialize_slots_in_nodes(
                     replaced = true;
                 } else if !fallback.is_empty() {
                     if specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                         &mut fallback, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                     ) {
                         replaced = true;
@@ -1316,7 +1320,7 @@ fn specialize_slots_in_nodes(
             }
             ViewNode::Element(mut el) => {
                 if specialize_slots_in_nodes(
-                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                     &mut el.children, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                 ) {
                     replaced = true;
@@ -1325,13 +1329,13 @@ fn specialize_slots_in_nodes(
             }
             ViewNode::Use(mut used) => {
                 let mut had = specialize_slots_in_nodes(
-                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                     &mut used.children, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                 );
                 let mut kept_named = Vec::with_capacity(used.named_slots.len());
                 for mut sf in meter.each(core::mem::take(&mut used.named_slots)) {
                     if specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                         &mut sf.nodes, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                     ) {
                         had = true;
@@ -1352,18 +1356,18 @@ fn specialize_slots_in_nodes(
             ViewNode::For(mut row) => {
                 let had = if row.inline {
                     specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                         &mut row.body, true, in_for.saturating_add(1), spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                     )
                 } else {
                     let mut h = specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                         &mut row.row.children, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                     );
                     let mut kept_named = Vec::with_capacity(row.row.named_slots.len());
                     for mut sf in meter.each(core::mem::take(&mut row.row.named_slots)) {
                         if specialize_slots_in_nodes(
-                            program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                            program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                             &mut sf.nodes, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                         ) {
                             h = true;
@@ -1384,11 +1388,13 @@ fn specialize_slots_in_nodes(
                 out.push(ViewNode::For(row));
             }
             ViewNode::If { span, keep, condition, written, then, otherwise } => {
-                if let ExprKind::Boolean(const_cond) = condition.kind {
+                if folded_cond_spans.contains(&span)
+                    && let ExprKind::Boolean(const_cond) = condition.kind
+                {
                     if const_cond {
                         let mut then_nodes = vec![*then];
                         specialize_slots_in_nodes(
-                            program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                            program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                             &mut then_nodes, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                         );
                         folded_ifs.push((span, Some(0)));
@@ -1396,7 +1402,7 @@ fn specialize_slots_in_nodes(
                     } else if let Some(o) = otherwise {
                         let mut else_nodes = vec![*o];
                         specialize_slots_in_nodes(
-                            program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                            program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                             &mut else_nodes, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                         );
                         folded_ifs.push((span, Some(1)));
@@ -1413,7 +1419,7 @@ fn specialize_slots_in_nodes(
                 let mut then_folded = Vec::new();
                 let mut then_flipped = Vec::new();
                 let r1 = specialize_slots_in_nodes(
-                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                     &mut then_nodes, in_use_children, in_for, spec_depth, &mut then_direct, &mut then_fwd, &mut then_folded, &mut then_flipped,
                 );
                 let mut else_nodes = otherwise.map(|o| vec![*o]);
@@ -1423,7 +1429,7 @@ fn specialize_slots_in_nodes(
                 let mut else_flipped = Vec::new();
                 let r2 = if let Some(en) = &mut else_nodes {
                     specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                         en, in_use_children, in_for, spec_depth, &mut else_direct, &mut else_fwd, &mut else_folded, &mut else_flipped,
                     )
                 } else {
@@ -1492,7 +1498,8 @@ fn specialize_slots_in_nodes(
                 });
             }
             ViewNode::Match { span, arm, chosen, mut cases } => {
-                if let ExprKind::Number(n) = arm.kind
+                if folded_cond_spans.contains(&span)
+                    && let ExprKind::Number(n) = arm.kind
                     && n.is_finite()
                     && n >= 0.0
                     && n.fract() == 0.0
@@ -1503,7 +1510,7 @@ fn specialize_slots_in_nodes(
                         if let Some(chosen_case) = cases.into_iter().nth(idx) {
                             let mut case_nodes = vec![*chosen_case.shows];
                             specialize_slots_in_nodes(
-                                program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                                program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                                 &mut case_nodes, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, folded_ifs, flipped_ifs,
                             );
                             folded_ifs.push((span, Some(u32::try_from(idx).unwrap_or(u32::MAX))));
@@ -1525,7 +1532,7 @@ fn specialize_slots_in_nodes(
                     let mut case_folded = Vec::new();
                     let mut case_flipped = Vec::new();
                     if specialize_slots_in_nodes(
-                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text,
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, matched_extract, info, owner_folded_text, folded_cond_spans,
                         &mut case_nodes, in_use_children, in_for, spec_depth, &mut case_direct, &mut case_fwd, &mut case_folded, &mut case_flipped,
                     ) {
                         replaced = true;
@@ -3447,7 +3454,7 @@ fn fold_has_slot_in_component(
     matched_exprs: &mut Vec<Option<Expr>>,
     matched_extract: &mut Vec<Option<MatchedExtract>>,
     meter: &Meter,
-) -> HashMap<Span, String> {
+) -> (HashMap<Span, String>, HashSet<Span>) {
     let mut folder = HasSlotFolder {
         meter,
         filled,
@@ -3455,6 +3462,7 @@ fn fold_has_slot_in_component(
         matched_extract,
         matched_remap: HashMap::new(),
         folded_text: HashMap::new(),
+        folded_cond_spans: HashSet::new(),
     };
     for state in meter.each(comp.states.iter_mut()) {
         folder.visit_expr(&mut state.value);
@@ -3483,7 +3491,7 @@ fn fold_has_slot_in_component(
     }
     folder.fold_nodes(&mut comp.view);
     comp.uses_has_slot = false;
-    folder.folded_text
+    (folder.folded_text, folder.folded_cond_spans)
 }
 
 struct HasSlotFolder<'a> {
@@ -3493,6 +3501,7 @@ struct HasSlotFolder<'a> {
     matched_extract: &'a mut Vec<Option<MatchedExtract>>,
     matched_remap: HashMap<usize, usize>,
     folded_text: HashMap<Span, String>,
+    folded_cond_spans: HashSet<Span>,
 }
 
 impl<'a> HasSlotFolder<'a> {
@@ -3513,15 +3522,19 @@ impl<'a> HasSlotFolder<'a> {
                         self.fold_use(&mut row.row);
                     }
                 }
-                ViewNode::If { condition, then, otherwise, .. } => {
-                    self.visit_expr(condition);
+                ViewNode::If { span, condition, then, otherwise, .. } => {
+                    if self.visit_expr(condition) {
+                        self.folded_cond_spans.insert(*span);
+                    }
                     self.fold_nodes(core::slice::from_mut(then.as_mut()));
                     if let Some(other) = otherwise {
                         self.fold_nodes(core::slice::from_mut(other.as_mut()));
                     }
                 }
-                ViewNode::Match { arm, cases, .. } => {
-                    self.visit_expr(arm);
+                ViewNode::Match { span, arm, cases, .. } => {
+                    if self.visit_expr(arm) {
+                        self.folded_cond_spans.insert(*span);
+                    }
                     if let ExprKind::Match { cases: arm_cases, .. } = &mut arm.kind {
                         for arm_case in self.meter.each(arm_cases.iter_mut()) {
                             if let Some(id) = &mut arm_case.declares {
@@ -3573,12 +3586,12 @@ impl<'a> HasSlotFolder<'a> {
                     self.visit_expr(value);
                 }
                 ActionStep::If { condition, then, otherwise, .. } => {
-                    self.visit_expr(condition);
+                    let cond_folded = self.visit_expr(condition);
                     self.fold_steps(then);
                     if let Some(other) = otherwise {
                         self.fold_steps(other);
                     }
-                    if let ExprKind::Boolean(b) = condition.kind {
+                    if cond_folded && let ExprKind::Boolean(b) = condition.kind {
                         if b {
                             out.extend(self.meter.each(core::mem::take(then)));
                         } else if let Some(other) = otherwise.take() {
@@ -3684,10 +3697,10 @@ impl ExprMutVisitor for HasSlotFolder<'_> {
                 self.visit_expr(expr);
             }
             Shown::Chosen { condition, then, otherwise } => {
-                self.visit_expr(condition);
+                let cond_folded = self.visit_expr(condition);
                 self.visit_shown(then);
                 self.visit_shown(otherwise);
-                if let ExprKind::Boolean(b) = condition.kind {
+                if cond_folded && let ExprKind::Boolean(b) = condition.kind {
                     let chosen = if b {
                         core::mem::replace(then.as_mut(), Shown::Keyword(String::new()))
                     } else {
@@ -3949,35 +3962,16 @@ impl ExprMutVisitor for HasSlotFolder<'_> {
                 }
             }
             ExprKind::Match { value, cases } => {
-                let matched_idx = match &value.kind {
-                    ExprKind::None => self
-                        .meter
-                        .each(cases.iter().enumerate())
-                        .find_map(|(i, c)| matches!(c.pattern, Pattern::None | Pattern::NotGiven).then_some(i)),
-                    ExprKind::Text(s) => self.meter.each(cases.iter().enumerate()).find_map(|(i, c)| match &c.pattern {
-                        Pattern::Text(vs) if self.meter.each(vs).any(|v| v == s) => Some(i),
-                        Pattern::Else => Some(i),
-                        _ => None,
-                    }),
-                    ExprKind::Number(n) => {
-                        let cn = if *n == 0.0 { 0.0 } else { *n };
-                        self.meter.each(cases.iter().enumerate()).find_map(|(i, c)| match &c.pattern {
-                            Pattern::Number(vs) if self.meter.each(vs).any(|&v| v == cn) => Some(i),
-                            Pattern::Else => Some(i),
-                            _ => None,
-                        })
-                    }
-                    ExprKind::Read(Read::Value { of, value: v }) => self.meter.each(cases.iter().enumerate()).find_map(|(i, c)| match &c.pattern {
-                        Pattern::Enum { of: pat_of, values } if pat_of == of && self.meter.each(values).any(|m| m == v) => Some(i),
-                        Pattern::Else => Some(i),
-                        _ => None,
-                    }),
+                let const_val = match &value.kind {
+                    ExprKind::None => Some(SlotConst::None),
+                    ExprKind::Text(s) => Some(SlotConst::Text(s.clone())),
+                    ExprKind::Number(n) => Some(SlotConst::Number(*n)),
+                    ExprKind::Read(Read::Value { of, value: v }) => Some(SlotConst::Enum(*of, *v)),
                     _ => None,
                 };
-                if let Some(idx) = matched_idx
+                if let Some(val) = const_val
+                    && let Some(idx) = match_slot_case(cases, &val, Some(self.meter))
                     && let Some(case) = cases.get_mut(idx)
-                    && case.declares.is_none()
-                    && case.bindings.is_empty()
                 {
                     let chosen = core::mem::replace(
                         &mut case.value,

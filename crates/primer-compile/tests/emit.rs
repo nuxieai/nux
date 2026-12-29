@@ -9556,5 +9556,57 @@ component Home
         }
     }
     assert_eq!(written_texts, vec!["WithBadge", "NoBadge", "NoBadge"]);
+
+    // 2. Codex R1 regressions: mixed `if has_slot(badge) ... else if n == 0 ...` chain
+    //    prunes the dead `has_slot(badge)` arm on the unbadged Card so unscoped `expect has "mixed-badge"`
+    //    resolves unambiguously to the badged Card without `test.ambiguous_id`.
+    let mixed_main = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component MixedCard
+  slot badge
+  state n = 0
+  view
+    column
+      if has_slot(badge)
+        box id="mixed-badge"
+          children badge
+      else if n == 0
+        box id="mixed-zero"
+          text "Zero"
+      else
+        box id="mixed-other"
+          text "Other"
+
+component Home
+  view
+    column
+      MixedCard
+        slot badge
+          text "Live"
+      MixedCard
+"##;
+    let mixed_test = r##"test "mixed has_slot and runtime else-if chain avoids ambiguous_id"
+  event started
+  expect has "mixed-badge"
+  expect has "mixed-zero"
+"##;
+    let mixed_files = [("main.pr", mixed_main), ("main.test.pr", mixed_test)];
+    let mixed_checked = primer_compile::check(&mixed_files, "main")
+        .unwrap_or_else(|e| panic!("mixed else-if check failed: {}", e.text(&mixed_files)));
+    let mixed_host = primer_compile::emit_for_host(&mixed_checked, &mixed_files, &Header { app: "app", experience: "exp", version: 1 })
+        .unwrap_or_else(|e| panic!("mixed else-if emit failed: {}", e.text(&mixed_files)));
+    assert_eq!(mixed_host.tests[0].steps.len(), 3);
 }
 

@@ -2651,56 +2651,19 @@ impl<'a> Extractor<'a> {
         visited.remove(&comp_id);
     }
 
-    fn eval_has_slot_const(expr: &Expr, filled_slots: &BTreeSet<Option<String>>, depth: usize) -> Option<bool> {
-        if depth > 16 {
-            return None;
-        }
-        match &expr.kind {
-            ExprKind::Boolean(b) => Some(*b),
-            ExprKind::Call(Call::HasSlot(slot)) => Some(filled_slots.contains(slot)),
-            ExprKind::Not(inner) => Self::eval_has_slot_const(inner, filled_slots, depth.saturating_add(1)).map(|b| !b),
-            ExprKind::Binary { operator: crate::syntax::Operator::And, left, right } => match (
-                Self::eval_has_slot_const(left, filled_slots, depth.saturating_add(1)),
-                Self::eval_has_slot_const(right, filled_slots, depth.saturating_add(1)),
-            ) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            },
-            ExprKind::Binary { operator: crate::syntax::Operator::Or, left, right } => match (
-                Self::eval_has_slot_const(left, filled_slots, depth.saturating_add(1)),
-                Self::eval_has_slot_const(right, filled_slots, depth.saturating_add(1)),
-            ) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            },
-            ExprKind::Binary { operator: crate::syntax::Operator::Equal, left, right } => {
-                Some(Self::eval_has_slot_const(left, filled_slots, depth.saturating_add(1))? == Self::eval_has_slot_const(right, filled_slots, depth.saturating_add(1))?)
-            }
-            ExprKind::Binary { operator: crate::syntax::Operator::NotEqual, left, right } => {
-                Some(Self::eval_has_slot_const(left, filled_slots, depth.saturating_add(1))? != Self::eval_has_slot_const(right, filled_slots, depth.saturating_add(1))?)
-            }
-            ExprKind::If { condition, then, otherwise } => match Self::eval_has_slot_const(condition, filled_slots, depth.saturating_add(1))? {
-                true => Self::eval_has_slot_const(then, filled_slots, depth.saturating_add(1)),
-                false => Self::eval_has_slot_const(otherwise, filled_slots, depth.saturating_add(1)),
-            },
-            _ => None,
-        }
+    fn eval_has_slot_bool(expr: &Expr, filled_slots: &BTreeSet<Option<String>>, depth: usize) -> Option<bool> {
+        let lookup = |slot: &Option<String>| Some(filled_slots.contains(slot));
+        checked::eval_slot_bool(expr, &lookup, None, depth)
     }
 
-    fn eval_has_slot_arm_const(expr: &Expr, filled_slots: &BTreeSet<Option<String>>, depth: usize) -> Option<usize> {
-        if depth > 16 {
-            return None;
-        }
-        match &expr.kind {
-            ExprKind::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as usize),
-            ExprKind::If { condition, then, otherwise } => match Self::eval_has_slot_const(condition, filled_slots, depth.saturating_add(1))? {
-                true => Self::eval_has_slot_arm_const(then, filled_slots, depth.saturating_add(1)),
-                false => Self::eval_has_slot_arm_const(otherwise, filled_slots, depth.saturating_add(1)),
-            },
-            _ => None,
-        }
+    fn reachable_has_slot_arms(
+        arm: &Expr,
+        num_cases: usize,
+        filled_slots: &BTreeSet<Option<String>>,
+        depth: usize,
+    ) -> checked::SlotArms {
+        let lookup = |slot: &Option<String>| Some(filled_slots.contains(slot));
+        checked::reachable_slot_arms(arm, num_cases, &lookup, None, depth)
     }
 
     fn node_survives_slots(
@@ -2719,7 +2682,7 @@ impl<'a> Extractor<'a> {
                     || Self::slot_fill_is_active(fallback, prop_env, slot_env, depth.saturating_add(1))
             }
             ViewNode::If { condition, then, otherwise, .. } => {
-                match Self::eval_has_slot_const(condition, &prop_env.filled_slots, depth.saturating_add(1)) {
+                match Self::eval_has_slot_bool(condition, &prop_env.filled_slots, depth.saturating_add(1)) {
                     Some(true) => Self::node_survives_slots(then, prop_env, slot_env, depth.saturating_add(1)),
                     Some(false) => otherwise
                         .as_deref()
@@ -2733,11 +2696,14 @@ impl<'a> Extractor<'a> {
                 }
             }
             ViewNode::Match { arm, cases, .. } => {
-                match Self::eval_has_slot_arm_const(arm, &prop_env.filled_slots, depth.saturating_add(1)) {
-                    Some(idx) => cases
-                        .get(idx)
-                        .is_some_and(|c| Self::node_survives_slots(&c.shows, prop_env, slot_env, depth.saturating_add(1))),
-                    None => true,
+                let reachable = Self::reachable_has_slot_arms(arm, cases.len(), &prop_env.filled_slots, depth.saturating_add(1));
+                if reachable.pruned() {
+                    cases
+                        .iter()
+                        .enumerate()
+                        .any(|(i, c)| reachable.contains(i) && Self::node_survives_slots(&c.shows, prop_env, slot_env, depth.saturating_add(1)))
+                } else {
+                    true
                 }
             }
             _ => true,
@@ -2808,7 +2774,7 @@ impl<'a> Extractor<'a> {
                     otherwise,
                     ..
                 } => {
-                    if let Some(const_val) = Self::eval_has_slot_const(condition, &prop_env.filled_slots, 0) {
+                    if let Some(const_val) = Self::eval_has_slot_bool(condition, &prop_env.filled_slots, 0) {
                         if const_val {
                             self.walk_nodes(
                                 route_name,
@@ -2875,8 +2841,15 @@ impl<'a> Extractor<'a> {
                     }
                 }
                 ViewNode::Match { arm, cases, .. } => {
-                    if let Some(idx) = Self::eval_has_slot_arm_const(arm, &prop_env.filled_slots, 0) {
-                        if let Some(case) = cases.get(idx) {
+                    let reachable = Self::reachable_has_slot_arms(arm, cases.len(), &prop_env.filled_slots, 0);
+                    if let checked::SlotArms::Subset(ref set) = reachable {
+                        if set.is_empty() {
+                            continue;
+                        }
+                        if set.len() == 1
+                            && let Some(&only) = set.iter().next()
+                            && let Some(case) = cases.get(only)
+                        {
                             self.walk_nodes(
                                 route_name,
                                 use_site_path,
@@ -2890,11 +2863,14 @@ impl<'a> Extractor<'a> {
                                 for_count,
                                 visited,
                             );
+                            continue;
                         }
-                        continue;
                     }
                     let arm_fp = self.norm_expr(comp_id, prop_env, arm);
                     for (case_idx, case) in cases.iter().enumerate() {
+                        if !reachable.contains(case_idx) {
+                            continue;
+                        }
                         let mut case_guards = view_guards.clone();
                         case_guards.insert(format!("view_match({arm_fp}#{case_idx})"));
                         self.walk_nodes(
@@ -3584,7 +3560,7 @@ impl<'a> Extractor<'a> {
                     otherwise,
                     ..
                 } => {
-                    if let Some(const_val) = Self::eval_has_slot_const(condition, &prop_env.filled_slots, 0) {
+                    if let Some(const_val) = Self::eval_has_slot_bool(condition, &prop_env.filled_slots, 0) {
                         if const_val {
                             let mut then_locals = locals.clone();
                             self.walk_steps(
@@ -4807,6 +4783,28 @@ impl<'a> Extractor<'a> {
                     );
                 }
             }
+            ExprKind::If { condition, then, otherwise } => {
+                if let Some(b) = Self::eval_has_slot_bool(condition, &prop_env.filled_slots, 0) {
+                    self.collect_expr_resource_needs_inner(
+                        comp_id,
+                        prop_env,
+                        if b { then } else { otherwise },
+                        visited,
+                        out,
+                    );
+                    return;
+                }
+            }
+            ExprKind::Match { value, cases } => {
+                let lookup = |slot: &Option<String>| Some(prop_env.filled_slots.contains(slot));
+                if let Some((val, true)) = checked::eval_slot_const(value, &lookup, None, 0)
+                    && let Some(idx) = checked::match_slot_case(cases, &val, None)
+                    && let Some(case) = cases.get(idx)
+                {
+                    self.collect_expr_resource_needs_inner(comp_id, prop_env, &case.value, visited, out);
+                    return;
+                }
+            }
             _ => {}
         }
         expr.each_part(&mut |child| {
@@ -4830,6 +4828,15 @@ impl<'a> Extractor<'a> {
                 then,
                 otherwise,
             } => {
+                if let Some(b) = Self::eval_has_slot_bool(condition, &prop_env.filled_slots, 0) {
+                    self.collect_shown_resource_needs(
+                        comp_id,
+                        prop_env,
+                        if b { then } else { otherwise },
+                        out,
+                    );
+                    return;
+                }
                 self.collect_expr_resource_needs(comp_id, prop_env, condition, out);
                 self.collect_shown_resource_needs(comp_id, prop_env, then, out);
                 self.collect_shown_resource_needs(comp_id, prop_env, otherwise, out);
@@ -4909,6 +4916,18 @@ impl<'a> Extractor<'a> {
                 then,
                 otherwise,
             } => {
+                if let Some(b) = Self::eval_has_slot_bool(condition, &prop_env.filled_slots, 0) {
+                    self.collect_nav_ops(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        if b { then } else { otherwise },
+                        branch_path,
+                        acc,
+                    );
+                    return;
+                }
                 self.collect_nav_ops(
                     comp_id,
                     prop_env,
@@ -4944,6 +4963,22 @@ impl<'a> Extractor<'a> {
                 );
             }
             ExprKind::Match { value, cases } => {
+                let lookup = |slot: &Option<String>| Some(prop_env.filled_slots.contains(slot));
+                if let Some((val, true)) = checked::eval_slot_const(value, &lookup, None, 0)
+                    && let Some(idx) = checked::match_slot_case(cases, &val, None)
+                    && let Some(case) = cases.get(idx)
+                {
+                    self.collect_nav_ops(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        &case.value,
+                        branch_path,
+                        acc,
+                    );
+                    return;
+                }
                 self.collect_nav_ops(
                     comp_id,
                     prop_env,
@@ -5447,18 +5482,23 @@ impl<'a> Extractor<'a> {
                 depth.saturating_add(1),
                 visited,
             ),
-            ExprKind::Not(inner) => format!(
-                "!({})",
-                self.norm_expr_inner(
-                    comp_id,
-                    prop_env,
-                    bound_params,
-                    locals,
-                    inner,
-                    depth.saturating_add(1),
-                    visited,
+            ExprKind::Not(inner) => {
+                if let Some(b) = Self::eval_has_slot_bool(expr, &prop_env.filled_slots, 0) {
+                    return if b { "true" } else { "false" }.to_owned();
+                }
+                format!(
+                    "!({})",
+                    self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        inner,
+                        depth.saturating_add(1),
+                        visited,
+                    )
                 )
-            ),
+            }
             ExprKind::Negative(inner) => format!(
                 "-({})",
                 self.norm_expr_inner(
@@ -5500,63 +5540,111 @@ impl<'a> Extractor<'a> {
                 operator,
                 left,
                 right,
-            } => format!(
-                "({} {:?} {})",
-                self.norm_expr_inner(
-                    comp_id,
-                    prop_env,
-                    bound_params,
-                    locals,
-                    left,
-                    depth.saturating_add(1),
-                    visited,
-                ),
-                operator,
-                self.norm_expr_inner(
-                    comp_id,
-                    prop_env,
-                    bound_params,
-                    locals,
-                    right,
-                    depth.saturating_add(1),
-                    visited,
+            } => {
+                if let Some(b) = Self::eval_has_slot_bool(expr, &prop_env.filled_slots, 0) {
+                    return if b { "true" } else { "false" }.to_owned();
+                }
+                if *operator == crate::syntax::Operator::And {
+                    if Self::eval_has_slot_bool(left, &prop_env.filled_slots, 0) == Some(true) {
+                        return self.norm_expr_inner(comp_id, prop_env, bound_params, locals, right, depth.saturating_add(1), visited);
+                    }
+                    if Self::eval_has_slot_bool(right, &prop_env.filled_slots, 0) == Some(true) {
+                        return self.norm_expr_inner(comp_id, prop_env, bound_params, locals, left, depth.saturating_add(1), visited);
+                    }
+                } else if *operator == crate::syntax::Operator::Or {
+                    if Self::eval_has_slot_bool(left, &prop_env.filled_slots, 0) == Some(false) {
+                        return self.norm_expr_inner(comp_id, prop_env, bound_params, locals, right, depth.saturating_add(1), visited);
+                    }
+                    if Self::eval_has_slot_bool(right, &prop_env.filled_slots, 0) == Some(false) {
+                        return self.norm_expr_inner(comp_id, prop_env, bound_params, locals, left, depth.saturating_add(1), visited);
+                    }
+                }
+                format!(
+                    "({} {:?} {})",
+                    self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        left,
+                        depth.saturating_add(1),
+                        visited,
+                    ),
+                    operator,
+                    self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        right,
+                        depth.saturating_add(1),
+                        visited,
+                    )
                 )
-            ),
+            }
             ExprKind::If {
                 condition,
                 then,
                 otherwise,
-            } => format!(
-                "({} ? {} : {})",
-                self.norm_expr_inner(
-                    comp_id,
-                    prop_env,
-                    bound_params,
-                    locals,
-                    condition,
-                    depth.saturating_add(1),
-                    visited,
-                ),
-                self.norm_expr_inner(
-                    comp_id,
-                    prop_env,
-                    bound_params,
-                    locals,
-                    then,
-                    depth.saturating_add(1),
-                    visited,
-                ),
-                self.norm_expr_inner(
-                    comp_id,
-                    prop_env,
-                    bound_params,
-                    locals,
-                    otherwise,
-                    depth.saturating_add(1),
-                    visited,
+            } => {
+                if let Some(b) = Self::eval_has_slot_bool(condition, &prop_env.filled_slots, 0) {
+                    return self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        if b { then } else { otherwise },
+                        depth.saturating_add(1),
+                        visited,
+                    );
+                }
+                format!(
+                    "({} ? {} : {})",
+                    self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        condition,
+                        depth.saturating_add(1),
+                        visited,
+                    ),
+                    self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        then,
+                        depth.saturating_add(1),
+                        visited,
+                    ),
+                    self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        otherwise,
+                        depth.saturating_add(1),
+                        visited,
+                    )
                 )
-            ),
+            }
             ExprKind::Match { value, cases } => {
+                let lookup = |slot: &Option<String>| Some(prop_env.filled_slots.contains(slot));
+                if let Some((val, true)) = checked::eval_slot_const(value, &lookup, None, 0)
+                    && let Some(idx) = checked::match_slot_case(cases, &val, None)
+                    && let Some(case) = cases.get(idx)
+                {
+                    return self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        &case.value,
+                        depth.saturating_add(1),
+                        visited,
+                    );
+                }
                 let subj = self.norm_expr_inner(
                     comp_id,
                     prop_env,
@@ -6574,6 +6662,10 @@ impl<'a> Extractor<'a> {
                 self.hash_expr(comp_id, prop_env, bound_params, locals, inner, visited, hash);
             }
             ExprKind::Not(inner) => {
+                if let Some(b) = Self::eval_has_slot_bool(expr, &prop_env.filled_slots, 0) {
+                    mix(hash, if b { b"BOOL:1" } else { b"BOOL:0" });
+                    return;
+                }
                 mix(hash, b"NOT:");
                 self.hash_expr(comp_id, prop_env, bound_params, locals, inner, visited, hash);
             }
@@ -6602,6 +6694,29 @@ impl<'a> Extractor<'a> {
                 left,
                 right,
             } => {
+                if let Some(b) = Self::eval_has_slot_bool(expr, &prop_env.filled_slots, 0) {
+                    mix(hash, if b { b"BOOL:1" } else { b"BOOL:0" });
+                    return;
+                }
+                if *operator == crate::syntax::Operator::And {
+                    if Self::eval_has_slot_bool(left, &prop_env.filled_slots, 0) == Some(true) {
+                        self.hash_expr(comp_id, prop_env, bound_params, locals, right, visited, hash);
+                        return;
+                    }
+                    if Self::eval_has_slot_bool(right, &prop_env.filled_slots, 0) == Some(true) {
+                        self.hash_expr(comp_id, prop_env, bound_params, locals, left, visited, hash);
+                        return;
+                    }
+                } else if *operator == crate::syntax::Operator::Or {
+                    if Self::eval_has_slot_bool(left, &prop_env.filled_slots, 0) == Some(false) {
+                        self.hash_expr(comp_id, prop_env, bound_params, locals, right, visited, hash);
+                        return;
+                    }
+                    if Self::eval_has_slot_bool(right, &prop_env.filled_slots, 0) == Some(false) {
+                        self.hash_expr(comp_id, prop_env, bound_params, locals, left, visited, hash);
+                        return;
+                    }
+                }
                 mix_str(hash, b"BIN:", &format!("{operator:?}"));
                 self.hash_expr(comp_id, prop_env, bound_params, locals, left, visited, hash);
                 mix(hash, b"|");
@@ -6612,6 +6727,18 @@ impl<'a> Extractor<'a> {
                 then,
                 otherwise,
             } => {
+                if let Some(b) = Self::eval_has_slot_bool(condition, &prop_env.filled_slots, 0) {
+                    self.hash_expr(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        if b { then } else { otherwise },
+                        visited,
+                        hash,
+                    );
+                    return;
+                }
                 mix(hash, b"IF:");
                 self.hash_expr(comp_id, prop_env, bound_params, locals, condition, visited, hash);
                 mix(hash, b"?");
@@ -6620,6 +6747,14 @@ impl<'a> Extractor<'a> {
                 self.hash_expr(comp_id, prop_env, bound_params, locals, otherwise, visited, hash);
             }
             ExprKind::Match { value, cases } => {
+                let lookup = |slot: &Option<String>| Some(prop_env.filled_slots.contains(slot));
+                if let Some((val, true)) = checked::eval_slot_const(value, &lookup, None, 0)
+                    && let Some(idx) = checked::match_slot_case(cases, &val, None)
+                    && let Some(case) = cases.get(idx)
+                {
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, &case.value, visited, hash);
+                    return;
+                }
                 mix(hash, b"MATCH:");
                 self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
                 for case in cases {
