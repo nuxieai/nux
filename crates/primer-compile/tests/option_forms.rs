@@ -4497,3 +4497,174 @@ component App
         "computed spread base in export operation must refuse cleanly: {r:#?}"
     );
 }
+
+#[test]
+fn wave_a1_review_regressions_budgets_headers_spreads_reserved_and_neg_literals() {
+    use primer_plan::operations::{OperationExpr, OperationStep};
+
+    // 1. Long string literal subject in open-value match hoists once instead of cloning per OR arm,
+    //    and an oversized OR expansion is cleanly refused by the IR byte/node budget.
+    let long_subj = "x".repeat(64);
+    let hoisted_long_src = format!(
+        r#"shape Out
+  tag: string
+export operation check_long(): Out
+  let e = match "{long_subj}" {{ case "a", "b", "c" => "hit", case _ => "miss" }}
+  match "{long_subj}"
+    case "a", "b", "c"
+      Out(tag=e)
+    case _
+      Out(tag="fallback")
+component App
+"#
+    );
+    let checked = check(&[("main.pr", hoisted_long_src.as_str())], "main")
+        .unwrap_or_else(|r| panic!("long string subject open-value match failed:\n{r:#?}"));
+    let op = checked.compiled_operations.programs.first().expect("check_long op");
+    let hoisted_count = op
+        .steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s,
+                OperationStep::Let { bind, value: OperationExpr::String(v) }
+                    if bind.starts_with("op_match_") && v == &long_subj
+            )
+        })
+        .count();
+    assert_eq!(
+        hoisted_count, 2,
+        "expected both expr and step long-string matches to hoist `op_match_*` once: {:?}",
+        op.steps
+    );
+
+    // Oversized OR-pattern expansion in an operation step exceeds MAX_OPERATION_IR_BYTES cleanly.
+    let mut big_arms = String::new();
+    for i in 0..40 {
+        let lit = format!("{}_{}", "p".repeat(120), i);
+        big_arms.push_str(&format!("    case \"{lit}_a\", \"{lit}_b\", \"{lit}_c\", \"{lit}_d\"\n      Out(tag=\"ok\")\n"));
+    }
+    let huge_open_match = format!(
+        "shape Out\n  tag: string\nexport operation huge(code: string): Out\n  match code\n{big_arms}    case _\n      Out(tag=\"other\")\ncomponent App\n"
+    );
+    let r = support::refused(&[("main.pr", huge_open_match.as_str())], "main");
+    assert!(
+        r.iter().any(|e| e.id == "operation.body"),
+        "oversized open-value match in export operation must hit budget cleanly: {r:#?}"
+    );
+
+    // 2. Malformed case headers in exported operation matches (`"a" -> ...`, `_ -> ...`, `case "a": ...`)
+    //    must be refused with `match.case_form` on both open values and enums.
+    for (what, body) in [
+        ("bare arrow on open string", "match s\n    \"a\" -> Out(ok=true)\n    _ -> Out(ok=false)"),
+        ("colon header on open string", "match s\n    case \"a\": Out(ok=true)\n    case _ => Out(ok=false)"),
+        ("missing case on wildcard", "match s\n    case \"a\" => Out(ok=true)\n    _ => Out(ok=false)"),
+    ] {
+        let src = format!(
+            "shape Out\n  ok: boolean\nexport operation bad_hdr(s: string): Out\n  {body}\ncomponent App\n"
+        );
+        let r = support::refused(&[("main.pr", src.as_str())], "main");
+        assert!(
+            r.iter().any(|e| e.id == "match.case_form"),
+            "{what}: expected match.case_form, got: {r:#?}"
+        );
+    }
+    let bad_enum_hdr = r#"type Tier = enum<"free", "pro">
+shape Out
+  ok: boolean
+export operation bad_enum(t: Tier): Out
+  match t
+    "free" -> Out(ok=false)
+    "pro" -> Out(ok=true)
+component App
+"#;
+    let r = support::refused(&[("main.pr", bad_enum_hdr)], "main");
+    assert!(
+        r.iter().any(|e| e.id == "match.case_form"),
+        "malformed enum header in export operation must refuse with match.case_form: {r:#?}"
+    );
+
+    // 3. Spread arguments in non-shape call paths (action props and `stack(..nav)`).
+    let spread_action_prop = r#"routes nav
+  home "/"
+
+component App
+  state n = 0
+  action set(v: number)
+    n = v
+  view
+    for e in stack(nav) key=e.id
+      Screen(go=set(..42))
+
+component Screen
+  props
+    go: action
+  view
+    button press=go
+      text "Go"
+"#;
+    let r = support::refused(&[("main.pr", spread_action_prop)], "main");
+    assert!(
+        r.iter().any(|e| e.id == "call.arguments"),
+        "spread in action prop call `set(..42)` must refuse with call.arguments: {r:#?}"
+    );
+
+    let spread_stack = r#"routes nav
+  home "/"
+
+component App
+  view
+    for e in stack(..nav) key=e.id
+      text "Home"
+"#;
+    let r = support::refused(&[("main.pr", spread_stack)], "main");
+    assert!(
+        r.iter().any(|e| e.id == "call.arguments"),
+        "spread in `stack(..nav)` must refuse with call.arguments: {r:#?}"
+    );
+
+    // 4. Reserved words as collection lambda parameters must be refused with `name.reserved`.
+    for (what, expr) in [
+        ("count with true param", "count([false], true => true)"),
+        ("any with none param", "any([1], none => true)"),
+        ("filter with true param", "length(filter([false], true => true))"),
+        ("map with false param", "length(map([1], false => 2))"),
+    ] {
+        let src = format!("component App\n  derive d = {expr}\n");
+        let r = support::refused(&[("main.pr", src.as_str())], "main");
+        assert!(
+            r.iter().any(|e| e.id == "name.reserved"),
+            "{what}: expected name.reserved, got: {r:#?}"
+        );
+    }
+
+    // 5. Negative numeric literals are trivial in `export operation` lazy expressions,
+    //    while computed negations (`-d`, `-(10 / d)`) remain computed and refused in lazy positions.
+    let neg_literal_ok = r#"shape Out
+  has_neg: boolean
+  rem_len: number
+  matched: boolean
+export operation neg_lit(flag: boolean, xs: number[]): Out
+  let has_neg = flag and contains(xs, -1)
+  let trimmed = flag ? remove(xs, -1) : xs
+  let matched = flag and (match -1 { case -1 => true, case _ => false })
+  Out(has_neg=has_neg, rem_len=length(trimmed), matched=matched)
+component App
+"#;
+    check(&[("main.pr", neg_literal_ok)], "main")
+        .unwrap_or_else(|r| panic!("negative numeric literal in lazy operation expr must compile:\n{r:#?}"));
+
+    for (what, expr) in [
+        ("computed -d in lazy contains", "flag and contains(xs, -d)"),
+        ("computed -(10 / d) in lazy remove", "length(flag ? remove(xs, -(10 / d)) : xs) > 0"),
+    ] {
+        let src = format!(
+            "shape Out\n  ok: boolean\nexport operation neg_computed(flag: boolean, xs: number[], d: number): Out\n  let ok = {expr}\n  Out(ok=ok)\ncomponent App\n"
+        );
+        let r = support::refused(&[("main.pr", src.as_str())], "main");
+        assert!(
+            r.iter().any(|e| e.id == "operation.body"),
+            "{what}: expected operation.body refusal for computed negation, got: {r:#?}"
+        );
+    }
+}

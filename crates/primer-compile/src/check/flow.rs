@@ -2674,6 +2674,9 @@ impl<'a> Checker<'a> {
         };
         let span = value.span;
         let (name, arguments) = called(value).unwrap_or(("", &[]));
+        if self.refuse_spread_arguments(cx.file(), arguments, &format!("`{name}`")) {
+            return None;
+        }
         let (props, offer, whose) = match filler {
             Filler::Row { .. } => (false, Offer::Fill, "the root"),
             Filler::Use { parent, .. } => (true, Offer::Use(parent), "this component"),

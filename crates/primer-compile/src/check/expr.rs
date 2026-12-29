@@ -2562,6 +2562,7 @@ impl<'a> Checker<'a> {
                     let message = format!("`{name}` takes a lambda second, such as `x => …`");
                     return self.refused_with(cx, fn_arg.span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
                 };
+                self.not_reserved(cx.file(), receives, super::Declares::Value);
                 let item_id = self.matched.len();
                 self.matched.push(None);
                 let matched = super::scope::Matched {
@@ -2754,6 +2755,7 @@ impl<'a> Checker<'a> {
                     let message = format!("`{name}` takes a lambda second, such as `x => …`");
                     return self.refused_with(cx, fn_arg.span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
                 };
+                self.not_reserved(cx.file(), receives, super::Declares::Value);
                 let item_id = self.matched.len();
                 self.matched.push(None);
                 let matched = super::scope::Matched {

@@ -3799,9 +3799,9 @@ pub(super) fn parse_spring(word: &str) -> Result<SpringSpec, String> {
 fn curve_call_text(name: &syn::Name, arguments: &[syn::Argument]) -> String {
     let numbers: Option<Vec<String>> = arguments
         .iter() // unmetered: a call's few arguments, which the reader bounds
-        .map(|argument| match (&argument.name, &argument.value.kind) {
-            (None, syn::ExprKind::Number(number)) => Some(spelled(*number)),
-            (None, syn::ExprKind::Negative(inner)) => match inner.kind {
+        .map(|argument| match (&argument.name, argument.spread, &argument.value.kind) {
+            (None, None, syn::ExprKind::Number(number)) => Some(spelled(*number)),
+            (None, None, syn::ExprKind::Negative(inner)) => match inner.kind {
                 syn::ExprKind::Number(number) => Some(format!("-{}", spelled(number))),
                 _ => None,
             },

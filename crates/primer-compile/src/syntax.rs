@@ -923,7 +923,14 @@ pub struct FontFace {
 pub fn light_dark(expr: &Expr) -> Option<(&Expr, &Expr)> {
     match &expr.kind {
         ExprKind::Call { name, arguments } if name.text == crate::words::LIGHT_DARK => match arguments.as_slice() {
-            [light, dark] if light.name.is_none() && dark.name.is_none() => Some((&light.value, &dark.value)),
+            [light, dark]
+                if light.name.is_none()
+                    && light.spread.is_none()
+                    && dark.name.is_none()
+                    && dark.spread.is_none() =>
+            {
+                Some((&light.value, &dark.value))
+            }
             _ => None,
         },
         _ => None,
@@ -1193,6 +1200,12 @@ pub enum OperationStep {
 pub struct OperationCase {
     pub span: Span,
     pub at: Span,
+    /// Whether the arm started with `case`.
+    pub word: bool,
+    /// How the pattern was joined to its body (`=>`, `->`, `:`, or none).
+    pub mark: CaseMark,
+    /// Whether the arm body was written on the same line as the header.
+    pub one_line: bool,
     pub pattern: Pattern,
     pub steps: Vec<OperationStep>,
     pub comments: Vec<Comment>,

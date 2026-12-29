@@ -9717,6 +9717,9 @@ impl<'a> Checker<'a> {
         let file = self.site_file(Site::Component(component));
         let span = value.span;
         let (name, arguments) = called(value).unwrap_or(("", &[]));
+        if self.refuse_spread_arguments(file, arguments, &format!("`{name}`")) {
+            return None;
+        }
         let payload_len = payload_tys.len();
         match self.runnable(&cx, value, true, true, super::flow::Offer::Press(component))? {
             Runnable::Request(_) => None,

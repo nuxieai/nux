@@ -197,6 +197,92 @@ impl<'c, 'a> LowerState<'c, 'a> {
         })
     }
 
+    /// Builds a budgeted condition expression for one open-value `match` arm in an
+    /// `export operation`, charging the IR node and byte budget *before* cloning
+    /// `subj` for each OR-pattern alternative. Returns `None` if budget exceeded,
+    /// `Some(None)` for the catch-all `case _` arm, or `Some(Some(cond))`.
+    fn build_open_cond(
+        &mut self,
+        span: Span,
+        subj: &OperationExpr,
+        key: &OpenCaseKey,
+    ) -> Option<Option<OperationExpr>> {
+        let root_ctx = LowerCtx::root();
+        match key {
+            OpenCaseKey::Else => Some(None),
+            OpenCaseKey::Text(vals) => match vals.as_slice() {
+                [] => Some(Some(OperationExpr::Bool(false))),
+                [only] => {
+                    let left = self.clone_subst_bounded(span, subj, 0, &root_ctx)?;
+                    if !self.charge_expr_budget(span, 3, only.len().saturating_add(48)) {
+                        return None;
+                    }
+                    Some(Some(OperationExpr::Binary {
+                        op: OperationBinOp::Eq,
+                        left: Box::new(left),
+                        right: Box::new(OperationExpr::String(only.clone())),
+                    }))
+                }
+                many => {
+                    let mut args = Vec::new();
+                    for v in self.checker.meter.each(many) {
+                        let left = self.clone_subst_bounded(span, subj, 0, &root_ctx)?;
+                        if !self.charge_expr_budget(span, 3, v.len().saturating_add(48)) {
+                            return None;
+                        }
+                        args.push(OperationExpr::Binary {
+                            op: OperationBinOp::Eq,
+                            left: Box::new(left),
+                            right: Box::new(OperationExpr::String(v.clone())),
+                        });
+                    }
+                    if !self.charge_expr_budget(span, 1, 16) {
+                        return None;
+                    }
+                    Some(Some(OperationExpr::Logic {
+                        op: OperationLogicOp::Or,
+                        args,
+                    }))
+                }
+            },
+            OpenCaseKey::Number(vals) => match vals.as_slice() {
+                [] => Some(Some(OperationExpr::Bool(false))),
+                [only] => {
+                    let left = self.clone_subst_bounded(span, subj, 0, &root_ctx)?;
+                    if !self.charge_expr_budget(span, 3, 48) {
+                        return None;
+                    }
+                    Some(Some(OperationExpr::Binary {
+                        op: OperationBinOp::Eq,
+                        left: Box::new(left),
+                        right: Box::new(OperationExpr::Number(*only)),
+                    }))
+                }
+                many => {
+                    let mut args = Vec::new();
+                    for &v in self.checker.meter.each(many) {
+                        let left = self.clone_subst_bounded(span, subj, 0, &root_ctx)?;
+                        if !self.charge_expr_budget(span, 3, 48) {
+                            return None;
+                        }
+                        args.push(OperationExpr::Binary {
+                            op: OperationBinOp::Eq,
+                            left: Box::new(left),
+                            right: Box::new(OperationExpr::Number(v)),
+                        });
+                    }
+                    if !self.charge_expr_budget(span, 1, 16) {
+                        return None;
+                    }
+                    Some(Some(OperationExpr::Logic {
+                        op: OperationLogicOp::Or,
+                        args,
+                    }))
+                }
+            },
+        }
+    }
+
     fn charge_expr_budget(&mut self, span: Span, count: usize, bytes: usize) -> bool {
         let meter_units = count.max(1).saturating_add(bytes / 64);
         if !self.checker.meter.charge(meter_units) {
@@ -852,7 +938,20 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     else {
                         return;
                     };
-                    let subj_ref = if is_trivial_match_subject(&subj_expr) {
+                    let total_lits: usize = self
+                        .checker
+                        .meter
+                        .each(cases)
+                        .map(|(k, _)| match k {
+                            OpenCaseKey::Else => 0,
+                            OpenCaseKey::Text(vs) => vs.len(),
+                            OpenCaseKey::Number(vs) => vs.len(),
+                        })
+                        .sum();
+                    let should_hoist = !is_trivial_match_subject(&subj_expr)
+                        || (total_lits > 1
+                            && matches!(&subj_expr, OperationExpr::String(s) if s.len() > 32));
+                    let subj_ref = if !should_hoist {
                         subj_expr
                     } else {
                         let Some(hoisted) =
@@ -866,57 +965,11 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     for (key, branch_steps) in self.checker.meter.each(cases) {
                         let mut lowered_branch = Vec::new();
                         self.lower_steps(branch_steps, &mut lowered_branch);
+                        if self.failed {
+                            return;
+                        }
                         lowered_cases.push((key, lowered_branch));
                     }
-                    let open_cond = |meter: &super::meter::Meter, subj: &OperationExpr, key: &OpenCaseKey| -> Option<OperationExpr> {
-                        match key {
-                            OpenCaseKey::Else => None,
-                            OpenCaseKey::Text(vals) => match vals.as_slice() {
-                                [] => Some(OperationExpr::Bool(false)),
-                                [only] => Some(OperationExpr::Binary {
-                                    op: OperationBinOp::Eq,
-                                    left: Box::new(subj.clone()),
-                                    right: Box::new(OperationExpr::String(only.clone())),
-                                }),
-                                many => {
-                                    let args = meter
-                                        .each(many)
-                                        .map(|v| OperationExpr::Binary {
-                                            op: OperationBinOp::Eq,
-                                            left: Box::new(subj.clone()),
-                                            right: Box::new(OperationExpr::String(v.clone())),
-                                        })
-                                        .collect();
-                                    Some(OperationExpr::Logic {
-                                        op: OperationLogicOp::Or,
-                                        args,
-                                    })
-                                }
-                            },
-                            OpenCaseKey::Number(vals) => match vals.as_slice() {
-                                [] => Some(OperationExpr::Bool(false)),
-                                [only] => Some(OperationExpr::Binary {
-                                    op: OperationBinOp::Eq,
-                                    left: Box::new(subj.clone()),
-                                    right: Box::new(OperationExpr::Number(*only)),
-                                }),
-                                many => {
-                                    let args = meter
-                                        .each(many)
-                                        .map(|&v| OperationExpr::Binary {
-                                            op: OperationBinOp::Eq,
-                                            left: Box::new(subj.clone()),
-                                            right: Box::new(OperationExpr::Number(v)),
-                                        })
-                                        .collect();
-                                    Some(OperationExpr::Logic {
-                                        op: OperationLogicOp::Or,
-                                        args,
-                                    })
-                                }
-                            },
-                        }
-                    };
                     let all_non_final_return = lowered_cases.len() > 1
                         && self
                             .checker
@@ -934,22 +987,27 @@ impl<'c, 'a> LowerState<'c, 'a> {
                                 for step in self.checker.meter.each(branch) {
                                     out_steps.push(step);
                                 }
-                            } else if let Some(cond) = open_cond(&self.checker.meter, &subj_ref, key) {
-                                self.steps_emitted = self.steps_emitted.saturating_add(1);
-                                if self.steps_emitted > MAX_OPERATION_STEPS {
-                                    self.fail(
-                                        subject.span,
-                                        format!(
-                                            "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
-                                        ),
-                                    );
+                            } else {
+                                let Some(cond_opt) = self.build_open_cond(subject.span, &subj_ref, key) else {
                                     return;
+                                };
+                                if let Some(cond) = cond_opt {
+                                    self.steps_emitted = self.steps_emitted.saturating_add(1);
+                                    if self.steps_emitted > MAX_OPERATION_STEPS {
+                                        self.fail(
+                                            subject.span,
+                                            format!(
+                                                "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
+                                            ),
+                                        );
+                                        return;
+                                    }
+                                    out_steps.push(OperationStep::If {
+                                        cond,
+                                        then_steps: branch,
+                                        else_steps: None,
+                                    });
                                 }
-                                out_steps.push(OperationStep::If {
-                                    cond,
-                                    then_steps: branch,
-                                    else_steps: None,
-                                });
                             }
                         }
                     } else {
@@ -957,7 +1015,10 @@ impl<'c, 'a> LowerState<'c, 'a> {
                         for (key, branch) in
                             self.checker.meter.each(lowered_cases.into_iter().rev())
                         {
-                            match open_cond(&self.checker.meter, &subj_ref, key) {
+                            let Some(cond_opt) = self.build_open_cond(subject.span, &subj_ref, key) else {
+                                return;
+                            };
+                            match cond_opt {
                                 None => {
                                     built_else = Some(branch);
                                 }
@@ -1193,7 +1254,15 @@ impl<'c, 'a> LowerState<'c, 'a> {
                 Some(OperationExpr::Not(Box::new(arg)))
             }
             ExprKind::Negative(inner) => {
+                if let ExprKind::Number(n) = inner.kind {
+                    let negated = if -n == 0.0 { 0.0 } else { -n };
+                    return Some(OperationExpr::Number(negated));
+                }
                 let right = self.lower_expr(inner, &next_ctx, hoist)?;
+                if let OperationExpr::Number(n) = right {
+                    let negated = if -n == 0.0 { 0.0 } else { -n };
+                    return Some(OperationExpr::Number(negated));
+                }
                 if !self.charge_expr_budget(expr.span, 1, 16) {
                     return None;
                 }
@@ -1320,7 +1389,20 @@ impl<'c, 'a> LowerState<'c, 'a> {
             ExprKind::Match { value, cases } => {
                 let mut subj = self.lower_expr(value, &next_ctx, hoist.as_deref_mut())?;
                 let is_open = matches!(value.ty, Ty::Text | Ty::Number);
-                if !is_trivial_match_subject(&subj) {
+                let total_lits: usize = self
+                    .checker
+                    .meter
+                    .each(cases)
+                    .map(|c| match &c.pattern {
+                        out::Pattern::Text(vs) => vs.len(),
+                        out::Pattern::Number(vs) => vs.len(),
+                        out::Pattern::Enum { values, .. } => values.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                let large_str_subj =
+                    total_lits > 1 && matches!(&subj, OperationExpr::String(s) if s.len() > 32);
+                if !is_trivial_match_subject(&subj) || (large_str_subj && hoist.is_some()) {
                     if let Some(steps) = hoist.as_deref_mut() {
                         subj = self.hoist_let(value.span, "op_match", subj, steps)?;
                     } else if is_open {
@@ -3246,6 +3328,24 @@ impl<'a> Checker<'a> {
                             let mut all_return = true;
                             let mut refused_case = false;
                             for case in self.meter.each(cases) {
+                                let header_ok = case.word
+                                    && ((case.one_line && case.mark == syn::CaseMark::Lambda)
+                                        || (!case.one_line && case.mark == syn::CaseMark::None));
+                                if !header_ok {
+                                    refused_case = true;
+                                    let expected_form = if case.one_line {
+                                        format!("`{} … {}`", words::CASE, words::LAMBDA)
+                                    } else {
+                                        format!("`{} …`", words::CASE)
+                                    };
+                                    self.refuse(
+                                        cx.file(),
+                                        case.at,
+                                        ids::MATCH_CASE_FORM,
+                                        format!("a case of a `{}` on an enum must be written {expected_form}", words::MATCH),
+                                        Remedy::of_form(format!("Write each case starting with `{}` (with `{}` for one-line arms).", words::CASE, words::LAMBDA)),
+                                    );
+                                }
                                 let single = [(case.at, case.pattern.clone())];
                                 let items: &[(Span, syn::Pattern)] = match &case.pattern {
                                     syn::Pattern::Or(items) => items.as_slice(),
@@ -3367,6 +3467,25 @@ impl<'a> Checker<'a> {
                             let mut has_trailing_wildcard = false;
                             let count = cases.len();
                             for (case_idx, case) in self.meter.each(cases.iter().enumerate()) {
+                                let header_ok = case.word
+                                    && ((case.one_line && case.mark == syn::CaseMark::Lambda)
+                                        || (!case.one_line && case.mark == syn::CaseMark::None));
+                                if !header_ok {
+                                    refused_case = true;
+                                    let shown = self.show(&subj.ty);
+                                    let expected_form = if case.one_line {
+                                        format!("`{} … {}`", words::CASE, words::LAMBDA)
+                                    } else {
+                                        format!("`{} …`", words::CASE)
+                                    };
+                                    self.refuse(
+                                        cx.file(),
+                                        case.at,
+                                        ids::MATCH_CASE_FORM,
+                                        format!("a case of a `{}` on `{shown}` must be written {expected_form}", words::MATCH),
+                                        Remedy::of_form(format!("Write each case starting with `{}` (with `{}` for one-line arms).", words::CASE, words::LAMBDA)),
+                                    );
+                                }
                                 let is_last = case_idx.saturating_add(1) == count;
                                 let is_standalone_wildcard = matches!(&case.pattern, syn::Pattern::Name(name) if name == "_");
                                 if is_standalone_wildcard {
