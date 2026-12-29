@@ -5189,6 +5189,210 @@ test "search cats then dogs with chained derive banner"
     assert_repro_passes_against(&chained_derive_fixed, &chained_stale.repro_test);
 }
 
+/// Regression tests for Codex Review Round 4 findings:
+/// 1. Promoting a queued call (`mutation ... queue`) after an earlier call
+///    settles preserves the originating enqueue action's argument dependencies
+///    so stale-write exploration still fires on the promoted call.
+/// 2. Moving focus (`focus "query"` -> `focus "notes"`) resolves the previous
+///    control's `blur=` handler so blur-dispatched mutations retain their
+///    argument dependencies.
+#[test]
+fn round4_review_regressions_queued_promotion_and_focus_blur_dispatch() {
+    // 1. `queue` mutation promotes second search after first settles; editing
+    //    `query` while the promoted second call is pending must still detect
+    //    both late-success and late-offline stale writes.
+    let queued_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "cats"
+  state result = ""
+  state notice = ""
+  mutation lookup: SearchResult queue then got_result else got_failed
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action update_query(next: string)
+    query = next
+
+  action run_search
+    notice = ""
+    send lookup = search_api(q=query)
+
+  action got_result(r: SearchResult)
+    result = r.title
+
+  action got_failed(err: Failure)
+    notice = "Offline"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, result=result, notice=notice, update=update_query, go=run_search)
+
+component Home
+  props
+    query: string
+    result: string
+    notice: string
+    update: action(string)
+    go: action
+  view
+    column
+      input id="query" label="Search" value=query change=update
+      button id="go" press=go
+        text "Search"
+      if notice != ""
+        text notice id="notice"
+      text result id="result"
+"#;
+    let queued_test = r#"
+test "queued searches promote second call"
+  event opened
+  tap "go"
+  type "query" "dogs"
+  tap "go"
+  search_api answers title="Cat Facts"
+  search_api answers title="Dog Facts"
+  type "query" "birds"
+  expect state query == "birds"
+"#;
+    let files1 = [("main.pr", queued_pr), ("main.test.pr", queued_test)];
+    let built1 = compile_and_assert_passing(&files1);
+    let report1 = explore_folder(&built1, &files1, ROOT, None, ExploreOptions::default());
+    let promoted_success = report1
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("type \"query\" \"birds\"")
+                && f.repro_test.contains("search_api answers title=\"Dog Facts\"")
+        })
+        .expect("expected late-success stale write on promoted queued call");
+    assert_repro_replays_and_fails_on_expect(queued_pr, &promoted_success.repro_test);
+    let promoted_offline = report1
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("type \"query\" \"birds\"")
+                && f.repro_test.contains("search_api fails \"offline\"")
+        })
+        .expect("expected late-offline stale write on promoted queued call");
+    assert_repro_replays_and_fails_on_expect(queued_pr, &promoted_offline.repro_test);
+
+    // 2. Focus change (`focus "query"` -> `focus "notes"`) triggers `blur=run_search`
+    //    on `"query"`, preserving `query` as the pending call's argument dependency.
+    let focus_blur_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "cats"
+  state notes = ""
+  state result = ""
+  state notice = ""
+  mutation lookup: SearchResult then got_result else got_failed
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action update_query(next: string)
+    query = next
+
+  action update_notes(next: string)
+    notes = next
+
+  action run_search
+    notice = ""
+    send lookup = search_api(q=query)
+
+  action got_result(r: SearchResult)
+    result = r.title
+
+  action got_failed(err: Failure)
+    notice = "Offline"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, notes=notes, result=result, notice=notice, update_query=update_query, update_notes=update_notes, run_search=run_search)
+
+component Home
+  props
+    query: string
+    notes: string
+    result: string
+    notice: string
+    update_query: action(string)
+    update_notes: action(string)
+    run_search: action
+  view
+    column
+      input id="query" label="Search" value=query change=update_query blur=run_search
+      input id="notes" label="Notes" value=notes change=update_notes
+      if notice != ""
+        text notice id="notice"
+      text result id="result"
+"#;
+    let focus_blur_test = r#"
+test "focus move triggers blur search"
+  event opened
+  focus "query"
+  type "query" "cats"
+  focus "notes"
+  search_api answers title="Cat Facts"
+  type "query" "dogs"
+  expect state query == "dogs"
+"#;
+    let files2 = [("main.pr", focus_blur_pr), ("main.test.pr", focus_blur_test)];
+    let built2 = compile_and_assert_passing(&files2);
+    let report2 = explore_folder(&built2, &files2, ROOT, None, ExploreOptions::default());
+    let blur_success = report2
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("type \"query\" \"dogs\"")
+                && f.repro_test.contains("search_api answers title=\"Cat Facts\"")
+        })
+        .expect("expected late-success stale write for focus-triggered blur search");
+    assert_repro_replays_and_fails_on_expect(focus_blur_pr, &blur_success.repro_test);
+    let blur_offline = report2
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("type \"query\" \"dogs\"")
+                && f.repro_test.contains("search_api fails \"offline\"")
+        })
+        .expect("expected late-offline stale write for focus-triggered blur search");
+    assert_repro_replays_and_fails_on_expect(focus_blur_pr, &blur_offline.repro_test);
+}
+
+
 
 
 
