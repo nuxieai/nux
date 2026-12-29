@@ -1509,19 +1509,6 @@ fn patch_element_with_override(
     }
 }
 
-fn fill_unset_shown(meter: &Meter, own: &Shown, fallback: &Shown) -> Shown {
-    meter.charge(1);
-    match own {
-        Shown::Unset => fallback.clone(),
-        Shown::Chosen { condition, then, otherwise } => Shown::Chosen {
-            condition: condition.clone(),
-            then: Box::new(fill_unset_shown(meter, then, fallback)),
-            otherwise: Box::new(fill_unset_shown(meter, otherwise, fallback)),
-        },
-        _ => own.clone(),
-    }
-}
-
 fn patch_paragraph_runs_with_override(
     meter: &Meter,
     nodes: &mut [ViewNode],
@@ -1538,7 +1525,7 @@ fn patch_paragraph_runs_with_override(
                             return;
                         }
                         let mut merged = own_raw;
-                        merged.value = fill_unset_shown(meter, &merged.value, &attr.value);
+                        merged.value = crate::check::fill_unset_shown(meter, &merged.value, &attr.value);
                         if is_face_from {
                             meter.charge(run_el.face_from.len());
                             run_el.face_from.retain(|a| a.name.text != name); // unmetered: charged above

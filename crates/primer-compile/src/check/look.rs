@@ -3632,6 +3632,22 @@ pub(super) fn holds_unset(meter: &super::meter::Meter, shown: &Shown) -> bool {
     }
 }
 
+/// Replaces every [`Shown::Unset`] branch of `own` with `fallback`, leaving
+/// authored branches untouched. Shared by `check/overrides.rs` and `emit/slots.rs`
+/// for partial run-class inheritance.
+pub(crate) fn fill_unset_shown(meter: &super::meter::Meter, own: &Shown, fallback: &Shown) -> Shown {
+    meter.charge(1);
+    match own {
+        Shown::Unset => fallback.clone(),
+        Shown::Chosen { condition, then, otherwise } => Shown::Chosen {
+            condition: condition.clone(),
+            then: Box::new(fill_unset_shown(meter, then, fallback)),
+            otherwise: Box::new(fill_unset_shown(meter, otherwise, fallback)),
+        },
+        _ => own.clone(),
+    }
+}
+
 /// Expands the six shorthands collapsed by [`resolve_borders_and_shorthands`]
 /// (`border-width`, `border-color`, `border-style`, `border-radius`, `gap`,
 /// `overflow`) back into their longhands so instance overrides merge cleanly
