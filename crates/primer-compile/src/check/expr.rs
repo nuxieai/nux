@@ -3632,11 +3632,8 @@ impl<'a> Checker<'a> {
                 placeless
             }),
             syn::ExprKind::Binary { operator, left, right } => match operator {
-                Operator::Otherwise => {
-                    (self.placeless(cx, left, hidden) && self.placeless(cx, right, hidden))
-                        || (matches!(right.kind, syn::ExprKind::Name(_)) && self.placeless(cx, right, hidden))
-                }
-                Operator::Add
+                Operator::Otherwise
+                | Operator::Add
                 | Operator::Subtract
                 | Operator::Multiply
                 | Operator::Divide
@@ -3772,9 +3769,22 @@ impl<'a> Checker<'a> {
         // Each rank in turn ([`Self::rank`]), handed what those typed
         // before it give.
         for rank in 0..3u8 { // unmetered: three ranks, each value typed once among them
-            let given = if rank == 0 { None } else { self.agreed_so_far(&out) };
+            let (given, strict) = if rank == 0 {
+                (None, false)
+            } else {
+                let raw = self.agreed_so_far(&out);
+                let strict = matches!(raw, Some(Ty::Optional(_)));
+                (raw.map(optional), strict)
+            };
+            let hint = given.as_ref().map(|ty| {
+                if strict {
+                    Want::StrictHint(ty)
+                } else {
+                    Want::Hint(ty)
+                }
+            });
             for (index, _) in self.meter.each(ranks.iter().enumerate()).filter(|(_, at)| **at == rank) {
-                let expr = typed(self, cx, index, given.as_ref().map(Want::StrictHint));
+                let expr = typed(self, cx, index, hint);
                 if let Some(slot) = out.get_mut(index) {
                     *slot = Some(expr);
                 }
@@ -3783,7 +3793,8 @@ impl<'a> Checker<'a> {
         self.meter.each(out).flatten().collect()
     }
 
-    /// What the values typed so far give together, as it may be `none`.
+    /// What the values typed so far give together (before widening with
+    /// `optional` for `none`).
     fn agreed_so_far(&mut self, out: &[Option<Expr>]) -> Option<Ty> {
         let mut given: Option<Ty> = None;
         for expr in self.meter.each(out.iter().flatten()) {
@@ -3792,7 +3803,7 @@ impl<'a> Checker<'a> {
                 Some(so_far) => self.join_value(&so_far, &expr.ty).unwrap_or(so_far),
             });
         }
-        given.map(optional)
+        given
     }
 
     /// The one type values that must agree give: all of them joined, in
