@@ -3674,8 +3674,9 @@ component App
     assert_eq!(agree_refused[0].id, "value.unquoted");
     assert_eq!(agree_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
 
-    // Coalescing subject (`pro ?? plan`) and strict-comparison coalescing fallback (`plan == (plan ?? pro)`)
-    // both preserve machine-applicable `some("pro")` edits.
+    // Coalescing subject (`pro ?? plan`) and strict-comparison coalescing fallback (`plan == (none ?? pro)`)
+    // preserve machine-applicable `some("pro")` edits, while plain-enum agreement & quoted comparison
+    // (`(plan ?? pro) == "free"`, `flag ? basic : (plan ?? pro)`, `flag ? basic : pro`) preserve `"pro"`.
     let coalesce_subject_bare = app(
         "",
         "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive pick = pro ?? plan\n",
@@ -3685,15 +3686,6 @@ component App
     assert_eq!(coal_subj_refused[0].id, "value.unquoted");
     assert_eq!(coal_subj_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
 
-    let strict_eq_coalesce_bare = app(
-        "",
-        "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive eq = plan == (plan ?? pro)\n",
-    );
-    let eq_coal_refused = support::refused(&[("main.pr", strict_eq_coalesce_bare.as_str())], "main");
-    assert_eq!(eq_coal_refused.len(), 1, "{eq_coal_refused:#?}");
-    assert_eq!(eq_coal_refused[0].id, "value.unquoted");
-    assert_eq!(eq_coal_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
-
     let strict_eq_none_coalesce_bare = app(
         "",
         "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive eq = plan == (none ?? pro)\n",
@@ -3702,6 +3694,33 @@ component App
     assert_eq!(eq_none_coal_refused.len(), 1, "{eq_none_coal_refused:#?}");
     assert_eq!(eq_none_coal_refused[0].id, "value.unquoted");
     assert_eq!(eq_none_coal_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
+
+    let coalesce_eq_quoted_bare = app(
+        "",
+        "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive eq = (plan ?? pro) == \"free\"\n",
+    );
+    let coal_eq_quoted_refused = support::refused(&[("main.pr", coalesce_eq_quoted_bare.as_str())], "main");
+    assert_eq!(coal_eq_quoted_refused.len(), 1, "{coal_eq_quoted_refused:#?}");
+    assert_eq!(coal_eq_quoted_refused[0].id, "value.unquoted");
+    assert_eq!(coal_eq_quoted_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("\"pro\""));
+
+    let plain_agree_coalesce_bare = app(
+        "",
+        "  state basic: enum<\"free\", \"pro\"> = \"free\"\n  state plan: option<enum<\"free\", \"pro\">> = none\n  state flag = true\n  derive pick = flag ? basic : (plan ?? pro)\n",
+    );
+    let plain_agree_coal_refused = support::refused(&[("main.pr", plain_agree_coalesce_bare.as_str())], "main");
+    assert_eq!(plain_agree_coal_refused.len(), 1, "{plain_agree_coal_refused:#?}");
+    assert_eq!(plain_agree_coal_refused[0].id, "value.unquoted");
+    assert_eq!(plain_agree_coal_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("\"pro\""));
+
+    let plain_agree_direct_bare = app(
+        "",
+        "  state basic: enum<\"free\", \"pro\"> = \"free\"\n  state flag = true\n  derive pick = flag ? basic : pro\n",
+    );
+    let plain_agree_direct_refused = support::refused(&[("main.pr", plain_agree_direct_bare.as_str())], "main");
+    assert_eq!(plain_agree_direct_refused.len(), 1, "{plain_agree_direct_refused:#?}");
+    assert_eq!(plain_agree_direct_refused[0].id, "value.unquoted");
+    assert_eq!(plain_agree_direct_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("\"pro\""));
 
     // Plain enum comparison with coalescing fallback still compiles cleanly (`(plan ?? "pro") == "free"`).
     compiles(&app(
