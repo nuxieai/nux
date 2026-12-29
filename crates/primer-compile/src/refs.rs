@@ -118,6 +118,65 @@ impl SymbolKind {
             Self::Operation => "operation",
         }
     }
+
+    /// Whether user-supplied kind qualifier `label` matches this symbol kind.
+    pub fn matches_label(self, label: &str) -> bool {
+        if self.as_str() == label {
+            return true;
+        }
+        matches!(
+            (self, label),
+            (Self::Fact, "fact") | (Self::ShapeField, "field")
+        )
+    }
+}
+
+fn is_valid_kind_label(label: &str) -> bool {
+    matches!(
+        label,
+        "component"
+            | "action"
+            | "state"
+            | "derive"
+            | "fact"
+            | "resource"
+            | "host_resource"
+            | "mutation"
+            | "prop"
+            | "shape"
+            | "shape_field"
+            | "field"
+            | "type"
+            | "fn"
+            | "extern"
+            | "send"
+            | "route"
+            | "event"
+            | "task"
+            | "style"
+            | "theme_token"
+            | "operation"
+    )
+}
+
+/// Splits a leading `<kind>:` prefix (single `:`, never `::`) when `<kind>` is
+/// a recognized [`SymbolKind`] label.
+fn split_kind_prefix(input: &str) -> Option<(&str, &str)> {
+    let bytes = input.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            if bytes.get(i.saturating_add(1)) == Some(&b':') {
+                return None;
+            }
+            let prefix = input.get(..i)?.trim();
+            let rest = input.get(i.saturating_add(1)..)?;
+            if is_valid_kind_label(prefix) {
+                return Some((prefix, rest.trim()));
+            }
+            return None;
+        }
+    }
+    None
 }
 
 /// One symbol definition recorded in [`SymbolIndex`].
@@ -274,7 +333,8 @@ impl SymbolIndex {
     }
 
     /// Resolves a CLI selector such as `EggsPage.flock`, `Profile.name`,
-    /// `EggsPage`, `buy`, or `pages.pr::EggsPage`.
+    /// `EggsPage`, `buy`, `pages.pr::EggsPage`, `route:App.home`, or
+    /// `style:main.pr::Card`.
     pub fn resolve_selector(
         &self,
         selector: &str,
@@ -284,10 +344,22 @@ impl SymbolIndex {
         if trimmed.is_empty() {
             return SelectorResolution::NotFound;
         }
-        let (file_filter, sym_selector) = match trimmed.split_once("::") {
-            Some((file_part, rest)) => (Some(file_part.trim()), rest.trim()),
+        // Accept `[<kind>:][<file>::]<symbol>` and `[<file>::][<kind>:]<symbol>`.
+        let (kind_filter, after_leading_kind) = match split_kind_prefix(trimmed) {
+            Some((kind, rest)) => (Some(kind), rest),
             None => (None, trimmed),
         };
+        let (file_filter, rest) = match after_leading_kind.split_once("::") {
+            Some((file_part, tail)) => (Some(file_part.trim()), tail.trim()),
+            None => (None, after_leading_kind),
+        };
+        let (kind_filter, sym_selector) = match (kind_filter, split_kind_prefix(rest)) {
+            (None, Some((kind, tail))) => (Some(kind), tail),
+            (existing, _) => (existing, rest),
+        };
+        if sym_selector.is_empty() {
+            return SelectorResolution::NotFound;
+        }
         let matches_file = |def: &SymbolDef| -> bool {
             let Some(wanted) = file_filter else {
                 return true;
@@ -297,6 +369,9 @@ impl SymbolIndex {
                 let stem = path.strip_suffix(".pr").unwrap_or(path.as_str());
                 path == wanted || stem == wanted_stem
             })
+        };
+        let matches_kind = |def: &SymbolDef| -> bool {
+            kind_filter.is_none_or(|wanted| def.kind.matches_label(wanted))
         };
 
         // 1. Qualified selector (`Owner.member`) or file-scoped selector (`file.pr::Name`):
@@ -309,7 +384,9 @@ impl SymbolIndex {
             let exact: Vec<&SymbolDef> = self
                 .defs
                 .iter()
-                .filter(|def| matches_file(def) && def.qualified_name == sym_selector)
+                .filter(|def| {
+                    matches_file(def) && matches_kind(def) && def.qualified_name == sym_selector
+                })
                 .collect();
             if exact.len() == 1
                 && let Some(only) = exact.first()
@@ -337,7 +414,7 @@ impl SymbolIndex {
         let by_name: Vec<&SymbolDef> = self
             .defs
             .iter()
-            .filter(|def| matches_file(def) && def.name == sym_selector)
+            .filter(|def| matches_file(def) && matches_kind(def) && def.name == sym_selector)
             .collect();
         if by_name.is_empty() {
             return SelectorResolution::NotFound;
@@ -354,6 +431,43 @@ impl SymbolIndex {
             return SelectorResolution::Exact(only);
         }
         SelectorResolution::Ambiguous(if local.len() > 1 { local } else { by_name })
+    }
+
+    /// Formats a canonical disambiguated selector for `candidate` that
+    /// uniquely resolves back to `candidate` among `candidates` when passed
+    /// to [`Self::resolve_selector`] (including kind-qualification such as
+    /// `route:App.home` vs `action:App.home` or `style:main.pr::Card`).
+    pub fn disambiguated_selector(
+        &self,
+        candidate: &SymbolDef,
+        candidates: &[&SymbolDef],
+        file_paths: &[String],
+    ) -> String {
+        let file = file_paths
+            .get(candidate.file.0)
+            .map_or("<unknown>", String::as_str);
+        let same_qname_other_file = candidates.iter().any(|other| {
+            other.id != candidate.id
+                && other.qualified_name == candidate.qualified_name
+                && other.file != candidate.file
+        });
+        let same_qname_same_file = candidates.iter().any(|other| {
+            other.id != candidate.id
+                && other.qualified_name == candidate.qualified_name
+                && other.file == candidate.file
+        });
+
+        let base = if candidate.owner.is_none() || same_qname_other_file {
+            format!("{file}::{}", candidate.qualified_name)
+        } else {
+            candidate.qualified_name.clone()
+        };
+
+        if same_qname_same_file {
+            format!("{}:{base}", candidate.kind.as_str())
+        } else {
+            base
+        }
     }
 
     /// Returns all references to `id` in deterministic `(file, span, kind)` order.

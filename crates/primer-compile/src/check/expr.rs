@@ -4516,9 +4516,62 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Whether `expr` reads a stack entry's `.name` field (directly, through
-    /// `As`/`Unwrap`, or through an optional-chain `entry?.name` match).
-    fn is_entry_name_expr(&self, expr: &Expr) -> bool {
+    /// Whether `expr` can evaluate to a stack entry's `.name` string
+    /// (directly, through `As`/`Unwrap`, `??` coalescing, `match` arms,
+    /// `if`/ternary branches, or a component `derive` / `matched` read).
+    pub(super) fn is_entry_name_expr(&self, component: Option<usize>, expr: &Expr) -> bool {
+        self.is_entry_name_expr_depth(component, expr, 0)
+    }
+
+    fn is_entry_name_expr_depth(&self, component: Option<usize>, expr: &Expr, depth: usize) -> bool {
+        if depth >= 32 || !self.meter.charge(1) {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::Field { field: out::Field::Entry(out::EntryField::Name), .. } => true,
+            ExprKind::As(inner) | ExprKind::Unwrap(inner) => {
+                self.is_entry_name_expr_depth(component, inner, depth.saturating_add(1))
+            }
+            ExprKind::If { then, otherwise, .. } => {
+                self.is_entry_name_expr_depth(component, then, depth.saturating_add(1))
+                    || self.is_entry_name_expr_depth(component, otherwise, depth.saturating_add(1))
+            }
+            ExprKind::Match { value, cases } => {
+                let mut subject_propagated = false;
+                for case in self.meter.each(cases) {
+                    if self.is_entry_name_expr_depth(component, &case.value, depth.saturating_add(1)) {
+                        return true;
+                    }
+                    if let Some(id) = case.declares
+                        && self.expr_returns_matched(&case.value, id)
+                    {
+                        subject_propagated = true;
+                    }
+                }
+                subject_propagated
+                    && self.is_entry_name_expr_depth(component, value, depth.saturating_add(1))
+            }
+            ExprKind::Read(Read::Derive(idx)) => component
+                .and_then(|comp| self.components.get(comp))
+                .and_then(|info| info.derive_values.get(*idx))
+                .and_then(Option::as_ref)
+                .is_some_and(|body| {
+                    self.is_entry_name_expr_depth(component, body, depth.saturating_add(1))
+                }),
+            ExprKind::Read(Read::Matched(id)) => self
+                .matched
+                .get(*id)
+                .and_then(Option::as_ref)
+                .is_some_and(|body| {
+                    self.is_entry_name_expr_depth(component, body, depth.saturating_add(1))
+                }),
+            _ => false,
+        }
+    }
+
+    /// Whether `expr` returns `Read::Matched(id)` directly (possibly wrapped in
+    /// `As` / `Unwrap`, as `coalesce` lowers `opt ?? fallback`).
+    fn expr_returns_matched(&self, expr: &Expr, id: usize) -> bool {
         let mut cur = expr;
         loop {
             if !self.meter.charge(1) {
@@ -4526,28 +4579,7 @@ impl<'a> Checker<'a> {
             }
             match &cur.kind {
                 ExprKind::As(inner) | ExprKind::Unwrap(inner) => cur = inner,
-                ExprKind::Match { cases, .. }
-                    if matches!(
-                        cases.as_slice(),
-                        [
-                            out::Case {
-                                pattern: out::Pattern::None | out::Pattern::NotGiven,
-                                value: Expr { kind: ExprKind::None, .. },
-                                ..
-                            },
-                            out::Case { pattern: out::Pattern::Else, .. },
-                        ]
-                    ) =>
-                {
-                    if let Some(some_case) = cases.get(1) {
-                        cur = &some_case.value;
-                    } else {
-                        return false;
-                    }
-                }
-                ExprKind::Field { field: out::Field::Entry(out::EntryField::Name), .. } => {
-                    return true;
-                }
+                ExprKind::Read(Read::Matched(found)) => return *found == id,
                 _ => return false,
             }
         }
@@ -4678,9 +4710,10 @@ impl<'a> Checker<'a> {
         }
         self.problem_compared(cx.file(), span, &left_expr, &right_expr);
         if self.collect_refs {
+            let comp = cx.component();
             for (written, other) in [(left_held, &right_expr), (right_held, &left_expr)] { // unmetered: the two sides
                 if let syn::ExprKind::Text(route_name) = &written.kind
-                    && self.is_entry_name_expr(other)
+                    && self.is_entry_name_expr(comp, other)
                     && let Some(route_idx) = self.table.as_ref().and_then(|t| t.by_name.get(route_name.as_str()).copied())
                 {
                     self.record_quoted_ref(
