@@ -106,7 +106,7 @@ mod motion;
 pub(crate) mod meter;
 mod names;
 mod near;
-mod operations;
+pub(crate) mod operations;
 mod recording;
 mod router;
 mod rules;
@@ -224,6 +224,11 @@ pub struct CheckOptions<'a> {
     /// compile cleanly while the agent is still writing them before wiring `main.pr`.
     /// Defaults to `false`.
     pub preview_empty_root: bool,
+    /// When `true`, records every provably redundant `some(x)` wrapper inside a
+    /// typed `option<T>` boundary that lifts plain values cleanly
+    /// ([`Checked::redundant_somes`]) for compiler-checked codemods such as
+    /// `unwrap-some-v1`. Defaults to `false`.
+    pub collect_redundant_some: bool,
 }
 
 impl Default for CheckOptions<'_> {
@@ -240,6 +245,7 @@ impl Default for CheckOptions<'_> {
             declared_capabilities: None,
             verify_edits: true,
             preview_empty_root: false,
+            collect_redundant_some: false,
         }
     }
 }
@@ -257,6 +263,7 @@ struct CheckMode<'a> {
     declared_capabilities: Option<&'a [&'a str]>,
     verify_edits: bool,
     preview_empty_root: bool,
+    collect_redundant_some: bool,
 }
 
 impl Default for CheckMode<'_> {
@@ -271,6 +278,7 @@ impl Default for CheckMode<'_> {
             declared_capabilities: None,
             verify_edits: true,
             preview_empty_root: false,
+            collect_redundant_some: false,
         }
     }
 }
@@ -295,6 +303,7 @@ pub fn check_with_work_options(files: &[(&str, &str)], options: CheckOptions<'_>
         declared_capabilities: options.declared_capabilities,
         verify_edits: options.verify_edits,
         preview_empty_root: options.preview_empty_root,
+        collect_redundant_some: options.collect_redundant_some,
     };
     check_with_work_in_mode(files, options.assets, options.drawings, options.media, options.external, mode, root)
 }
@@ -815,6 +824,11 @@ fn check_once(
     if !meter.out() && refusals.is_empty() && checker.refusals.is_empty() {
         checker.collect_used_media_steps();
     }
+    // Collect non-blocking independent server-read advisories after publish-time
+    // media classification has populated `media_only_steps` and `waits.media_asset`.
+    if !meter.out() && refusals.is_empty() && checker.refusals.is_empty() {
+        checker.collect_server_read_advisories();
+    }
     // What was raised, for an edit tried ([`edits_tried`]); none once the
     // work ran out, when no edit is tried.
     let mut found = Vec::new();
@@ -1009,6 +1023,8 @@ fn empty_starter_checked(
         used_library_widgets: Vec::new(),
         compiled_operations: primer_plan::CompiledOperations::default(),
         operation_unused_needs: Vec::new(),
+        server_read_advisories: Vec::new(),
+        redundant_somes: Vec::new(),
         steps: Vec::new(),
         call_tests: Vec::new(),
         keyframes: Vec::new(),
@@ -2740,6 +2756,12 @@ pub(crate) struct Checker<'a> {
     pub(super) required_capabilities: Vec<String>,
     /// Unused capabilities declared on `export operation` `needs` clauses.
     pub(super) operation_unused_needs: Vec<out::UnusedOperationNeed>,
+    /// Non-blocking independent server-read advisory groups (`#10`).
+    pub(super) server_read_advisories: Vec<crate::read_deps::ServerReadGroup>,
+    /// Whether to record provably redundant `some(x)` spans (`CheckOptions::collect_redundant_some`).
+    pub(super) collect_redundant_some: bool,
+    /// Provably redundant `some(x)` spans collected during checking (`#11`).
+    pub(super) redundant_somes: Vec<out::RedundantSome>,
     /// Deduplicated sorted external-library host widget tag names instantiated in production views.
     pub(super) used_library_widgets: std::collections::BTreeSet<String>,
     /// Structural admission budget for this check (`CheckOptions::budget`).
@@ -3288,6 +3310,9 @@ impl<'a> Checker<'a> {
             derive_reads: Vec::new(),
             required_capabilities: Vec::new(),
             operation_unused_needs: Vec::new(),
+            server_read_advisories: Vec::new(),
+            collect_redundant_some: mode.collect_redundant_some,
+            redundant_somes: Vec::new(),
             used_library_widgets: std::collections::BTreeSet::new(),
             budget: mode.budget,
             targets: meter.each(mode.targets).map(|t| (*t).to_owned()).collect(),
@@ -8727,10 +8752,71 @@ impl<'a> Checker<'a> {
         }
     }
 
+    // ---- Independent server-read advisories (#10) --------------------------
+
+    /// Analyzes non-media `send ... needs server` and `source ... needs server`
+    /// step bodies after publish-time media classification, then deterministically
+    /// sorts all collected advisories (both operations and server bodies).
+    fn collect_server_read_advisories(&mut self) {
+        let mut body_groups: Vec<crate::read_deps::ServerReadGroup> = Vec::new();
+        let extern_meta = |ext_idx: usize| -> Option<crate::read_deps::ExternMeta<'_>> {
+            let ext = self.externs.get(ext_idx)?;
+            let library = self
+                .files
+                .get(ext.file)
+                .filter(|f| f.is_library())
+                .map(|f| f.path);
+            Some(crate::read_deps::ExternMeta {
+                name: ext.syntax.name.text.as_str(),
+                library,
+                source: ext.source,
+                needs: ext.needs.as_ref(),
+            })
+        };
+        for body in self.meter.each(&self.bodies) {
+            if self.media_only_steps.contains(&body.of) {
+                continue;
+            }
+            let Some(checked) = body.checked.as_ref() else {
+                continue;
+            };
+            let file_path = self.files.get(body.file).map_or("", |f| f.path);
+            let container_kind = match body.of {
+                StepsOf::Send(_) => crate::read_deps::ServerReadContainerKind::ServerSend,
+                StepsOf::Extern(ext) => {
+                    if self.externs.get(ext.0).is_some_and(|e| e.source) {
+                        crate::read_deps::ServerReadContainerKind::ServerSource
+                    } else {
+                        crate::read_deps::ServerReadContainerKind::ServerSend
+                    }
+                }
+            };
+            let groups = crate::read_deps::analyze_server_steps(
+                file_path,
+                container_kind,
+                body.syntax.name.text.as_str(),
+                checked,
+                &extern_meta,
+                self.meter,
+            );
+            body_groups.extend(self.meter.each(groups));
+        }
+        self.server_read_advisories.extend(self.meter.each(body_groups));
+        crate::read_deps::sort_groups(&mut self.server_read_advisories);
+    }
+
     // ---- The checked program ----------------------------------------------
 
     /// The checked program, which read `bytes` bytes of files.
-    fn assemble(self, bytes: usize) -> Checked {
+    fn assemble(mut self, bytes: usize) -> Checked {
+        self.meter.charge(self.redundant_somes.len());
+        self.redundant_somes.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.call_span.start.cmp(&b.call_span.start))
+                .then_with(|| a.call_span.end.cmp(&b.call_span.end))
+        });
+        self.redundant_somes.dedup_by(|a, b| a.file == b.file && a.call_span == b.call_span);
         let meter = self.meter;
         let probe_styles: Vec<out::ProbeStyle> = meter
             .each(self.styles.iter())
@@ -8926,6 +9012,8 @@ impl<'a> Checker<'a> {
             required_capabilities: self.required_capabilities,
             used_library_widgets: meter.each(self.used_library_widgets).collect(),
             operation_unused_needs: self.operation_unused_needs,
+            server_read_advisories: self.server_read_advisories,
+            redundant_somes: self.redundant_somes,
             compiled_operations: {
                 let mut op_pairs: Vec<(primer_plan::OperationDescriptor, primer_plan::OperationProgram)> = Vec::new();
                 for info in meter.each(self.operations) {

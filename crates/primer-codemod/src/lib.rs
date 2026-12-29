@@ -44,6 +44,7 @@ pub use codemod::{
 };
 pub use fix::{FixOptions, FixReport, fix_folder};
 pub use markdown::{MarkdownBlock, MarkdownOptions, extract_primer_blocks};
+pub use mods::{UnwrapSomeError, UnwrapSomeV1, unwrap_some_folder};
 pub use patch::{
     BestEffortOutcome, FileEdit, PatchError, PatchOutcome, apply_edits, apply_edits_best_effort,
     unified_diff,

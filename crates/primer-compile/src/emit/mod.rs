@@ -588,6 +588,8 @@ pub struct ForHost {
     pub svg_metrics: crate::SvgMetrics,
     /// Summary rows for `nux check`'s media list.
     pub media_summary: Vec<crate::media::MediaSummaryRow>,
+    /// Non-blocking structured advisories for independent server/operation reads (`#10`).
+    pub server_read_advisories: Vec<crate::read_deps::ServerReadGroup>,
     /// Compiled recordings beside (never inside) the shipped plan.
     pub recordings: Vec<recording::CompiledRecording>,
     /// Checked build snapshot backing [`crate::lowering::Lowering`].
@@ -780,6 +782,7 @@ fn emit_all(program: &Checked, files: &[(&str, &str)], header: &Header<'_>, with
         unused_components,
         svg_metrics,
         media_summary: program.media_summary.clone(),
+        server_read_advisories: program.server_read_advisories.clone(),
         recordings,
         lowering,
     })
@@ -4719,6 +4722,8 @@ fn covered(program: &Checked) {
         used_library_widgets: _,  // statically derived external-library host widget tags carried to `primer-folder` & bundle manifests
         compiled_operations: _,   // compiled bounded operations carried to `primer-folder` & `operations.json`
         operation_unused_needs: _, // surfaced by compiler warning `operation.unused_need`
+        server_read_advisories: _, // non-blocking structured advisory carried on `ForHost` / `Built` (not emitted to plan)
+        redundant_somes: _,        // compiler-checked spans for `unwrap-some-v1` codemod (not emitted to plan)
     } = program;
     for component in components { // unmetered: a check the compiler makes, never run
         let ComponentDecl {

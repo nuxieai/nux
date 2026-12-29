@@ -51,6 +51,7 @@ pub mod map;
 pub mod media;
 pub mod partial;
 mod read;
+pub mod read_deps;
 pub mod refusals;
 mod render;
 pub mod svg;
@@ -76,6 +77,11 @@ pub use drawing::Drawing;
 pub use media::{
     MEDIA_RUNTIME_INPUT_ID, MEDIA_STANDIN_PREFIX, MediaKind, MediaReference, MediaSetting, MediaStep, MediaSummaryRow, MediaValue, MediaWhen, ResolvedMedia,
     ResolvedPoster, UnusedMediaResource, audio_recipe, model3d_recipe, picture_recipe, picture_revision, video_recipe,
+};
+pub use checked::RedundantSome;
+pub use read_deps::{
+    ServerReadCall, ServerReadContainerKind, ServerReadGroup, format_server_read_advisories_text,
+    server_read_groups_json, write_server_read_group_json,
 };
 pub use warnings::{SvgMetrics, UnusedComponent};
 

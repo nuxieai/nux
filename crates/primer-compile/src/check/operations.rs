@@ -39,7 +39,7 @@ use super::types::{Fit, bare, fits, is_poison, optional, poison};
 use super::{Checker, Item, Signature};
 
 /// Internal checked representation of one operation step before lowering.
-pub(super) enum CheckedOpStep {
+pub(crate) enum CheckedOpStep {
     Call {
         span: Span,
         local: usize,
@@ -1361,7 +1361,14 @@ impl<'c, 'a> LowerState<'c, 'a> {
                     item_id,
                     body,
                 } => {
-                    let ExprKind::Call(Call::Shape { shape, fields }) = &body.kind else {
+                    let mut shape_body = body.as_ref();
+                    while let ExprKind::As(inner) = &shape_body.kind {
+                        if !self.checker.meter.charge(1) {
+                            return None;
+                        }
+                        shape_body = inner;
+                    }
+                    let ExprKind::Call(Call::Shape { shape, fields }) = &shape_body.kind else {
                         self.fail(
                             body.span,
                             "`map` inside an `export operation` must construct a `shape` so it lowers to bounded projection"
@@ -1861,6 +1868,33 @@ impl<'a> Checker<'a> {
                 }
             };
 
+            // Analyze independent server/operation reads while `CheckedOpStep`
+            // spans are still live, before lowering into `OperationProgram`.
+            let op_advisories = {
+                let file_path = self.files.get(file).map_or("", |f| f.path);
+                let extern_meta = |ext_idx: usize| -> Option<crate::read_deps::ExternMeta<'_>> {
+                    let ext = self.externs.get(ext_idx)?;
+                    let library = self
+                        .files
+                        .get(ext.file)
+                        .filter(|f| f.is_library())
+                        .map(|f| f.path);
+                    Some(crate::read_deps::ExternMeta {
+                        name: ext.syntax.name.text.as_str(),
+                        library,
+                        source: ext.source,
+                        needs: ext.needs.as_ref(),
+                    })
+                };
+                crate::read_deps::analyze_operation_steps(
+                    file_path,
+                    name,
+                    &checked_steps,
+                    &extern_meta,
+                    self.meter,
+                )
+            };
+
             // Lower checked steps into bounded `OperationProgram`.
             let mut reserved_vars: HashSet<String> = HashSet::new();
             for res in self.meter.each(&self.resources) {
@@ -1898,6 +1932,7 @@ impl<'a> Checker<'a> {
             if failed {
                 continue;
             }
+            self.server_read_advisories.extend(self.meter.each(op_advisories));
 
             let entrypoint = format!("ops/{name}");
             let descriptor = OperationDescriptor {
@@ -2449,32 +2484,26 @@ impl<'a> Checker<'a> {
                     let annotated = is.as_ref().and_then(|t| {
                         self.declared_type(Site::File(cx.file()), t, super::TypeAt::Parameter)
                     });
-                    let hint = annotated.as_ref().map(super::expected::Want::Hint);
-                    let checked_val = self.expr(cx, value, hint);
+                    let checked_val = match &annotated {
+                        Some(ann_ty) => {
+                            let file = cx.file();
+                            self.value(
+                                cx,
+                                value,
+                                ann_ty,
+                                super::expected::Expected::declared(
+                                    super::expected::Set::State,
+                                    file,
+                                    name,
+                                ),
+                            )
+                        }
+                        None => self.expr(cx, value, None),
+                    };
                     if !self.let_name_free(cx, name) {
                         continue;
                     }
-                    let ty = match annotated {
-                        Some(ref ann_ty) if !is_poison(ann_ty) && !is_poison(&checked_val.ty) => {
-                            if fits(ann_ty, &checked_val.ty) != Fit::Yes {
-                                let message = format!(
-                                    "`{}` is typed as `{}`, and this value is `{}`",
-                                    name.text,
-                                    self.show(ann_ty),
-                                    self.show(&checked_val.ty)
-                                );
-                                self.refuse(
-                                    cx.file(),
-                                    value.span,
-                                    ids::TYPE_MISMATCH,
-                                    message,
-                                    ids::TYPE_MISMATCH.remedy(),
-                                );
-                            }
-                            ann_ty.clone()
-                        }
-                        _ => checked_val.ty.clone(),
-                    };
+                    let ty = annotated.unwrap_or_else(|| checked_val.ty.clone());
                     let local = cx.local_types.len();
                     cx.local_types.push(ty);
                     cx.locals.insert(name.text.as_str(), local);
@@ -2827,7 +2856,10 @@ impl<'a> Checker<'a> {
                 let resolved = self
                     .declared_type(Site::File(file), ann, super::TypeAt::Parameter)
                     .unwrap_or_else(poison);
-                if !is_poison(&ans) && !is_poison(&resolved) && fits(&resolved, &ans) != Fit::Yes {
+                if !is_poison(&ans)
+                    && !is_poison(&resolved)
+                    && self.fits_value(&resolved, &ans) != Fit::Yes
+                {
                     let message = format!(
                         "`{}` is typed as `{}`, and the called extern returns `{}`",
                         name.text,
@@ -2842,7 +2874,7 @@ impl<'a> Checker<'a> {
                         ids::TYPE_MISMATCH.remedy(),
                     );
                 }
-                ans
+                resolved
             }
             (None, Some(ann)) => self
                 .declared_type(Site::File(file), ann, super::TypeAt::Parameter)

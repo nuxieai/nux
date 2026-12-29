@@ -66,7 +66,7 @@ use crate::{CLEAN, JSON, REFUSED, asks_help, json_asked, lossy, usage};
 
 pub(crate) const USAGE: &str = concat!(
     "  nux check <folder> [--json] [--root <name>] [--filter <pattern>] [--lib <pkg>=<dir>]...
-            [--standalone | --platform <standalone|nuxie>] [--strict-media]
+            [--standalone | --platform <standalone|nuxie>] [--strict-media] [--advisories]
       Compiles every .pr file under the folder, in the folders under it
       too, runs its tests, and prints what the compiler and the tests say:
       as text, or with --json as one JSON value. Tests are written in test
@@ -77,11 +77,12 @@ pub(crate) const USAGE: &str = concat!(
       generated media present under .nuxie/media/. Pass --strict-media to
       fail when any nuxie/media step lacks resolved local media under
       .nuxie/media/ or is declared without being referenced by any reachable
-      view, shader, canvas, or 3D scene. Symbolic links are not followed. The root is the file
-      --root names, by its path in the folder without .pr, or main. External
-      Primer `[lib]` packages configured in nux.toml `[dependencies]`
-      or passed via repeatable `--lib <pkg>=<dir>` resolve `<pkg>` and
-      `<pkg>/<module>` imports.
+      view, shader, canvas, or 3D scene. Pass --advisories to print
+      non-blocking structural advisories (such as independent server reads).
+      Symbolic links are not followed. The root is the file --root names, by
+      its path in the folder without .pr, or main. External Primer `[lib]`
+      packages configured in nux.toml `[dependencies]` or passed via repeatable
+      `--lib <pkg>=<dir>` resolve `<pkg>` and `<pkg>/<module>` imports.
       With --standalone or --platform standalone (or `platform = \"standalone\"`
       in nux.toml), enforces the standalone compile-time gate (refusing `nuxie/*`
       cloud libraries, `server` declarations, `goal`, and away tasks).
@@ -134,6 +135,8 @@ pub(crate) const STANDALONE_FLAG: &str = "--standalone";
 pub(crate) const PLATFORM_FLAG: &str = "--platform";
 /// Fails `nux check` when any `nuxie/media` step lacks resolved media under `.nuxie/media/`.
 pub(crate) const STRICT_MEDIA_FLAG: &str = "--strict-media";
+/// Prints non-blocking compiler advisories (such as independent server-read groups) in `nux check`.
+pub(crate) const ADVISORIES_FLAG: &str = "--advisories";
 /// Enables bounded deterministic failure-path exploration in `nux test`.
 pub(crate) const EXPLORE_FLAG: &str = "--explore";
 /// Causes `nux test --explore` to exit 1 when any exploration finding at or above `--min-severity` is emitted.
@@ -478,6 +481,7 @@ struct Asked {
     libs: Vec<(String, PathBuf)>,
     platform: Option<TargetPlatform>,
     strict_media: bool,
+    advisories: bool,
     explore: Option<ExploreConfig>,
 }
 
@@ -579,6 +583,7 @@ fn run_command_with_runner(
         asked.filter.as_deref(),
         list_tests,
         asked.strict_media,
+        asked.advisories,
         asked.explore,
         runner,
     );
@@ -819,6 +824,7 @@ pub(crate) fn compiled_with_libraries(
         declared_capabilities,
         collect_properties,
         None,
+        false,
         false,
         false,
         None,
@@ -1071,7 +1077,7 @@ pub(crate) fn load_resolved_media(folder: &Path, assets: &[(String, AssetKind, u
     resolved
 }
 
-fn resolve_source_file(files: &[(String, String)], file: &str) -> String {
+pub(crate) fn resolve_source_file(files: &[(String, String)], file: &str) -> String {
     let with_ext = format!("{file}{SOURCE}");
     if files.iter().any(|(path, _)| path == &with_ext) {
         with_ext
@@ -1096,6 +1102,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
     filter: Option<&str>,
     list_tests: bool,
     strict_media: bool,
+    show_advisories: bool,
     explore: Option<ExploreConfig>,
     runner: &dyn TestRunner,
 ) -> Checked {
@@ -1167,6 +1174,15 @@ pub(crate) fn compiled_with_libraries_and_runner(
                     .map(|mut item| {
                         item.file = resolve_source_file(&files, &item.file);
                         item
+                    })
+                    .collect();
+                let server_read_advisories: Vec<primer_compile::ServerReadGroup> = built
+                    .server_read_advisories
+                    .iter()
+                    .cloned()
+                    .map(|mut group| {
+                        group.file = resolve_source_file(&files, &group.file);
+                        group
                     })
                     .collect();
                 let svg_metrics = built.svg_metrics;
@@ -1311,6 +1327,8 @@ pub(crate) fn compiled_with_libraries_and_runner(
                                     cfg.min_severity
                                 }),
                             fail_on_truncated: explore.is_some_and(|cfg| cfg.fail_on_truncated),
+                            show_advisories,
+                            server_read_advisories,
                         };
                         let mut warnings = built.warnings;
                         append_budget_warnings(&mut warnings, glb_budget_warnings);
@@ -1508,6 +1526,7 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
     let mut standalone_flag = false;
     let mut platform_flag: Option<TargetPlatform> = None;
     let mut strict_media = false;
+    let mut advisories = false;
     let mut explore_flag = false;
     let mut strict_explore = false;
     let mut fail_on_truncated = false;
@@ -1528,6 +1547,11 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
                 return Err(twice(STRICT_MEDIA_FLAG));
             }
             strict_media = true;
+        } else if !allow_explore && arg == ADVISORIES_FLAG {
+            if advisories {
+                return Err(twice(ADVISORIES_FLAG));
+            }
+            advisories = true;
         } else if allow_explore && arg == EXPLORE_FLAG {
             if explore_flag {
                 return Err(twice(EXPLORE_FLAG));
@@ -1743,7 +1767,7 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
     let Some(folder) = folder else {
         return Err(Said::about_line(&said::NO_FOLDER, "no folder is named".to_string()));
     };
-    Ok(Asked { folder, json, root, filter, libs, platform, strict_media, explore })
+    Ok(Asked { folder, json, root, filter, libs, platform, strict_media, advisories, explore })
 }
 
 /// Whether an argument is written as a flag: it starts with `-` and is

@@ -10,24 +10,35 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use primer_codemod::{
-    MarkdownOptions, MigrateOptions, MigrateReport, extract_primer_blocks, find_codemod,
-    list_codemods, run_codemod,
+    FileChange, MarkdownOptions, MigrateOptions, MigrateReport, UnwrapSomeError,
+    extract_primer_blocks, find_codemod, list_codemods, run_codemod, unwrap_some_folder,
 };
-use primer_compile::{json_string, read as parse_primer};
+use primer_compile::{Asset, CheckOptions, ResolvedMedia, json_string, read as parse_primer};
+use primer_folder::{AdmissionBudget, CatalogSpec, HostFeatures, ROOT};
 
-use crate::check::{is_flag, twice};
+use crate::check::{
+    LIB_FLAG, OwnedResolvedMedia, PLATFORM_FLAG, ROOT_FLAG, STANDALONE_FLAG, is_flag,
+    load_excluding, load_external_libraries, load_resolved_media, parse_lib_arg,
+    parse_platform_arg, resolve_cli_platform, twice,
+};
+use crate::manifest_config::{ProjectKind, TargetPlatform, load_project_config};
 use crate::said::{self, Said};
 use crate::{CLEAN, JSON, REFUSED, asks_help, json_asked, lossy, usage};
 
 pub(crate) const USAGE: &str = "  nux migrate --list [--json]
   nux migrate <codemod> <path>... [--write] [--diff] [--verify] [--markdown]
-              [--include-refused] [--json]
+              [--include-refused] [--root <name>] [--lib <pkg>=<dir>]...
+              [--standalone | --platform <standalone|nuxie>] [--json]
       Runs a named static Primer codemod across one or more .pr files or
       directories (recursively skipping symlinks, .git, target, and
       node_modules). Pass --markdown to also upgrade ```primer code fences in
       .md files (skipping `refused=` negative examples unless
-      --include-refused is given). Runs as a dry-run by default; pass --write
-      to save changes and --verify to check idempotency and syntax validity.
+      --include-refused is given). Compiler-checked folder codemods such as
+      `unwrap-some-v1` load `nux.toml` dependencies (and optional `--root`,
+      `--lib`, `--standalone` / `--platform`), and `--verify` / `--write`
+      confirms post-migration compilation, idempotence, and zero semantic diff.
+      Runs as a dry-run by default; pass --write to save changes and --verify
+      to check idempotency and validity.
       Exits 0 on clean migration, 1 if manual reviews or --verify checks fail,
       and 2 when the command itself is wrong.
 ";
@@ -55,6 +66,9 @@ struct RunArgs {
     verify: bool,
     markdown: bool,
     include_refused: bool,
+    root: Option<String>,
+    libs: Vec<(String, PathBuf)>,
+    platform: Option<TargetPlatform>,
     json: bool,
 }
 
@@ -93,6 +107,24 @@ fn run_migration(asked: RunArgs, out: &mut dyn Write) -> i32 {
             )],
         );
     };
+
+    if codemod.id() == "unwrap-some-v1" {
+        return run_unwrap_some_migration(asked, out);
+    }
+
+    if asked.root.is_some() || !asked.libs.is_empty() || asked.platform.is_some() {
+        return said::say(
+            out,
+            asked.json,
+            &[Said::about_line(
+                &said::BAD_VALUE,
+                format!(
+                    "`--root`, `--lib`, `--standalone`, and `--platform` are only used by compiler-checked folder codemods (`unwrap-some-v1`), not `{}`",
+                    codemod.id()
+                ),
+            )],
+        );
+    }
 
     let discovered = match collect_targets(&asked.paths, asked.markdown) {
         Ok(files) => files,
@@ -220,10 +252,15 @@ fn parse_args(args: &[OsString]) -> Result<Mode, Said> {
     let mut verify = false;
     let mut markdown = false;
     let mut include_refused = false;
+    let mut root: Option<String> = None;
+    let mut libs: Vec<(String, PathBuf)> = Vec::new();
+    let mut standalone_flag = false;
+    let mut platform_flag: Option<TargetPlatform> = None;
     let mut json = false;
     let mut positionals: Vec<OsString> = Vec::new();
 
-    for arg in args {
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
         if arg == LIST_FLAG {
             if list {
                 return Err(twice(LIST_FLAG));
@@ -254,6 +291,56 @@ fn parse_args(args: &[OsString]) -> Result<Mode, Said> {
                 return Err(twice(INCLUDE_REFUSED_FLAG));
             }
             include_refused = true;
+        } else if arg == STANDALONE_FLAG {
+            if standalone_flag {
+                return Err(twice(STANDALONE_FLAG));
+            }
+            standalone_flag = true;
+        } else if arg == PLATFORM_FLAG {
+            if platform_flag.is_some() {
+                return Err(twice(PLATFORM_FLAG));
+            }
+            match rest.next().filter(|value| !is_flag(value)) {
+                Some(value) => platform_flag = Some(parse_platform_arg(&lossy(value))?),
+                None => {
+                    return Err(Said::about_line(
+                        &said::NO_VALUE,
+                        format!("`{PLATFORM_FLAG}` has no platform (`standalone` or `nuxie`) after it"),
+                    ));
+                }
+            }
+        } else if arg == ROOT_FLAG {
+            if root.is_some() {
+                return Err(twice(ROOT_FLAG));
+            }
+            match rest.next().filter(|name| !is_flag(name)) {
+                Some(name) => root = Some(lossy(name)),
+                None => {
+                    return Err(Said::about_line(
+                        &said::NO_VALUE,
+                        format!("`{ROOT_FLAG}` has no name after it"),
+                    ));
+                }
+            }
+        } else if arg == LIB_FLAG {
+            match rest.next().filter(|value| !is_flag(value)) {
+                Some(value) => {
+                    let (prefix, dir) = parse_lib_arg(&lossy(value))?;
+                    if libs.iter().any(|(existing, _)| existing == &prefix) {
+                        return Err(Said::about_line(
+                            &said::FLAG_TWICE,
+                            format!("`{LIB_FLAG}` is given twice for library `{prefix}`"),
+                        ));
+                    }
+                    libs.push((prefix, dir));
+                }
+                None => {
+                    return Err(Said::about_line(
+                        &said::NO_VALUE,
+                        format!("`{LIB_FLAG}` has no `<pkg>=<dir>` after it"),
+                    ));
+                }
+            }
         } else if arg == JSON {
             if json {
                 return Err(twice(JSON));
@@ -269,8 +356,19 @@ fn parse_args(args: &[OsString]) -> Result<Mode, Said> {
         }
     }
 
+    let platform = resolve_cli_platform(standalone_flag, platform_flag)?;
+
     if list {
-        if !positionals.is_empty() || write || diff || verify || markdown || include_refused {
+        if !positionals.is_empty()
+            || write
+            || diff
+            || verify
+            || markdown
+            || include_refused
+            || root.is_some()
+            || !libs.is_empty()
+            || platform.is_some()
+        {
             return Err(Said::about_line(
                 &said::EXTRA_ARGUMENT,
                 "`nux migrate --list` takes only `--json`".to_owned(),
@@ -279,13 +377,13 @@ fn parse_args(args: &[OsString]) -> Result<Mode, Said> {
         return Ok(Mode::List { json });
     }
 
-    let Some((first, rest)) = positionals.split_first() else {
+    let Some((first, rest_pos)) = positionals.split_first() else {
         return Err(Said::about_line(
             &said::BAD_VALUE,
             "missing codemod id (pass `--list` to see available codemods)".to_owned(),
         ));
     };
-    if rest.is_empty() {
+    if rest_pos.is_empty() {
         return Err(Said::about_line(
             &said::NO_FOLDER,
             "name at least one `.pr` file or directory to migrate".to_owned(),
@@ -294,14 +392,347 @@ fn parse_args(args: &[OsString]) -> Result<Mode, Said> {
 
     Ok(Mode::Run(RunArgs {
         codemod_id: lossy(first),
-        paths: rest.iter().map(PathBuf::from).collect(),
+        paths: rest_pos.iter().map(PathBuf::from).collect(),
         write,
         diff,
         verify,
         markdown,
         include_refused,
+        root,
+        libs,
+        platform,
         json,
     }))
+}
+
+fn run_unwrap_some_migration(asked: RunArgs, out: &mut dyn Write) -> i32 {
+    if asked.markdown || asked.include_refused {
+        return said::say(
+            out,
+            asked.json,
+            &[Said::about_line(
+                &said::BAD_VALUE,
+                "`unwrap-some-v1` is a compiler-checked folder codemod and does not support `--markdown` or `--include-refused`".to_owned(),
+            )],
+        );
+    }
+
+    let mut total_scanned = 0usize;
+    let mut combined_changes: Vec<FileChange> = Vec::new();
+    let mut disk_targets: Vec<(PathBuf, String, String)> = Vec::new();
+    let verify = asked.verify || asked.write;
+    let multi_folder = asked.paths.len() > 1;
+
+    for target in &asked.paths {
+        let shown = lossy(target.as_os_str());
+        let meta = match fs::symlink_metadata(target) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return said::say(
+                    out,
+                    asked.json,
+                    &[Said::about(
+                        &said::NOT_FOUND,
+                        shown.clone(),
+                        format!("nothing is at `{shown}`"),
+                    )],
+                );
+            }
+            Err(error) => {
+                return said::say(
+                    out,
+                    asked.json,
+                    &[Said::about(
+                        &said::UNREADABLE,
+                        shown.clone(),
+                        format!("`{shown}` cannot be read: {error}"),
+                    )],
+                );
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return said::say(
+                out,
+                asked.json,
+                &[Said::about(
+                    &said::UNREADABLE,
+                    shown.clone(),
+                    format!("refusing to migrate symbolic link `{shown}`"),
+                )],
+            );
+        }
+
+        if meta.file_type().is_file() {
+            let source = match read_utf8(target, &shown) {
+                Ok(s) => s,
+                Err(s) => return said::say(out, asked.json, &[s]),
+            };
+            let display = normalize_display(target);
+            let root_name = asked
+                .root
+                .clone()
+                .unwrap_or_else(|| display.strip_suffix(".pr").unwrap_or(&display).to_owned());
+            let files = vec![(display.clone(), source)];
+            let catalog = match asked.platform {
+                Some(TargetPlatform::Standalone) => CatalogSpec::STANDALONE,
+                Some(TargetPlatform::Nuxie) | None => CatalogSpec::HOSTED,
+            };
+            let base_dir = target.parent().unwrap_or_else(|| Path::new("."));
+            let libraries = match load_external_libraries(base_dir, None, &asked.libs) {
+                Ok(libraries) => libraries,
+                Err(saids) => return said::say(out, asked.json, &saids),
+            };
+            let pkg_buffers = libraries.graph.buffers();
+            let borrowed_pkgs = pkg_buffers.build(&libraries.graph);
+            let external = borrowed_pkgs.as_external_packages();
+            let drawings = crate::symbols::symbol_drawings();
+            let report = match unwrap_some_folder(
+                &files,
+                &root_name,
+                CheckOptions {
+                    drawings: &drawings,
+                    external,
+                    catalog,
+                    verify_edits: false,
+                    collect_redundant_some: true,
+                    ..CheckOptions::default()
+                },
+                verify,
+                false,
+            ) {
+                Ok(report) => report,
+                Err(err) => {
+                    let lib_files = libraries.module_texts();
+                    return report_unwrap_some_error(out, asked.json, err, &files, &lib_files);
+                }
+            };
+            total_scanned = total_scanned.saturating_add(report.files_scanned);
+            for mut change in report.files {
+                let idx = disk_targets.len();
+                disk_targets.push((target.clone(), change.path.clone(), change.after.clone()));
+                change.index = idx;
+                combined_changes.push(change);
+            }
+            continue;
+        }
+
+        if !meta.file_type().is_dir() {
+            return said::say(
+                out,
+                asked.json,
+                &[Said::about(
+                    &said::NOT_FOLDER,
+                    shown.clone(),
+                    format!("`{shown}` is neither a `.pr` file nor a Primer folder"),
+                )],
+            );
+        }
+
+        let config = match load_project_config(target) {
+            Ok(cfg) => cfg,
+            Err(s) => return said::say(out, asked.json, &[s]),
+        };
+        if config.as_ref().is_some_and(|c| c.kind == ProjectKind::Lib) {
+            return said::say(
+                out,
+                asked.json,
+                &[Said::about_line(
+                    &said::BAD_VALUE,
+                    format!(
+                        "`{shown}` is a `[lib]` package; run `nux migrate unwrap-some-v1` on an `[app]` folder"
+                    ),
+                )],
+            );
+        }
+        let catalog = match &config {
+            Some(cfg) => match cfg.resolve_catalog(asked.platform) {
+                Ok(catalog) => catalog,
+                Err(msg) => {
+                    return said::say(
+                        out,
+                        asked.json,
+                        &[Said::about_line(&said::BAD_VALUE, msg)],
+                    );
+                }
+            },
+            None => match asked.platform {
+                Some(TargetPlatform::Standalone) => CatalogSpec::STANDALONE,
+                Some(TargetPlatform::Nuxie) | None => CatalogSpec::HOSTED,
+            },
+        };
+        let budget = config.as_ref().map_or(AdmissionBudget::Mobile, |c| c.budget);
+        let allow_hatches = config.as_ref().is_some_and(|c| c.host_hatches);
+        let libraries = match load_external_libraries(target, config.as_ref(), &asked.libs) {
+            Ok(libraries) => libraries,
+            Err(saids) => return said::say(out, asked.json, &saids),
+        };
+        let loaded = match load_excluding(target, &libraries.excluded_dirs) {
+            Ok(loaded) => loaded,
+            Err(saids) => return said::say(out, asked.json, &saids),
+        };
+        let host_modules: Vec<String> = config
+            .as_ref()
+            .map(|c| c.modules.keys().cloned().collect())
+            .unwrap_or_default();
+        let targets: Vec<String> = config
+            .as_ref()
+            .and_then(|c| c.targets.clone())
+            .unwrap_or_default();
+        let declared_capabilities: Option<Vec<String>> = config
+            .as_ref()
+            .and_then(|c| c.required_capabilities.clone());
+        let root_name = asked
+            .root
+            .clone()
+            .or_else(|| config.and_then(|c| c.root))
+            .unwrap_or_else(|| ROOT.to_owned());
+
+        let rows: Vec<Asset<'_>> = loaded
+            .assets
+            .iter()
+            .map(|(path, kind, bytes)| Asset {
+                path: path.as_str(),
+                kind: *kind,
+                bytes: *bytes,
+            })
+            .collect();
+        let owned_media = load_resolved_media(target, &loaded.assets);
+        let resolved_media: Vec<ResolvedMedia<'_>> =
+            owned_media.iter().map(OwnedResolvedMedia::as_resolved).collect();
+        let drawings = crate::symbols::symbol_drawings();
+        let pkg_buffers = libraries.graph.buffers();
+        let borrowed_pkgs = pkg_buffers.build(&libraries.graph);
+        let external = borrowed_pkgs.as_external_packages();
+        let module_tags: Vec<&str> = host_modules.iter().map(String::as_str).collect();
+        let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+        let cap_refs_storage: Option<Vec<&str>> = declared_capabilities
+            .as_ref()
+            .map(|caps| caps.iter().map(String::as_str).collect());
+        let host_features = HostFeatures {
+            allow_hatches,
+            allow_host_modules: !module_tags.is_empty(),
+            host_modules: &module_tags,
+        };
+
+        let report = match unwrap_some_folder(
+            &loaded.files,
+            &root_name,
+            CheckOptions {
+                assets: &rows,
+                drawings: &drawings,
+                media: &resolved_media,
+                external,
+                catalog,
+                budget,
+                host_features,
+                targets: &target_refs,
+                declared_capabilities: cap_refs_storage.as_deref(),
+                verify_edits: false,
+                preview_empty_root: false,
+                collect_redundant_some: true,
+            },
+            verify,
+            false,
+        ) {
+            Ok(report) => report,
+            Err(err) => {
+                let lib_files = libraries.module_texts();
+                return report_unwrap_some_error(
+                    out,
+                    asked.json,
+                    err,
+                    &loaded.files,
+                    &lib_files,
+                );
+            }
+        };
+
+        total_scanned = total_scanned.saturating_add(report.files_scanned);
+        let prefix = normalize_display(target);
+        let prefix_trimmed = prefix.trim_end_matches('/');
+        for mut change in report.files {
+            let mut disk_path = target.to_path_buf();
+            for part in change.path.split('/') {
+                disk_path.push(part);
+            }
+            if multi_folder && !prefix_trimmed.is_empty() && prefix_trimmed != "." {
+                change.path = format!("{prefix_trimmed}/{}", change.path);
+            }
+            let idx = disk_targets.len();
+            disk_targets.push((disk_path, change.path.clone(), change.after.clone()));
+            change.index = idx;
+            combined_changes.push(change);
+        }
+    }
+
+    combined_changes.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.index.cmp(&b.index)));
+    let report = MigrateReport {
+        codemod_id: "unwrap-some-v1",
+        files_scanned: total_scanned,
+        files: combined_changes,
+        reviews: Vec::new(),
+        markdown_blocks_scanned: 0,
+        markdown_blocks_changed: 0,
+    };
+
+    if asked.write {
+        for change in &report.files {
+            if let Some((disk_path, shown, after)) = disk_targets.get(change.index)
+                && let Err(said) = write_disk_file(disk_path, shown, after)
+            {
+                return said::say(out, asked.json, &[said]);
+            }
+        }
+    }
+
+    if asked.json {
+        let _ = writeln!(out, "{}", report.to_json(asked.write));
+    } else {
+        let text = render_text(&report, &[], asked.write, asked.diff);
+        let _ = out.write_all(text.as_bytes());
+    }
+    CLEAN
+}
+
+fn report_unwrap_some_error(
+    out: &mut dyn Write,
+    json: bool,
+    err: UnwrapSomeError,
+    files: &[(String, String)],
+    lib_files: &[(String, String)],
+) -> i32 {
+    let all_files: Vec<(&str, &str)> = files
+        .iter()
+        .chain(lib_files.iter())
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    match err {
+        UnwrapSomeError::BeforeCompileRefused(refused)
+        | UnwrapSomeError::PostCompileRefused(refused) => {
+            if json {
+                let _ = writeln!(
+                    out,
+                    "{{\"codemod\":\"unwrap-some-v1\",\"error\":{},\"refused\":{}}}",
+                    json_string("compilation failed"),
+                    refused.json()
+                );
+            } else {
+                let _ = out.write_all(refused.text(&all_files).as_bytes());
+            }
+        }
+        other => {
+            if json {
+                let _ = writeln!(
+                    out,
+                    "{{\"codemod\":\"unwrap-some-v1\",\"error\":{}}}",
+                    json_string(&other.to_string())
+                );
+            } else {
+                let _ = writeln!(out, "Migration failed: {other}");
+            }
+        }
+    }
+    REFUSED
 }
 
 struct DiscoveredFile {

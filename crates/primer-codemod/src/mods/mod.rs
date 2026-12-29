@@ -7,10 +7,12 @@
 mod capabilities_v1;
 mod ergonomics_v1;
 mod promote_dead_none_v1;
+pub mod unwrap_some_v1;
 
 pub use capabilities_v1::CapabilitiesV1;
 pub use ergonomics_v1::ErgonomicsV1;
 pub use promote_dead_none_v1::PromoteDeadNoneV1;
+pub use unwrap_some_v1::{UnwrapSomeError, UnwrapSomeV1, unwrap_some_folder};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -261,6 +263,7 @@ static DEDUPE_USES: DedupeUses = DedupeUses;
 static CAPABILITIES_V1: CapabilitiesV1 = CapabilitiesV1;
 static ERGONOMICS_V1: ErgonomicsV1 = ErgonomicsV1;
 static PROMOTE_DEAD_NONE_V1: PromoteDeadNoneV1 = PromoteDeadNoneV1;
+static UNWRAP_SOME_V1: UnwrapSomeV1 = UnwrapSomeV1;
 
 /// Every registered built-in codemod.
 pub const ALL: &[&dyn Codemod] = &[
@@ -269,6 +272,7 @@ pub const ALL: &[&dyn Codemod] = &[
     &CAPABILITIES_V1,
     &ERGONOMICS_V1,
     &PROMOTE_DEAD_NONE_V1,
+    &UNWRAP_SOME_V1,
 ];
 
 #[cfg(test)]

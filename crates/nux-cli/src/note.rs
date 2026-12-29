@@ -192,6 +192,7 @@ pub(crate) fn run_with_runner(args: &[OsString], out: &mut dyn Write, runner: &d
         None,
         false,
         false,
+        false,
         None,
         runner,
     );

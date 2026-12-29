@@ -253,6 +253,7 @@ fn check_folder(
             declared_capabilities: cap_refs_storage.as_deref(),
             verify_edits: false,
             preview_empty_root: false,
+            collect_redundant_some: false,
         },
         &root_name,
     ) {

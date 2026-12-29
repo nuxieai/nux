@@ -22,18 +22,28 @@ use nux_model3d::{AlphaMode, Model};
 use primer_compile::syntax::{Declaration, File, Parsed};
 use primer_compile::wgsl::{WgslAnalysis, WgslInputKind, WgslProblem, analyze};
 use primer_compile::{
-    LuauScriptInspection, WalkKind, inspect_luau, json_string, read as parse_primer, walk_file_in,
+    Asset, CheckOptions, LuauScriptInspection, ResolvedMedia, ServerReadGroup, WalkKind,
+    check_with_options, format_server_read_advisories_text, inspect_luau, json_string,
+    read as parse_primer, server_read_groups_json, walk_file_in,
 };
+use primer_folder::{AdmissionBudget, CatalogSpec, HostFeatures, ROOT};
 
 use crate::ask_eval::{
     EvalQuery, EvalReadKind, bad_flag_value, parse_bounds_targets, parse_eval_json,
     parse_timestamps, parse_viewport, run_eval,
 };
-use crate::check::ROOT_FLAG;
+use crate::check::{
+    ADVISORIES_FLAG, LIB_FLAG, OwnedResolvedMedia, PLATFORM_FLAG, ROOT_FLAG, STANDALONE_FLAG,
+    load_excluding, load_external_libraries, load_resolved_media, parse_lib_arg,
+    parse_platform_arg, resolve_cli_platform, resolve_source_file,
+};
 use crate::glb_budget::{GlbBudgetWarning, model_geometry_counts, single_model_budget_warnings};
+use crate::manifest_config::{ProjectKind, TargetPlatform, load_project_config};
 use crate::{CLEAN, JSON, REFUSED, asks_help, json_asked, lossy, said};
 
 pub const USAGE: &str = "  nux ask <path> [--json]  Inspect a `.wgsl` shader, `.luau` script, `.glb` (or self-contained `.gltf`) 3D model, audio clip, `.pr` source, or Experience folder.
+  nux ask <folder> --advisories [--root <name>] [--lib <pkg>=<dir>]... [--standalone | --platform <standalone|nuxie>] [--json]
+      Type-check a Primer folder and report non-blocking structural advisories (including independent server-read dependency groups).
   nux ask <folder> --eval <query_json> [--viewport WxH] [--root <name>] [--json]
       Headlessly evaluate a compiled Experience in `nux-engine` for exact layout `bounds` (`inside`), `text.size`, `path.length`, or `inputs` at `at` timestamps.
       `query_json` accepts target (`id`/`target`/`scene3d`/`element`/`text`/`path`/`shader`/`model3d`, or `targets` array / `\"*\"` for `bounds`), `read`, optional `at`, `viewport`, `prefersReducedMotion`/`reduceMotion`, `prefersColorScheme`/`dark`, `readTexts`, and interactive `steps` (`tap`, `pointerDown`/`Move`/`Up`/`Cancel`, `wait`/`at`, environment toggles).
@@ -933,6 +943,10 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     let mut at_override: Option<Vec<f64>> = None;
     let mut viewport_override: Option<(f32, f32)> = None;
     let mut root_override: Option<String> = None;
+    let mut advisories_mode = false;
+    let mut libs: Vec<(String, PathBuf)> = Vec::new();
+    let mut standalone_flag = false;
+    let mut platform_flag: Option<TargetPlatform> = None;
 
     let mut idx = 0usize;
     while let Some(arg) = args.get(idx) {
@@ -942,8 +956,34 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         }
         let text = lossy(arg);
         match text.as_str() {
+            ADVISORIES_FLAG => {
+                if advisories_mode {
+                    return said::say(
+                        out,
+                        json,
+                        &[said::Said::about_line(
+                            &said::FLAG_TWICE,
+                            format!("`{ADVISORIES_FLAG}` is given twice"),
+                        )],
+                    );
+                }
+                advisories_mode = true;
+            }
+            STANDALONE_FLAG => {
+                if standalone_flag {
+                    return said::say(
+                        out,
+                        json,
+                        &[said::Said::about_line(
+                            &said::FLAG_TWICE,
+                            format!("`{STANDALONE_FLAG}` is given twice"),
+                        )],
+                    );
+                }
+                standalone_flag = true;
+            }
             "--eval" | "--bounds" | "--text-size" | "--path-length" | "--inputs" | "--at"
-            | "--viewport" | ROOT_FLAG => {
+            | "--viewport" | ROOT_FLAG | LIB_FLAG | PLATFORM_FLAG => {
                 let Some(next) = args.get(idx) else {
                     return bad_flag_value(out, json, format!("`{text}` requires a value"));
                 };
@@ -1010,6 +1050,38 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
                         }
                         root_override = Some(val);
                     }
+                    LIB_FLAG => match parse_lib_arg(&val) {
+                        Ok((prefix, dir)) => {
+                            if libs.iter().any(|(existing, _)| existing == &prefix) {
+                                return said::say(
+                                    out,
+                                    json,
+                                    &[said::Said::about_line(
+                                        &said::FLAG_TWICE,
+                                        format!("`{LIB_FLAG}` is given twice for library `{prefix}`"),
+                                    )],
+                                );
+                            }
+                            libs.push((prefix, dir));
+                        }
+                        Err(s) => return said::say(out, json, &[s]),
+                    },
+                    PLATFORM_FLAG => {
+                        if platform_flag.is_some() {
+                            return said::say(
+                                out,
+                                json,
+                                &[said::Said::about_line(
+                                    &said::FLAG_TWICE,
+                                    format!("`{PLATFORM_FLAG}` is given twice"),
+                                )],
+                            );
+                        }
+                        match parse_platform_arg(&val) {
+                            Ok(platform) => platform_flag = Some(platform),
+                            Err(s) => return said::say(out, json, &[s]),
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1037,10 +1109,37 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         return said::say(out, json, &[said::Said::about_line(&said::NO_FOLDER, message)]);
     };
 
+    let platform = match resolve_cli_platform(standalone_flag, platform_flag) {
+        Ok(p) => p,
+        Err(s) => return said::say(out, json, &[s]),
+    };
+
     let is_eval_mode = eval_json_raw.is_some() || shortcut.is_some();
-    if !is_eval_mode && (at_override.is_some() || viewport_override.is_some() || root_override.is_some()) {
-        let message = "`--at`, `--viewport`, and `--root` require an evaluation query (`--eval`, `--bounds`, `--text-size`, `--path-length`, or `--inputs`)".to_owned();
+    if is_eval_mode && advisories_mode {
+        return bad_flag_value(
+            out,
+            json,
+            format!("`{ADVISORIES_FLAG}` cannot be combined with evaluation queries"),
+        );
+    }
+    if !is_eval_mode && (at_override.is_some() || viewport_override.is_some()) {
+        let message = "`--at` and `--viewport` require an evaluation query (`--eval`, `--bounds`, `--text-size`, `--path-length`, or `--inputs`)".to_owned();
         return said::say(out, json, &[said::Said::about_line(&said::UNKNOWN_FLAG, message)]);
+    }
+    if !is_eval_mode && !advisories_mode && (root_override.is_some() || !libs.is_empty() || platform.is_some()) {
+        let message = "`--root`, `--lib`, `--standalone`, and `--platform` require `--advisories` or an evaluation query (`--eval`, `--bounds`, `--text-size`, `--path-length`, or `--inputs`)".to_owned();
+        return said::say(out, json, &[said::Said::about_line(&said::UNKNOWN_FLAG, message)]);
+    }
+
+    if advisories_mode {
+        return run_advisories(
+            Path::new(target),
+            root_override.as_deref(),
+            &libs,
+            platform,
+            json,
+            out,
+        );
     }
 
     if is_eval_mode {
@@ -1284,6 +1383,11 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
         for (_, parsed) in &parsed_primers {
             summarize_primer_file(&parsed.file, &peer_refs, &mut primer_summary);
         }
+        let server_read_advisories = if source_errors.is_empty() {
+            best_effort_folder_advisories(path)
+        } else {
+            Vec::new()
+        };
 
         if json {
             let _ = write!(
@@ -1327,6 +1431,13 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
             write_string_array_json(out, &primer_summary.events);
             let _ = write!(out, ",\"elementIds\":");
             write_string_array_json(out, &primer_summary.element_ids);
+            if !server_read_advisories.is_empty() {
+                let _ = write!(
+                    out,
+                    ",\"advisories\":{{\"independent_server_reads\":{}}}",
+                    server_read_groups_json(&server_read_advisories)
+                );
+            }
             if !source_errors.is_empty() {
                 let _ = write!(out, ",\"errors\":[");
                 for (i, (rel, error)) in source_errors.iter().enumerate() {
@@ -1369,6 +1480,11 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
             for (rel, parsed) in &models {
                 write_model_text(out, rel, parsed);
             }
+            if !server_read_advisories.is_empty() {
+                let _ = out.write_all(
+                    format_server_read_advisories_text(&server_read_advisories).as_bytes(),
+                );
+            }
         }
         return if has_problems { REFUSED } else { CLEAN };
     }
@@ -1376,4 +1492,188 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     let label = path.display().to_string();
     let message = format!("`{label}` is neither a file nor a folder");
     said::say(out, json, &[said::Said::about(&said::NO_FOLDER, label, message)])
+}
+
+enum AdvisoryQueryOutcome {
+    Groups(Vec<ServerReadGroup>),
+    Refused(String),
+    CommandError(Vec<said::Said>),
+}
+
+fn query_folder_advisories(
+    folder: &Path,
+    root_override: Option<&str>,
+    cli_libs: &[(String, PathBuf)],
+    platform: Option<TargetPlatform>,
+    json: bool,
+) -> AdvisoryQueryOutcome {
+    if let Err(s) = crate::check::ensure_folder(folder) {
+        return AdvisoryQueryOutcome::CommandError(vec![s]);
+    }
+    let config = match load_project_config(folder) {
+        Ok(cfg) => cfg,
+        Err(s) => return AdvisoryQueryOutcome::CommandError(vec![s]),
+    };
+    if config.as_ref().is_some_and(|c| c.kind == ProjectKind::Lib) {
+        return AdvisoryQueryOutcome::CommandError(vec![said::Said::about_line(
+            &said::BAD_VALUE,
+            "`nux ask --advisories` runs on an `[app]` folder, not a `[lib]` package".to_owned(),
+        )]);
+    }
+    let catalog = match &config {
+        Some(cfg) => match cfg.resolve_catalog(platform) {
+            Ok(catalog) => catalog,
+            Err(msg) => {
+                return AdvisoryQueryOutcome::CommandError(vec![said::Said::about_line(
+                    &said::BAD_VALUE,
+                    msg,
+                )]);
+            }
+        },
+        None => match platform {
+            Some(TargetPlatform::Standalone) => CatalogSpec::STANDALONE,
+            Some(TargetPlatform::Nuxie) | None => CatalogSpec::HOSTED,
+        },
+    };
+    let budget = config.as_ref().map_or(AdmissionBudget::Mobile, |c| c.budget);
+    let allow_hatches = config.as_ref().is_some_and(|c| c.host_hatches);
+    let libraries = match load_external_libraries(folder, config.as_ref(), cli_libs) {
+        Ok(libraries) => libraries,
+        Err(s) => return AdvisoryQueryOutcome::CommandError(s),
+    };
+    let loaded = match load_excluding(folder, &libraries.excluded_dirs) {
+        Ok(loaded) => loaded,
+        Err(s) => return AdvisoryQueryOutcome::CommandError(s),
+    };
+    let host_modules: Vec<String> = config
+        .as_ref()
+        .map(|c| c.modules.keys().cloned().collect())
+        .unwrap_or_default();
+    let targets: Vec<String> = config
+        .as_ref()
+        .and_then(|c| c.targets.clone())
+        .unwrap_or_default();
+    let declared_capabilities: Option<Vec<String>> = config
+        .as_ref()
+        .and_then(|c| c.required_capabilities.clone());
+    let root_name = root_override
+        .map(str::to_owned)
+        .or_else(|| config.and_then(|c| c.root))
+        .unwrap_or_else(|| ROOT.to_owned());
+
+    let handed: Vec<(&str, &str)> = loaded
+        .files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let rows: Vec<Asset<'_>> = loaded
+        .assets
+        .iter()
+        .map(|(path, kind, bytes)| Asset {
+            path: path.as_str(),
+            kind: *kind,
+            bytes: *bytes,
+        })
+        .collect();
+    let owned_media = load_resolved_media(folder, &loaded.assets);
+    let resolved_media: Vec<ResolvedMedia<'_>> =
+        owned_media.iter().map(OwnedResolvedMedia::as_resolved).collect();
+    let drawings = crate::symbols::symbol_drawings();
+    let pkg_buffers = libraries.graph.buffers();
+    let borrowed_pkgs = pkg_buffers.build(&libraries.graph);
+    let external = borrowed_pkgs.as_external_packages();
+    let module_tags: Vec<&str> = host_modules.iter().map(String::as_str).collect();
+    let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+    let cap_refs_storage: Option<Vec<&str>> = declared_capabilities
+        .as_ref()
+        .map(|caps| caps.iter().map(String::as_str).collect());
+    let host_features = HostFeatures {
+        allow_hatches,
+        allow_host_modules: !module_tags.is_empty(),
+        host_modules: &module_tags,
+    };
+
+    match check_with_options(
+        &handed,
+        CheckOptions {
+            assets: &rows,
+            drawings: &drawings,
+            media: &resolved_media,
+            external,
+            catalog,
+            budget,
+            host_features,
+            targets: &target_refs,
+            declared_capabilities: cap_refs_storage.as_deref(),
+            verify_edits: false,
+            preview_empty_root: false,
+            collect_redundant_some: false,
+        },
+        &root_name,
+    ) {
+        Ok(checked) => {
+            let groups = checked
+                .server_read_advisories
+                .into_iter()
+                .map(|mut group| {
+                    group.file = resolve_source_file(&loaded.files, &group.file);
+                    group
+                })
+                .collect();
+            AdvisoryQueryOutcome::Groups(groups)
+        }
+        Err(refused) => {
+            let lib_files = libraries.module_texts();
+            let all_files: Vec<(&str, &str)> = loaded
+                .files
+                .iter()
+                .chain(lib_files.iter())
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            let rendered = if json {
+                format!("{}\n", refused.json())
+            } else {
+                refused.text(&all_files)
+            };
+            AdvisoryQueryOutcome::Refused(rendered)
+        }
+    }
+}
+
+fn best_effort_folder_advisories(folder: &Path) -> Vec<ServerReadGroup> {
+    match query_folder_advisories(folder, None, &[], None, false) {
+        AdvisoryQueryOutcome::Groups(groups) => groups,
+        AdvisoryQueryOutcome::Refused(_) | AdvisoryQueryOutcome::CommandError(_) => Vec::new(),
+    }
+}
+
+fn run_advisories(
+    folder: &Path,
+    root_override: Option<&str>,
+    cli_libs: &[(String, PathBuf)],
+    platform: Option<TargetPlatform>,
+    json: bool,
+    out: &mut dyn Write,
+) -> i32 {
+    match query_folder_advisories(folder, root_override, cli_libs, platform, json) {
+        AdvisoryQueryOutcome::Groups(groups) => {
+            if json {
+                let _ = writeln!(
+                    out,
+                    "{{\"folder\":{},\"advisories\":{{\"independent_server_reads\":{}}}}}",
+                    json_string(&folder.display().to_string()),
+                    server_read_groups_json(&groups)
+                );
+            } else {
+                let _ = writeln!(out, "folder {}", folder.display());
+                let _ = out.write_all(format_server_read_advisories_text(&groups).as_bytes());
+            }
+            CLEAN
+        }
+        AdvisoryQueryOutcome::Refused(rendered) => {
+            let _ = out.write_all(rendered.as_bytes());
+            REFUSED
+        }
+        AdvisoryQueryOutcome::CommandError(saids) => said::say(out, json, &saids),
+    }
 }
