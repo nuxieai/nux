@@ -316,9 +316,10 @@ pub(crate) struct Heard<'e> {
     /// Each use of the view, in its order, and what hides the record
     /// under its host.
     uses: Vec<(&'e UseDecl, Hidden)>,
-    /// Each `children` placement in the view: its parent row and what hides
-    /// text folded from passed content beneath it.
-    children: Vec<(Option<usize>, Hidden)>,
+    /// Each `children` placement in the view: its parent row, what hides text
+    /// folded from passed content beneath it, its slot name (`None` = default),
+    /// and its fallback children.
+    children: Vec<(Option<usize>, Hidden, Option<String>, &'e [ViewNode])>,
 }
 
 /// One node waiting to be read, in the element at its place among the
@@ -327,7 +328,7 @@ pub(crate) struct Heard<'e> {
 enum Pending<'e> {
     Element(&'e ElementDecl, Option<usize>, Hidden, Hidden),
     Use(&'e UseDecl, Hidden, Hidden),
-    Children(Option<usize>, Hidden, Hidden),
+    Children(Option<usize>, Hidden, Hidden, Option<String>, &'e [ViewNode]),
 }
 
 /// One element: its records, the label that reaches them, and what hides
@@ -531,12 +532,13 @@ fn holds_roles(meter: &Meter, program: &Checked, view: &[ViewNode], depth: u32) 
                     .as_ref()
                     .is_some_and(|(fill, _)| program.components.get(fill.0).is_none_or(|component| holds_roles(meter, program, &component.view, depth.saturating_add(1))))
                 || (!used.children.is_empty() && holds_roles(meter, program, &used.children, depth))
+                || meter.each(&used.named_slots).any(|sf| !sf.nodes.is_empty() && holds_roles(meter, program, &sf.nodes, depth))
         }
         ViewNode::If { then, otherwise, .. } => {
             holds_roles(meter, program, core::slice::from_ref(then.as_ref()), depth) || otherwise.as_deref().is_some_and(|side| holds_roles(meter, program, core::slice::from_ref(side), depth))
         }
         ViewNode::Match { cases, .. } => meter.each(cases).any(|case| holds_roles(meter, program, core::slice::from_ref(case.shows.as_ref()), depth)),
-        ViewNode::Children { .. } => false,
+        ViewNode::Children { fallback, .. } => !fallback.is_empty() && holds_roles(meter, program, fallback, depth),
     })
 }
 
@@ -564,7 +566,7 @@ pub(crate) fn unnamed(meter: &Meter, element: &ElementDecl) -> bool {
             return false;
         }
     }
-    for (parent, hidden) in meter.each(&heard.children) {
+    for (parent, hidden, _, _) in meter.each(&heard.children) {
         let above = parent.and_then(|parent| out.get(parent).copied()).unwrap_or(false);
         if !above && hidden.fixed() != Some(true) {
             return false;
@@ -573,14 +575,23 @@ pub(crate) fn unnamed(meter: &Meter, element: &ElementDecl) -> bool {
     true
 }
 
-/// Whether `element` is an unlabeled button (or pressable container) that has
-/// no own visible text or labeled image and relies on a visible `children`
-/// placeholder for its accessible name.
-pub(crate) fn needs_children_name(meter: &Meter, element: &ElementDecl) -> bool {
+/// If `element` is an unlabeled button (or pressable container) that has no own
+/// visible text or labeled image and relies on one or more visible `children`
+/// placeholders for its accessible name, returns each visible `(slot, fallback)`.
+pub(crate) fn button_direct_name_slots<'e>(
+    meter: &Meter,
+    element: &'e ElementDecl,
+    renders_children: &dyn Fn(usize, Option<&str>) -> bool,
+) -> Option<Vec<(Option<String>, &'e [ViewNode])>> {
     if !element.read_as_button() || element.label().is_some() {
-        return false;
+        return None;
     }
-    let heard = walk(meter, None, None, vec![Pending::Element(element, None, Hidden::default(), Hidden::default())]);
+    let heard = walk(
+        meter,
+        None,
+        Some(renders_children),
+        vec![Pending::Element(element, None, Hidden::default(), Hidden::default())],
+    );
     let mut out: Vec<bool> = Vec::with_capacity(heard.rows.len());
     for (at, row) in meter.each(heard.rows.iter().enumerate()) {
         let above = row.parent.and_then(|parent| out.get(parent).copied()).unwrap_or(false);
@@ -592,37 +603,29 @@ pub(crate) fn needs_children_name(meter: &Meter, element: &ElementDecl) -> bool 
         let image = at != 0 && row.roles & IMAGE != 0 && row.label.is_some();
         let text = row.text_hidden.as_ref().is_some_and(|hidden| hidden.fixed() != Some(true)) && row.may_speak();
         if image || text {
-            return false;
+            return None;
         }
     }
-    for (parent, hidden) in meter.each(&heard.children) {
+    let mut slots = Vec::new();
+    for (parent, hidden, slot_name, fallback) in meter.each(&heard.children) {
         let above = parent.and_then(|parent| out.get(parent).copied()).unwrap_or(false);
         if !above && hidden.fixed() != Some(true) {
-            return true;
+            slots.push((slot_name.clone(), *fallback));
         }
     }
-    false
+    if slots.is_empty() { None } else { Some(slots) }
 }
 
-/// Whether `nodes` (content passed into a slotted component's `children`)
-/// supplies at least one visible accessible name (speaking text, labeled image,
-/// or a forwarded `children` placeholder) outside nested buttons and hidden
-/// subtrees, descending into nested slotted uses whose receiver renders its
-/// `children` (`renders_children`).
-pub(crate) fn nodes_provide_name(meter: &Meter, nodes: &[ViewNode], renders_children: &dyn Fn(usize) -> bool) -> bool {
-    nodes_provide_name_inner(meter, nodes, true, renders_children)
-}
-
-/// Like [`nodes_provide_name`], but ignores `ViewNode::Children` placeholders
-/// so a forwarding wrapper only satisfies the button name on its own when it
-/// supplies speaking text or a labeled image directly.
-pub(crate) fn nodes_provide_own_name(meter: &Meter, nodes: &[ViewNode], renders_children: &dyn Fn(usize) -> bool) -> bool {
-    nodes_provide_name_inner(meter, nodes, false, renders_children)
-}
-
-fn nodes_provide_name_inner(meter: &Meter, nodes: &[ViewNode], allow_children: bool, renders_children: &dyn Fn(usize) -> bool) -> bool {
+/// Inspects `nodes` outside nested buttons and hidden subtrees: returns
+/// `(true, [])` when own speaking text or a labeled image is present, or
+/// `(false, visible_children_slots)` otherwise.
+pub(crate) fn nodes_direct_name_info<'e>(
+    meter: &Meter,
+    nodes: &'e [ViewNode],
+    renders_children: &dyn Fn(usize, Option<&str>) -> bool,
+) -> (bool, Vec<(Option<String>, &'e [ViewNode])>) {
     if nodes.is_empty() {
-        return false;
+        return (false, Vec::new());
     }
     let mut pending = Vec::new();
     pushed(meter, &mut pending, nodes, None, &Hidden::default(), &Hidden::default(), Some(renders_children));
@@ -638,18 +641,17 @@ fn nodes_provide_name_inner(meter: &Meter, nodes: &[ViewNode], allow_children: b
         let image = row.roles & IMAGE != 0 && row.label.is_some();
         let text = row.text_hidden.as_ref().is_some_and(|hidden| hidden.fixed() != Some(true)) && row.may_speak();
         if image || text {
-            return true;
+            return (true, Vec::new());
         }
     }
-    if allow_children {
-        for (parent, hidden) in meter.each(&heard.children) {
-            let above = parent.and_then(|parent| out.get(parent).copied()).unwrap_or(false);
-            if !above && hidden.fixed() != Some(true) {
-                return true;
-            }
+    let mut slots = Vec::new();
+    for (parent, hidden, slot_name, fallback) in meter.each(&heard.children) {
+        let above = parent.and_then(|parent| out.get(parent).copied()).unwrap_or(false);
+        if !above && hidden.fixed() != Some(true) {
+            slots.push((slot_name.clone(), *fallback));
         }
     }
-    false
+    (false, slots)
 }
 
 /// Each element of `nodes`, with each side of an `if`, pushed to be read
@@ -665,7 +667,7 @@ fn pushed<'e>(
     parent: Option<usize>,
     veil: &Hidden,
     texts: &Hidden,
-    renders_children: Option<&dyn Fn(usize) -> bool>,
+    renders_children: Option<&dyn Fn(usize, Option<&str>) -> bool>,
 ) {
     // In reverse, so the first is read first.
     for node in meter.each(nodes.iter().rev()) {
@@ -682,17 +684,27 @@ fn pushed_node<'e>(
     parent: Option<usize>,
     veil: &Hidden,
     texts: &Hidden,
-    renders_children: Option<&dyn Fn(usize) -> bool>,
+    renders_children: Option<&dyn Fn(usize, Option<&str>) -> bool>,
 ) {
     meter.charge(veil.ways.len().saturating_add(texts.ways.len()));
     match node {
         ViewNode::Element(element) => pending.push(Pending::Element(element, parent, veil.clone(), texts.clone())),
         ViewNode::Use(used) => {
-            if let Some(renders) = renders_children
-                && !used.children.is_empty()
-                && renders(used.component.0)
-            {
-                pushed(meter, pending, &used.children, parent, veil, texts, renders_children);
+            if let Some(renders) = renders_children {
+                let mut pushed_any = false;
+                for sf in meter.each(used.named_slots.iter().rev()) {
+                    if !sf.nodes.is_empty() && renders(used.component.0, Some(sf.name.text.as_str())) {
+                        pushed(meter, pending, &sf.nodes, parent, veil, texts, renders_children);
+                        pushed_any = true;
+                    }
+                }
+                if !used.children.is_empty() && renders(used.component.0, None) {
+                    pushed(meter, pending, &used.children, parent, veil, texts, renders_children);
+                    pushed_any = true;
+                }
+                if !pushed_any {
+                    pending.push(Pending::Use(used, veil.clone(), texts.clone()));
+                }
             } else {
                 pending.push(Pending::Use(used, veil.clone(), texts.clone()));
             }
@@ -700,11 +712,21 @@ fn pushed_node<'e>(
         ViewNode::For(row) => {
             if row.inline {
                 pushed(meter, pending, &row.body, parent, veil, texts, renders_children);
-            } else if let Some(renders) = renders_children
-                && !row.row.children.is_empty()
-                && renders(row.row.component.0)
-            {
-                pushed(meter, pending, &row.row.children, parent, veil, texts, renders_children);
+            } else if let Some(renders) = renders_children {
+                let mut pushed_any = false;
+                for sf in meter.each(row.row.named_slots.iter().rev()) {
+                    if !sf.nodes.is_empty() && renders(row.row.component.0, Some(sf.name.text.as_str())) {
+                        pushed(meter, pending, &sf.nodes, parent, veil, texts, renders_children);
+                        pushed_any = true;
+                    }
+                }
+                if !row.row.children.is_empty() && renders(row.row.component.0, None) {
+                    pushed(meter, pending, &row.row.children, parent, veil, texts, renders_children);
+                    pushed_any = true;
+                }
+                if !pushed_any {
+                    pending.push(Pending::Use(&row.row, veil.clone(), texts.clone()));
+                }
             } else {
                 pending.push(Pending::Use(&row.row, veil.clone(), texts.clone()));
             }
@@ -720,7 +742,13 @@ fn pushed_node<'e>(
                 pushed_node(meter, pending, &case.shows, parent, veil, texts, renders_children);
             }
         }
-        ViewNode::Children { .. } => pending.push(Pending::Children(parent, veil.clone(), texts.clone())),
+        ViewNode::Children { slot, fallback, .. } => pending.push(Pending::Children(
+            parent,
+            veil.clone(),
+            texts.clone(),
+            slot.as_ref().map(|n| n.text.clone()),
+            fallback.as_slice(),
+        )),
     }
 }
 
@@ -733,7 +761,7 @@ fn pushed_node<'e>(
 fn walk<'e>(
     meter: &Meter,
     program: Option<&'e Checked>,
-    renders_children: Option<&dyn Fn(usize) -> bool>,
+    renders_children: Option<&dyn Fn(usize, Option<&str>) -> bool>,
     mut pending: Vec<Pending<'e>>,
 ) -> Heard<'e> {
     let mut rows: Vec<Row<'e>> = Vec::new();
@@ -749,8 +777,8 @@ fn walk<'e>(
                 uses.push((used, hidden));
                 continue;
             }
-            Pending::Children(parent, veil, texts) => {
-                children.push((parent, veil.or(meter, texts)));
+            Pending::Children(parent, veil, texts, slot_name, fallback) => {
+                children.push((parent, veil.or(meter, texts), slot_name, fallback));
                 continue;
             }
         };

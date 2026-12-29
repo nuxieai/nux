@@ -385,7 +385,9 @@ mod since_combined;
 mod since_shown;
 mod since_stale;
 mod size_in_derive;
+mod slot_name_conflict;
 mod slot_root;
+mod slot_twice;
 mod source_sent;
 mod stack_empty_asked;
 mod stack_key;
@@ -516,6 +518,7 @@ mod theme_circle;
 mod time_of_day_form;
 mod transferable_on_use;
 mod transferable_page;
+mod transferable_slot;
 mod transient_handed_in;
 mod transition_bound;
 mod transition_chosen;
@@ -548,10 +551,14 @@ mod video_source;
 mod video_value;
 mod view_children_form;
 mod view_children_no_slot;
+mod view_children_twice;
 mod view_event;
 mod view_if_one_element;
 mod view_match;
 mod view_part;
+mod view_slot_outside_use;
+mod view_slot_twice;
+mod view_slot_unknown;
 mod view_unknown_attribute;
 mod view_unknown_tag;
 mod view_use_attribute;
@@ -949,7 +956,9 @@ pub mod public {
     pub use super::since_shown::SINCE_SHOWN;
     pub use super::since_stale::SINCE_STALE;
     pub use super::size_in_derive::SIZE_IN_DERIVE;
+    pub use super::slot_name_conflict::SLOT_NAME_CONFLICT;
     pub use super::slot_root::SLOT_ROOT;
+    pub use super::slot_twice::SLOT_TWICE;
     pub use super::source_sent::SOURCE_SENT;
     pub use super::stack_empty_asked::STACK_EMPTY_ASKED;
     pub use super::stack_key::STACK_KEY;
@@ -1080,6 +1089,7 @@ pub mod public {
     pub use super::time_of_day_form::TIME_OF_DAY_FORM;
     pub use super::transferable_on_use::TRANSFERABLE_ON_USE;
     pub use super::transferable_page::TRANSFERABLE_PAGE;
+    pub use super::transferable_slot::TRANSFERABLE_SLOT;
     pub use super::transient_handed_in::TRANSIENT_HANDED_IN;
     pub use super::transition_bound::TRANSITION_BOUND;
     pub use super::transition_chosen::TRANSITION_CHOSEN;
@@ -1112,10 +1122,14 @@ pub mod public {
     pub use super::video_value::VIDEO_VALUE;
     pub use super::view_children_form::VIEW_CHILDREN_FORM;
     pub use super::view_children_no_slot::VIEW_CHILDREN_NO_SLOT;
+    pub use super::view_children_twice::VIEW_CHILDREN_TWICE;
     pub use super::view_event::VIEW_EVENT;
     pub use super::view_if_one_element::VIEW_IF_ONE_ELEMENT;
     pub use super::view_match::VIEW_MATCH;
     pub use super::view_part::VIEW_PART;
+    pub use super::view_slot_outside_use::VIEW_SLOT_OUTSIDE_USE;
+    pub use super::view_slot_twice::VIEW_SLOT_TWICE;
+    pub use super::view_slot_unknown::VIEW_SLOT_UNKNOWN;
     pub use super::view_unknown_attribute::VIEW_UNKNOWN_ATTRIBUTE;
     pub use super::view_unknown_tag::VIEW_UNKNOWN_TAG;
     pub use super::view_use_attribute::VIEW_USE_ATTRIBUTE;
@@ -1514,7 +1528,9 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(since_shown::ORDER), since_shown::SINCE_SHOWN),
     (Some(since_stale::ORDER), since_stale::SINCE_STALE),
     (Some(size_in_derive::ORDER), size_in_derive::SIZE_IN_DERIVE),
+    (Some(slot_name_conflict::ORDER), slot_name_conflict::SLOT_NAME_CONFLICT),
     (Some(slot_root::ORDER), slot_root::SLOT_ROOT),
+    (Some(slot_twice::ORDER), slot_twice::SLOT_TWICE),
     (Some(source_sent::ORDER), source_sent::SOURCE_SENT),
     (Some(stack_empty_asked::ORDER), stack_empty_asked::STACK_EMPTY_ASKED),
     (Some(stack_key::ORDER), stack_key::STACK_KEY),
@@ -1645,6 +1661,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(time_of_day_form::ORDER), time_of_day_form::TIME_OF_DAY_FORM),
     (Some(transferable_on_use::ORDER), transferable_on_use::TRANSFERABLE_ON_USE),
     (Some(transferable_page::ORDER), transferable_page::TRANSFERABLE_PAGE),
+    (Some(transferable_slot::ORDER), transferable_slot::TRANSFERABLE_SLOT),
     (Some(transient_handed_in::ORDER), transient_handed_in::TRANSIENT_HANDED_IN),
     (Some(transition_bound::ORDER), transition_bound::TRANSITION_BOUND),
     (Some(transition_chosen::ORDER), transition_chosen::TRANSITION_CHOSEN),
@@ -1677,10 +1694,14 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (None, video_value::VIDEO_VALUE),
     (Some(view_children_form::ORDER), view_children_form::VIEW_CHILDREN_FORM),
     (Some(view_children_no_slot::ORDER), view_children_no_slot::VIEW_CHILDREN_NO_SLOT),
+    (Some(view_children_twice::ORDER), view_children_twice::VIEW_CHILDREN_TWICE),
     (Some(view_event::ORDER), view_event::VIEW_EVENT),
     (Some(view_if_one_element::ORDER), view_if_one_element::VIEW_IF_ONE_ELEMENT),
     (Some(view_match::ORDER), view_match::VIEW_MATCH),
     (Some(view_part::ORDER), view_part::VIEW_PART),
+    (Some(view_slot_outside_use::ORDER), view_slot_outside_use::VIEW_SLOT_OUTSIDE_USE),
+    (Some(view_slot_twice::ORDER), view_slot_twice::VIEW_SLOT_TWICE),
+    (Some(view_slot_unknown::ORDER), view_slot_unknown::VIEW_SLOT_UNKNOWN),
     (Some(view_unknown_attribute::ORDER), view_unknown_attribute::VIEW_UNKNOWN_ATTRIBUTE),
     (Some(view_unknown_tag::ORDER), view_unknown_tag::VIEW_UNKNOWN_TAG),
     (Some(view_use_attribute::ORDER), view_use_attribute::VIEW_USE_ATTRIBUTE),
@@ -2164,7 +2185,9 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/since_shown.rs", since_shown::SINCE_SHOWN),
     ("src/refusals/kinds/since_stale.rs", since_stale::SINCE_STALE),
     ("src/refusals/kinds/size_in_derive.rs", size_in_derive::SIZE_IN_DERIVE),
+    ("src/refusals/kinds/slot_name_conflict.rs", slot_name_conflict::SLOT_NAME_CONFLICT),
     ("src/refusals/kinds/slot_root.rs", slot_root::SLOT_ROOT),
+    ("src/refusals/kinds/slot_twice.rs", slot_twice::SLOT_TWICE),
     ("src/refusals/kinds/source_sent.rs", source_sent::SOURCE_SENT),
     ("src/refusals/kinds/stack_empty_asked.rs", stack_empty_asked::STACK_EMPTY_ASKED),
     ("src/refusals/kinds/stack_key.rs", stack_key::STACK_KEY),
@@ -2295,6 +2318,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/time_of_day_form.rs", time_of_day_form::TIME_OF_DAY_FORM),
     ("src/refusals/kinds/transferable_on_use.rs", transferable_on_use::TRANSFERABLE_ON_USE),
     ("src/refusals/kinds/transferable_page.rs", transferable_page::TRANSFERABLE_PAGE),
+    ("src/refusals/kinds/transferable_slot.rs", transferable_slot::TRANSFERABLE_SLOT),
     ("src/refusals/kinds/transient_handed_in.rs", transient_handed_in::TRANSIENT_HANDED_IN),
     ("src/refusals/kinds/transition_bound.rs", transition_bound::TRANSITION_BOUND),
     ("src/refusals/kinds/transition_chosen.rs", transition_chosen::TRANSITION_CHOSEN),
@@ -2327,10 +2351,14 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/video_value.rs", video_value::VIDEO_VALUE),
     ("src/refusals/kinds/view_children_form.rs", view_children_form::VIEW_CHILDREN_FORM),
     ("src/refusals/kinds/view_children_no_slot.rs", view_children_no_slot::VIEW_CHILDREN_NO_SLOT),
+    ("src/refusals/kinds/view_children_twice.rs", view_children_twice::VIEW_CHILDREN_TWICE),
     ("src/refusals/kinds/view_event.rs", view_event::VIEW_EVENT),
     ("src/refusals/kinds/view_if_one_element.rs", view_if_one_element::VIEW_IF_ONE_ELEMENT),
     ("src/refusals/kinds/view_match.rs", view_match::VIEW_MATCH),
     ("src/refusals/kinds/view_part.rs", view_part::VIEW_PART),
+    ("src/refusals/kinds/view_slot_outside_use.rs", view_slot_outside_use::VIEW_SLOT_OUTSIDE_USE),
+    ("src/refusals/kinds/view_slot_twice.rs", view_slot_twice::VIEW_SLOT_TWICE),
+    ("src/refusals/kinds/view_slot_unknown.rs", view_slot_unknown::VIEW_SLOT_UNKNOWN),
     ("src/refusals/kinds/view_unknown_attribute.rs", view_unknown_attribute::VIEW_UNKNOWN_ATTRIBUTE),
     ("src/refusals/kinds/view_unknown_tag.rs", view_unknown_tag::VIEW_UNKNOWN_TAG),
     ("src/refusals/kinds/view_use_attribute.rs", view_use_attribute::VIEW_USE_ATTRIBUTE),
@@ -3227,7 +3255,9 @@ const _: () = {
     let _: u32 = since_shown::ORDER;
     let _: u32 = since_stale::ORDER;
     let _: u32 = size_in_derive::ORDER;
+    let _: u32 = slot_name_conflict::ORDER;
     let _: u32 = slot_root::ORDER;
+    let _: u32 = slot_twice::ORDER;
     let _: u32 = source_sent::ORDER;
     let _: u32 = stack_empty_asked::ORDER;
     let _: &[&str] = stack_empty_asked::WRITTEN;
@@ -3430,6 +3460,7 @@ const _: () = {
     let _: u32 = transferable_on_use::ORDER;
     let _: bool = transferable_on_use::READER;
     let _: u32 = transferable_page::ORDER;
+    let _: u32 = transferable_slot::ORDER;
     let _: u32 = transient_handed_in::ORDER;
     let _: u32 = transition_bound::ORDER;
     let _: u32 = transition_chosen::ORDER;
@@ -3464,6 +3495,7 @@ const _: () = {
     let _: &[&str] = value_unquoted::WRITTEN;
     let _: u32 = view_children_form::ORDER;
     let _: u32 = view_children_no_slot::ORDER;
+    let _: u32 = view_children_twice::ORDER;
     let _: u32 = view_event::ORDER;
     let _: u32 = view_if_one_element::ORDER;
     let _: u32 = view_match::ORDER;
@@ -3471,6 +3503,9 @@ const _: () = {
     let _: &[&str] = view_match::WRITTEN;
     let _: u32 = view_part::ORDER;
     let _: &[&str] = view_part::WRITTEN;
+    let _: u32 = view_slot_outside_use::ORDER;
+    let _: u32 = view_slot_twice::ORDER;
+    let _: u32 = view_slot_unknown::ORDER;
     let _: u32 = view_unknown_attribute::ORDER;
     let _: &[&str] = view_unknown_attribute::WRITTEN;
     let _: u32 = view_unknown_tag::ORDER;

@@ -6,28 +6,55 @@
 //! allocation and zero overhead.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::check::meter::Meter;
 use crate::checked::{
     AttributeDecl, Call, Checked, ComponentDecl, ComponentId, Content, ElementDecl, Environed, Expr, ExprKind, FaceDecl, FieldDecl, Fill,
     ForDecl, Part, Press, Read, RouterCall, Scheme, Shown, Step as ActionStep, Ty, UseDecl, ViewNode,
 };
-use crate::syntax::{Name, Span};
+use crate::syntax::{Name, Pos, Span};
 use crate::words;
 
-/// Lower all non-empty `UseDecl::children` in `program` into synthetic
-/// wholly-made `ComponentDecl`s attached via `UseDecl::slot_fill` (or via a
-/// specialized receiver clone when the receiver has dynamic `color=` around
-/// `children` or multiple `children` placements with differing contexts).
+/// Metadata recorded during slot lowering for test path resolution in
+/// [`super::test`]. Kept internal to `emit` so [`Checked`] stays untouched.
+#[derive(Default)]
+pub(super) struct LoweredInfo {
+    /// Checked component ids (in the lowered program) that underwent
+    /// enhanced-slot specialization or finalization, where fallback
+    /// replacement may prune elements/uses.
+    pub(super) specialized: HashSet<ComponentId>,
+    /// `(lowered_checked_comp, if_span)` for every `ViewNode::If` whose empty
+    /// `then` branch was dropped and `else` branch promoted to arm `0` under a
+    /// negated condition.
+    pub(super) flipped_ifs: HashSet<(ComponentId, Span)>,
+    /// `owner_checked_comp -> Vec<(fb_use_span, fb_checked_comp)>` for packed
+    /// synthetic fallback components (`$fb_K`) introduced in place of multi-node
+    /// or control-flow fallback arms.
+    pub(super) fallback_uses: HashMap<ComponentId, Vec<(Span, ComponentId)>>,
+    /// Set of synthetic `$fb_K` fallback components created by `pack_branch_node`.
+    fallback_components: HashSet<ComponentId>,
+}
+
+/// Lower all non-empty `UseDecl::children` and named slots in `program` into
+/// synthetic wholly-made `ComponentDecl`s attached via `UseDecl::slot_fill`
+/// (or via a specialized receiver clone when needed).
 pub(super) fn lower<'p>(program: &'p Checked, meter: &Meter) -> Cow<'p, Checked> {
+    lower_with_info(program, meter).0
+}
+
+pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'p, Checked>, LoweredInfo) {
     if !needs_lowering(program, meter) {
-        return Cow::Borrowed(program);
+        return (Cow::Borrowed(program), LoweredInfo::default());
     }
     let mut out = program.clone();
+    let mut info = LoweredInfo::default();
     let original_count = program.components.len();
     let mut extra: Vec<ComponentDecl> = Vec::new();
     for comp_idx in meter.each(0..original_count) {
+        if receiver_uses_enhanced_slots(program, meter, comp_idx) {
+            continue;
+        }
         let Some(caller) = program.components.get(comp_idx) else { continue };
         let Some(view) = out.components.get_mut(comp_idx).map(|c| core::mem::take(&mut c.view)) else {
             continue;
@@ -40,6 +67,7 @@ pub(super) fn lower<'p>(program: &'p Checked, meter: &Meter) -> Cow<'p, Checked>
             original_count,
             &mut extra,
             &mut out.matched,
+            &mut info,
             &mut view,
             0,
             0,
@@ -68,13 +96,165 @@ pub(super) fn lower<'p>(program: &'p Checked, meter: &Meter) -> Cow<'p, Checked>
             }
         }
     }
+    // Finalize any unspecialized original enhanced components (e.g. unplaced
+    // editor artboards): materialize fallback nodes and lower inner uses.
+    for comp_idx in meter.each(0..original_count) {
+        if meter.out() {
+            break;
+        }
+        if !receiver_uses_enhanced_slots(program, meter, comp_idx) {
+            continue;
+        }
+        let Some(comp) = out.components.get_mut(comp_idx) else {
+            continue;
+        };
+        let mut view = core::mem::take(&mut comp.view);
+        comp.slots = Vec::new();
+        let empty_slots: BTreeMap<Option<String>, SlotSpec> = BTreeMap::new();
+        let mut direct_uses = Vec::new();
+        let mut fwd_spans = Vec::new();
+        let mut flipped = Vec::new();
+        specialize_slots_in_nodes(
+            program,
+            meter,
+            comp,
+            &empty_slots,
+            original_count,
+            &mut extra,
+            &mut out.matched,
+            &mut info,
+            &mut view,
+            false,
+            0,
+            0,
+            &mut direct_uses,
+            &mut fwd_spans,
+            &mut flipped,
+        );
+        lower_nodes(
+            program,
+            meter,
+            comp,
+            original_count,
+            &mut extra,
+            &mut out.matched,
+            &mut info,
+            &mut view,
+            0,
+            0,
+        );
+        comp.view = view;
+        let cid = ComponentId(comp_idx);
+        info.specialized.insert(cid);
+        for span in meter.each(flipped) {
+            info.flipped_ifs.insert((cid, span));
+        }
+    }
     out.components.append(&mut extra);
-    Cow::Owned(out)
+    if !info.fallback_components.is_empty() {
+        for comp_idx in meter.each(0..out.components.len()) {
+            if let Some(comp) = out.components.get(comp_idx) {
+                let mut found = Vec::new();
+                collect_fallback_uses_in_nodes(meter, &info.fallback_components, &comp.view, &mut found);
+                if !found.is_empty() {
+                    info.fallback_uses.insert(ComponentId(comp_idx), found);
+                }
+            }
+        }
+    }
+    (Cow::Owned(out), info)
+}
+
+fn component_uses_enhanced_slots(comp: &ComponentDecl) -> bool {
+    comp.slots.iter().any(|s| s.name.is_some() || s.has_fallback)
+}
+
+fn receiver_uses_enhanced_slots(program: &Checked, meter: &Meter, comp_idx: usize) -> bool {
+    let mut visited = Vec::new();
+    receiver_uses_enhanced_slots_rec(program, meter, comp_idx, &mut visited)
+}
+
+fn receiver_uses_enhanced_slots_rec(
+    program: &Checked,
+    meter: &Meter,
+    comp_idx: usize,
+    visited: &mut Vec<usize>,
+) -> bool {
+    meter.charge(visited.len().saturating_add(1));
+    if visited.contains(&comp_idx) || visited.len() > program.max_view_depth() as usize {
+        return false;
+    }
+    let Some(comp) = program.components.get(comp_idx) else {
+        return false;
+    };
+    if component_uses_enhanced_slots(comp) {
+        return true;
+    }
+    visited.push(comp_idx);
+    let forwarded = nodes_forward_to_enhanced(program, meter, &comp.view, visited);
+    visited.pop();
+    forwarded
+}
+
+fn nodes_forward_to_enhanced(
+    program: &Checked,
+    meter: &Meter,
+    nodes: &[ViewNode],
+    visited: &mut Vec<usize>,
+) -> bool {
+    let mut stack: Vec<&ViewNode> = meter.each(nodes).collect();
+    // unmetered: each node pushed once after being metered
+    while let Some(node) = stack.pop() {
+        match node {
+            ViewNode::Element(el) => stack.extend(meter.each(&el.children)),
+            ViewNode::Use(used) => {
+                if meter.each(&used.named_slots).any(|sf| nodes_have_children_placeholder(meter, &sf.nodes))
+                    || (nodes_have_children_placeholder(meter, &used.children)
+                        && receiver_uses_enhanced_slots_rec(program, meter, used.component.0, visited))
+                {
+                    return true;
+                }
+                stack.extend(meter.each(&used.children));
+                for sf in meter.each(&used.named_slots) {
+                    stack.extend(meter.each(&sf.nodes));
+                }
+            }
+            ViewNode::For(row) => {
+                if row.inline {
+                    stack.extend(meter.each(&row.body));
+                } else {
+                    if meter.each(&row.row.named_slots).any(|sf| nodes_have_children_placeholder(meter, &sf.nodes))
+                        || (nodes_have_children_placeholder(meter, &row.row.children)
+                            && receiver_uses_enhanced_slots_rec(program, meter, row.row.component.0, visited))
+                    {
+                        return true;
+                    }
+                    stack.extend(meter.each(&row.row.children));
+                    for sf in meter.each(&row.row.named_slots) {
+                        stack.extend(meter.each(&sf.nodes));
+                    }
+                }
+            }
+            ViewNode::If { then, otherwise, .. } => {
+                stack.push(then);
+                if let Some(otherwise) = otherwise {
+                    stack.push(otherwise);
+                }
+            }
+            ViewNode::Match { cases, .. } => {
+                for case in meter.each(cases) {
+                    stack.push(&case.shows);
+                }
+            }
+            ViewNode::Children { fallback, .. } => stack.extend(meter.each(fallback)),
+        }
+    }
+    false
 }
 
 fn needs_lowering(program: &Checked, meter: &Meter) -> bool {
     for comp in meter.each(&program.components) {
-        if nodes_need_lowering(&comp.view, meter) {
+        if component_uses_enhanced_slots(comp) || nodes_need_lowering(&comp.view, meter) {
             return true;
         }
     }
@@ -88,12 +268,12 @@ fn nodes_need_lowering(nodes: &[ViewNode], meter: &Meter) -> bool {
         match node {
             ViewNode::Element(el) => stack.extend(meter.each(&el.children)),
             ViewNode::Use(used) => {
-                if !used.children.is_empty() {
+                if !used.children.is_empty() || !used.named_slots.is_empty() {
                     return true;
                 }
             }
             ViewNode::For(row) => {
-                if row.inline || !row.row.children.is_empty() {
+                if row.inline || !row.row.children.is_empty() || !row.row.named_slots.is_empty() {
                     return true;
                 }
             }
@@ -108,12 +288,64 @@ fn nodes_need_lowering(nodes: &[ViewNode], meter: &Meter) -> bool {
                     stack.push(&case.shows);
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { slot, fallback, .. } => {
+                if slot.is_some() || !fallback.is_empty() {
+                    return true;
+                }
+            }
         }
     }
     false
 }
 
+fn collect_fallback_uses_in_nodes(
+    meter: &Meter,
+    fb_components: &HashSet<ComponentId>,
+    nodes: &[ViewNode],
+    out: &mut Vec<(Span, ComponentId)>,
+) {
+    for node in meter.each(nodes) {
+        match node {
+            ViewNode::Element(el) => collect_fallback_uses_in_nodes(meter, fb_components, &el.children, out),
+            ViewNode::Use(used) => {
+                if fb_components.contains(&used.component) {
+                    out.push((used.span, used.component));
+                }
+                collect_fallback_uses_in_nodes(meter, fb_components, &used.children, out);
+                for sf in meter.each(&used.named_slots) {
+                    collect_fallback_uses_in_nodes(meter, fb_components, &sf.nodes, out);
+                }
+            }
+            ViewNode::If { then, otherwise, .. } => {
+                collect_fallback_uses_in_nodes(meter, fb_components, core::slice::from_ref(then.as_ref()), out);
+                if let Some(side) = otherwise {
+                    collect_fallback_uses_in_nodes(meter, fb_components, core::slice::from_ref(side.as_ref()), out);
+                }
+            }
+            ViewNode::Match { cases, .. } => {
+                for case in meter.each(cases) {
+                    collect_fallback_uses_in_nodes(meter, fb_components, core::slice::from_ref(&case.shows), out);
+                }
+            }
+            ViewNode::For(row) => {
+                if row.inline {
+                    collect_fallback_uses_in_nodes(meter, fb_components, &row.body, out);
+                } else {
+                    if fb_components.contains(&row.row.component) {
+                        out.push((row.row.span, row.row.component));
+                    }
+                    collect_fallback_uses_in_nodes(meter, fb_components, &row.row.children, out);
+                    for sf in meter.each(&row.row.named_slots) {
+                        collect_fallback_uses_in_nodes(meter, fb_components, &sf.nodes, out);
+                    }
+                }
+            }
+            ViewNode::Children { fallback, .. } => collect_fallback_uses_in_nodes(meter, fb_components, fallback, out),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lower_nodes(
     program: &Checked,
     meter: &Meter,
@@ -121,6 +353,7 @@ fn lower_nodes(
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
     matched_exprs: &mut [Option<Expr>],
+    info: &mut LoweredInfo,
     nodes: &mut [ViewNode],
     in_for: u32,
     spec_depth: usize,
@@ -131,10 +364,10 @@ fn lower_nodes(
     for node in meter.each(nodes.iter_mut()) {
         match node {
             ViewNode::Element(el) => {
-                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, &mut el.children, in_for, spec_depth);
+                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, info, &mut el.children, in_for, spec_depth);
             }
             ViewNode::Use(used) => {
-                lower_use(program, meter, caller, base_components, extra, matched_exprs, used, in_for, spec_depth);
+                lower_use(program, meter, caller, base_components, extra, matched_exprs, info, used, in_for, spec_depth);
             }
             ViewNode::For(row) => {
                 lower_for(
@@ -144,6 +377,7 @@ fn lower_nodes(
                     base_components,
                     extra,
                     matched_exprs,
+                    info,
                     row,
                     in_for,
                     spec_depth,
@@ -157,6 +391,7 @@ fn lower_nodes(
                     base_components,
                     extra,
                     matched_exprs,
+                    info,
                     core::slice::from_mut(then.as_mut()),
                     in_for,
                     spec_depth,
@@ -169,6 +404,7 @@ fn lower_nodes(
                         base_components,
                         extra,
                         matched_exprs,
+                        info,
                         core::slice::from_mut(otherwise.as_mut()),
                         in_for,
                         spec_depth,
@@ -184,13 +420,16 @@ fn lower_nodes(
                         base_components,
                         extra,
                         matched_exprs,
+                        info,
                         core::slice::from_mut(case.shows.as_mut()),
                         in_for,
                         spec_depth,
                     );
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, info, fallback, in_for, spec_depth);
+            }
         }
     }
 }
@@ -203,6 +442,7 @@ fn lower_for(
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
     matched_exprs: &mut [Option<Expr>],
+    info: &mut LoweredInfo,
     rows: &mut ForDecl,
     in_for: u32,
     spec_depth: usize,
@@ -215,6 +455,7 @@ fn lower_for(
             base_components,
             extra,
             matched_exprs,
+            info,
             &mut rows.row,
             in_for.saturating_add(1),
             spec_depth,
@@ -249,6 +490,7 @@ fn lower_for(
         explicitly_exported: false,
         transferable: None,
         slot: cap.has_children.then_some(rows.span),
+        slots: Vec::new(),
         slot_fill: None,
         slot_uses: Vec::new(),
         props: cap.props,
@@ -267,8 +509,6 @@ fn lower_for(
         tests: Vec::new(),
         animator: None,
     };
-    // Lower any nested inline `for`s and slotted `use`s inside `body` with the
-    // synthetic row component as `caller`.
     lower_nodes(
         program,
         meter,
@@ -276,6 +516,7 @@ fn lower_for(
         base_components,
         extra,
         matched_exprs,
+        info,
         &mut body,
         0,
         spec_depth,
@@ -304,12 +545,14 @@ fn lower_for(
         scheme: None,
         server: false,
         children: if cap.has_children {
-            vec![ViewNode::Children { span: rows.span }]
+            vec![ViewNode::Children { span: rows.span, slot: None, fallback: Vec::new() }]
         } else {
             Vec::new()
         },
+        named_slots: Vec::new(),
         slot_fill: None,
         slot_target: None,
+        named_slot_targets: Vec::new(),
         placement_carrier: false,
     };
     rows.inline = false;
@@ -321,6 +564,7 @@ fn lower_for(
             base_components,
             extra,
             matched_exprs,
+            info,
             &mut rows.row,
             in_for.saturating_add(1),
             spec_depth,
@@ -328,22 +572,33 @@ fn lower_for(
     }
 }
 
+struct BuiltSlotFill {
+    id: ComponentId,
+    name: String,
+    props: Vec<FieldDecl>,
+    fills: Vec<Fill>,
+    has_children: bool,
+}
+
+/// Shared synthetic `$slot_*` component builder used by both `lower_use`
+/// (bare default slot) and `lower_enhanced_use` (named slots / fallbacks).
 #[allow(clippy::too_many_arguments)]
-fn lower_use(
+fn build_slot_fill_component(
     program: &Checked,
     meter: &Meter,
     caller: &ComponentDecl,
     base_components: usize,
     extra: &mut Vec<ComponentDecl>,
     matched_exprs: &mut [Option<Expr>],
-    used: &mut UseDecl,
+    info: &mut LoweredInfo,
+    slot_span: Span,
+    name_span: Span,
+    mut body: Vec<ViewNode>,
+    slot_fill_owner: Option<ComponentId>,
+    clone_props: bool,
     in_for: u32,
     spec_depth: usize,
-) {
-    if used.children.is_empty() || meter.out() {
-        return;
-    }
-    let mut children = core::mem::take(&mut used.children);
+) -> BuiltSlotFill {
     let mut cap = Capture {
         meter,
         caller,
@@ -356,22 +611,11 @@ fn lower_use(
         capture_params_below: (in_for as usize).saturating_mul(2),
         has_children: false,
     };
-    cap.rewrite_nodes(&mut children, matched_exprs);
-
-    // Never specialize a `transferable` receiver: both ends of a `move` must
-    // share the same `ComponentId` so `moves::carry` preserves live state.
-    let receiver_opt = program.components.get(used.component.0);
-    let wants_specialize = receiver_opt.is_some_and(|r| r.transferable.is_none())
-        && spec_depth < program.max_view_depth() as usize
-        && receiver_needs_specialization(program, meter, used.component.0);
-    // Charge the full receiver clone cost before allocating `spec_comp` so
-    // repeated specialization cannot bypass the compiler work budget.
-    let specialize = wants_specialize
-        && receiver_opt.is_some_and(|receiver| charge_component_clone(meter, receiver));
+    cap.rewrite_nodes(&mut body, matched_exprs);
 
     let provisional_name = format!("{}$slot_{}", caller.name.text, extra.len());
     meter.charge(provisional_name.len().saturating_add(1));
-    let spec_props = if specialize {
+    let spec_props = if clone_props {
         meter.charge(cap.props.len());
         cap.props.clone()
     } else {
@@ -379,16 +623,17 @@ fn lower_use(
     };
     let mut synth = ComponentDecl {
         file: caller.file,
-        span: used.span,
+        span: slot_span,
         name: Name {
-            span: used.name.span,
+            span: name_span,
             text: provisional_name,
         },
         root: false,
         explicitly_exported: false,
         transferable: None,
-        slot: cap.has_children.then_some(used.span),
-        slot_fill: Some(if specialize { None } else { Some(used.component) }),
+        slot: cap.has_children.then_some(slot_span),
+        slots: Vec::new(),
+        slot_fill: Some(slot_fill_owner),
         slot_uses: Vec::new(),
         props: cap.props,
         states: Vec::new(),
@@ -406,16 +651,13 @@ fn lower_use(
         tests: Vec::new(),
         animator: None,
     };
-    // Lower nested inline `for`s and slotted `use`s inside `children` top-down
-    // with `synth` as `caller` and `in_for = 0` so outer `for` parameters have
-    // already been captured as `synth` props and inner `for` parameters shifted.
-    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, &mut children, 0, spec_depth);
+    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, info, &mut body, 0, spec_depth);
     let mut forwarded_uses = Vec::new();
-    collect_slot_target_uses(meter, base_components, extra, &children, &mut forwarded_uses);
+    collect_slot_target_uses(meter, base_components, extra, &body, &mut forwarded_uses);
 
-    let bare_forwarder = children.len() == 1 && matches!(children.first(), Some(ViewNode::Children { .. }));
+    let bare_forwarder = body.len() == 1 && matches!(body.first(), Some(ViewNode::Children { .. }));
     let (has_local_color, uniform_scheme, needs_carrier) = if cap.has_children && !bare_forwarder {
-        slot_children_local_context(program, meter, &children)
+        slot_children_local_context(program, meter, &body)
     } else {
         (false, None, false)
     };
@@ -435,44 +677,207 @@ fn lower_use(
     meter.charge(synth_name.len().saturating_add(1));
     synth.name.text = synth_name.clone();
     synth.slot_uses = forwarded_uses;
-    synth.view = children;
+    synth.view = body;
     let local_synth_idx = extra.len();
     extra.push(synth);
-    if needs_carrier {
-        let mut synth_view = core::mem::take(&mut extra[local_synth_idx].view);
+    if needs_carrier
+        && let Some(mut synth_view) = extra.get_mut(local_synth_idx).map(|c| core::mem::take(&mut c.view))
+    {
+        let mut carrier_uses = Vec::new();
         if nodes_have_children_placeholder(meter, &synth_view) {
-            let mut carrier_uses = Vec::new();
             wrap_transferable_children(
                 meter,
                 caller.file,
-                used.span,
-                used.name.span,
+                slot_span,
+                name_span,
                 &synth_name,
                 base_components,
                 extra,
                 &mut synth_view,
                 &mut carrier_uses,
             );
-            extra[local_synth_idx].slot_uses.extend(meter.each(carrier_uses));
         }
-        extra[local_synth_idx].view = synth_view;
+        if let Some(comp) = extra.get_mut(local_synth_idx) {
+            comp.slot_uses.extend(meter.each(carrier_uses));
+            comp.view = synth_view;
+        }
     }
+
+    BuiltSlotFill {
+        id: ComponentId(synth_index),
+        name: synth_name,
+        props: spec_props,
+        fills: cap.fills,
+        has_children: cap.has_children,
+    }
+}
+
+fn push_passthrough_forward_fill(
+    meter: &Meter,
+    caller: &ComponentDecl,
+    used: &UseDecl,
+    spec_id: ComponentId,
+    base_components: usize,
+    extra: &mut Vec<ComponentDecl>,
+) -> ComponentId {
+    let fwd_index = base_components.saturating_add(extra.len());
+    let fwd_name = format!("{}$slot_fwd_{}", caller.name.text, extra.len());
+    meter.charge(fwd_name.len().saturating_add(1));
+    extra.push(ComponentDecl {
+        file: caller.file,
+        span: used.span,
+        name: Name {
+            span: used.name.span,
+            text: fwd_name,
+        },
+        root: false,
+        explicitly_exported: false,
+        transferable: None,
+        slot: Some(used.span),
+        slots: Vec::new(),
+        slot_fill: Some(Some(spec_id)),
+        slot_uses: Vec::new(),
+        props: Vec::new(),
+        states: Vec::new(),
+        derives: Vec::new(),
+        mutations: Vec::new(),
+        reads: Vec::new(),
+        value_order: Vec::new(),
+        actions: Vec::new(),
+        router: None,
+        hearings: Vec::new(),
+        tasks: Vec::new(),
+        view: vec![ViewNode::Children { span: used.span, slot: None, fallback: Vec::new() }],
+        host_tags: Vec::new(),
+        recording: None,
+        tests: Vec::new(),
+        animator: None,
+    });
+    ComponentId(fwd_index)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_use(
+    program: &Checked,
+    meter: &Meter,
+    caller: &ComponentDecl,
+    base_components: usize,
+    extra: &mut Vec<ComponentDecl>,
+    matched_exprs: &mut [Option<Expr>],
+    info: &mut LoweredInfo,
+    used: &mut UseDecl,
+    in_for: u32,
+    spec_depth: usize,
+) {
+    if meter.out() {
+        return;
+    }
+    let enhanced = !used.named_slots.is_empty()
+        || receiver_uses_enhanced_slots(program, meter, used.component.0);
+    if used.children.is_empty() && used.named_slots.is_empty() && !enhanced {
+        return;
+    }
+    if enhanced {
+        lower_enhanced_use(program, meter, caller, base_components, extra, matched_exprs, info, used, in_for, spec_depth);
+        return;
+    }
+    let children = core::mem::take(&mut used.children);
+    // Never specialize a `transferable` receiver: both ends of a `move` must
+    // share the same `ComponentId` so `moves::carry` preserves live state.
+    let receiver_opt = program.components.get(used.component.0);
+    let wants_specialize = receiver_opt.is_some_and(|r| r.transferable.is_none())
+        && spec_depth < program.max_view_depth() as usize
+        && receiver_needs_specialization(program, meter, used.component.0);
+    let specialize = wants_specialize
+        && receiver_opt.is_some_and(|receiver| charge_component_clone(meter, receiver));
+
+    let built = build_slot_fill_component(
+        program,
+        meter,
+        caller,
+        base_components,
+        extra,
+        matched_exprs,
+        info,
+        used.span,
+        used.name.span,
+        children,
+        if specialize { None } else { Some(used.component) },
+        specialize,
+        in_for,
+        spec_depth,
+    );
 
     if !specialize {
-        used.slot_fill = Some((ComponentId(synth_index), cap.fills));
+        used.slot_fill = Some((built.id, built.fills));
         return;
     }
-
     let Some(receiver) = receiver_opt else {
-        used.slot_fill = Some((ComponentId(synth_index), cap.fills));
+        used.slot_fill = Some((built.id, built.fills));
         return;
     };
-    let fill_id = ComponentId(synth_index);
     let mut spec_comp = receiver.clone();
-    spec_comp.slot = cap.has_children.then_some(used.span);
+    spec_comp.slot = built.has_children.then_some(used.span);
     spec_comp.slot_fill = None;
     spec_comp.slot_uses = Vec::new();
     spec_comp.tests = Vec::new();
+    let forward_fills = append_forwarded_slot_props(meter, &mut spec_comp, built.props);
+    used.fills.extend(meter.each(built.fills));
+
+    let mut direct_slot_uses: Vec<(Span, ComponentId)> = Vec::new();
+    let mut forward_use_spans: Vec<Span> = Vec::new();
+    replace_children_with_use(
+        meter,
+        &mut spec_comp.view,
+        built.id,
+        &built.name,
+        &forward_fills,
+        built.has_children,
+        false,
+        &mut direct_slot_uses,
+        &mut forward_use_spans,
+    );
+
+    let mut spec_view = core::mem::take(&mut spec_comp.view);
+    lower_nodes(
+        program,
+        meter,
+        &spec_comp,
+        base_components,
+        extra,
+        matched_exprs,
+        info,
+        &mut spec_view,
+        0,
+        spec_depth.saturating_add(1),
+    );
+    spec_comp.view = spec_view;
+    spec_comp.slot_uses = direct_slot_uses;
+    if !forward_use_spans.is_empty() {
+        collect_forwarded_slot_uses(meter, &spec_comp.view, &forward_use_spans, &mut spec_comp.slot_uses);
+    }
+
+    let spec_index = base_components.saturating_add(extra.len());
+    let spec_name = format!("{}$spec_{}", receiver.name.text, extra.len());
+    meter.charge(spec_name.len().saturating_add(1));
+    spec_comp.name.text = spec_name;
+    extra.push(spec_comp);
+
+    used.component = ComponentId(spec_index);
+    used.slot_target = Some(built.id);
+    if built.has_children {
+        let fwd_id = push_passthrough_forward_fill(meter, caller, used, ComponentId(spec_index), base_components, extra);
+        used.slot_fill = Some((fwd_id, Vec::new()));
+    } else {
+        used.slot_fill = None;
+    }
+}
+
+fn append_forwarded_slot_props(
+    meter: &Meter,
+    spec_comp: &mut ComponentDecl,
+    spec_props: Vec<FieldDecl>,
+) -> Vec<Fill> {
     let extra_prop_base = spec_comp.props.len();
     let mut forward_fills = Vec::new();
     for (offset, prop) in meter.each(spec_props.iter().enumerate()) {
@@ -492,23 +897,111 @@ fn lower_use(
         }
     }
     spec_comp.props.extend(meter.each(spec_props));
-    used.fills.extend(meter.each(cap.fills));
+    forward_fills
+}
 
-    let mut direct_slot_uses: Vec<(Span, ComponentId)> = Vec::new();
-    let mut forward_use_spans: Vec<Span> = Vec::new();
-    replace_children_with_use(
-        meter,
-        &mut spec_comp.view,
-        fill_id,
-        &synth_name,
-        &forward_fills,
-        cap.has_children,
-        false,
-        &mut direct_slot_uses,
-        &mut forward_use_spans,
-    );
+struct SlotSpec {
+    fill_id: ComponentId,
+    fill_name: String,
+    forward_fills: Vec<Fill>,
+    has_children: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_enhanced_use(
+    program: &Checked,
+    meter: &Meter,
+    caller: &ComponentDecl,
+    base_components: usize,
+    extra: &mut Vec<ComponentDecl>,
+    matched_exprs: &mut [Option<Expr>],
+    info: &mut LoweredInfo,
+    used: &mut UseDecl,
+    in_for: u32,
+    spec_depth: usize,
+) {
+    let Some(receiver) = program.components.get(used.component.0) else {
+        used.children.clear();
+        used.named_slots.clear();
+        return;
+    };
+    if spec_depth >= program.max_view_depth() as usize || !charge_component_clone(meter, receiver) {
+        used.children.clear();
+        used.named_slots.clear();
+        return;
+    }
+    let mut spec_comp = receiver.clone();
+    spec_comp.transferable = None;
+    spec_comp.slot_fill = None;
+    spec_comp.slot_uses = Vec::new();
+    spec_comp.tests = Vec::new();
+
+    let mut slot_specs: BTreeMap<Option<String>, SlotSpec> = BTreeMap::new();
+    let mut any_has_children = false;
+
+    let default_children = core::mem::take(&mut used.children);
+    if !default_children.is_empty() {
+        let built = build_slot_fill_component(
+            program, meter, caller, base_components, extra, matched_exprs, info,
+            used.span, used.name.span, default_children, None, true, in_for, spec_depth,
+        );
+        let forward_fills = append_forwarded_slot_props(meter, &mut spec_comp, built.props);
+        used.fills.extend(meter.each(built.fills));
+        used.slot_target = Some(built.id);
+        any_has_children |= built.has_children;
+        slot_specs.insert(None, SlotSpec {
+            fill_id: built.id,
+            fill_name: built.name,
+            forward_fills,
+            has_children: built.has_children,
+        });
+    }
+    let named_slots = core::mem::take(&mut used.named_slots);
+    for named in meter.each(named_slots) {
+        if named.nodes.is_empty() {
+            continue;
+        }
+        let slot_name = named.name.text.clone();
+        let built = build_slot_fill_component(
+            program, meter, caller, base_components, extra, matched_exprs, info,
+            named.span, used.name.span, named.nodes, None, true, in_for, spec_depth,
+        );
+        let forward_fills = append_forwarded_slot_props(meter, &mut spec_comp, built.props);
+        used.fills.extend(meter.each(built.fills));
+        used.named_slot_targets.push((slot_name.clone(), built.id));
+        any_has_children |= built.has_children;
+        slot_specs.insert(Some(slot_name), SlotSpec {
+            fill_id: built.id,
+            fill_name: built.name,
+            forward_fills,
+            has_children: built.has_children,
+        });
+    }
+
+    spec_comp.slot = any_has_children.then_some(used.span);
+    spec_comp.slots = Vec::new();
 
     let mut spec_view = core::mem::take(&mut spec_comp.view);
+    let mut direct_slot_uses: Vec<(Span, ComponentId)> = Vec::new();
+    let mut forward_use_spans: Vec<Span> = Vec::new();
+    let mut flipped: Vec<Span> = Vec::new();
+    specialize_slots_in_nodes(
+        program,
+        meter,
+        &spec_comp,
+        &slot_specs,
+        base_components,
+        extra,
+        matched_exprs,
+        info,
+        &mut spec_view,
+        false,
+        0,
+        spec_depth.saturating_add(1),
+        &mut direct_slot_uses,
+        &mut forward_use_spans,
+        &mut flipped,
+    );
     lower_nodes(
         program,
         meter,
@@ -516,6 +1009,7 @@ fn lower_use(
         base_components,
         extra,
         matched_exprs,
+        info,
         &mut spec_view,
         0,
         spec_depth.saturating_add(1),
@@ -531,49 +1025,387 @@ fn lower_use(
     meter.charge(spec_name.len().saturating_add(1));
     spec_comp.name.text = spec_name;
     extra.push(spec_comp);
+    let spec_cid = ComponentId(spec_index);
+    info.specialized.insert(spec_cid);
+    for span in meter.each(flipped) {
+        info.flipped_ifs.insert((spec_cid, span));
+    }
 
-    used.component = ComponentId(spec_index);
-    used.slot_target = Some(fill_id);
-    if cap.has_children {
-        // Forward the enclosing caller's `children` through `spec_comp` into
-        // `fill_id` so non-specialized uses of `caller` still pass `children`
-        // down while `fill_id` inherits `spec_comp`'s dynamic color/layout.
-        let fwd_index = base_components.saturating_add(extra.len());
-        let fwd_name = format!("{}$slot_fwd_{}", caller.name.text, extra.len());
-        meter.charge(fwd_name.len().saturating_add(1));
-        extra.push(ComponentDecl {
-            file: caller.file,
-            span: used.span,
-            name: Name {
-                span: used.name.span,
-                text: fwd_name,
-            },
-            root: false,
-            explicitly_exported: false,
-            transferable: None,
-            slot: Some(used.span),
-            slot_fill: Some(Some(ComponentId(spec_index))),
-            slot_uses: Vec::new(),
-            props: Vec::new(),
-            states: Vec::new(),
-            derives: Vec::new(),
-            mutations: Vec::new(),
-            reads: Vec::new(),
-            value_order: Vec::new(),
-            actions: Vec::new(),
-            router: None,
-            hearings: Vec::new(),
-            tasks: Vec::new(),
-            view: vec![ViewNode::Children { span: used.span }],
-            host_tags: Vec::new(),
-            recording: None,
-            tests: Vec::new(),
-            animator: None,
-        });
-        used.slot_fill = Some((ComponentId(fwd_index), Vec::new()));
+    used.component = spec_cid;
+    if any_has_children {
+        let fwd_id = push_passthrough_forward_fill(meter, caller, used, spec_cid, base_components, extra);
+        used.slot_fill = Some((fwd_id, Vec::new()));
     } else {
         used.slot_fill = None;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn specialize_slots_in_nodes(
+    program: &Checked,
+    meter: &Meter,
+    owner: &ComponentDecl,
+    slot_specs: &BTreeMap<Option<String>, SlotSpec>,
+    base_components: usize,
+    extra: &mut Vec<ComponentDecl>,
+    matched_exprs: &mut [Option<Expr>],
+    info: &mut LoweredInfo,
+    nodes: &mut Vec<ViewNode>,
+    in_use_children: bool,
+    in_for: u32,
+    spec_depth: usize,
+    direct_slot_uses: &mut Vec<(Span, ComponentId)>,
+    forward_use_spans: &mut Vec<Span>,
+    flipped_ifs: &mut Vec<Span>,
+) -> bool {
+    let mut replaced = false;
+    let input = core::mem::take(nodes);
+    let mut out = Vec::with_capacity(input.len());
+    for node in meter.each(input) {
+        match node {
+            ViewNode::Children { span, slot, mut fallback } => {
+                let key = slot.as_ref().map(|n| n.text.clone());
+                if let Some(spec) = slot_specs.get(&key) {
+                    meter.charge(spec.fill_name.len().saturating_add(spec.forward_fills.len()));
+                    out.push(ViewNode::Use(UseDecl {
+                        span,
+                        name: Name {
+                            span,
+                            text: spec.fill_name.clone(),
+                        },
+                        component: spec.fill_id,
+                        id: None,
+                        shared_element: None,
+                        fills: spec.forward_fills.clone(),
+                        attributes: Vec::new(),
+                        scheme: None,
+                        server: false,
+                        children: if spec.has_children {
+                            vec![ViewNode::Children { span, slot: None, fallback: Vec::new() }]
+                        } else {
+                            Vec::new()
+                        },
+                        named_slots: Vec::new(),
+                        slot_fill: None,
+                        slot_target: Some(spec.fill_id),
+                        named_slot_targets: Vec::new(),
+                        placement_carrier: false,
+                    }));
+                    if !in_use_children {
+                        direct_slot_uses.push((span, spec.fill_id));
+                    }
+                    replaced = true;
+                } else if !fallback.is_empty() {
+                    if specialize_slots_in_nodes(
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
+                        &mut fallback, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                    ) {
+                        replaced = true;
+                    }
+                    out.extend(meter.each(fallback));
+                }
+            }
+            ViewNode::Element(mut el) => {
+                if specialize_slots_in_nodes(
+                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
+                    &mut el.children, in_use_children, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                ) {
+                    replaced = true;
+                }
+                out.push(ViewNode::Element(el));
+            }
+            ViewNode::Use(mut used) => {
+                let mut had = specialize_slots_in_nodes(
+                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
+                    &mut used.children, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                );
+                let mut kept_named = Vec::with_capacity(used.named_slots.len());
+                for mut sf in meter.each(core::mem::take(&mut used.named_slots)) {
+                    if specialize_slots_in_nodes(
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
+                        &mut sf.nodes, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                    ) {
+                        had = true;
+                    }
+                    if !sf.nodes.is_empty() {
+                        kept_named.push(sf);
+                    }
+                }
+                used.named_slots = kept_named;
+                if had {
+                    if !in_use_children {
+                        forward_use_spans.push(used.span);
+                    }
+                    replaced = true;
+                }
+                out.push(ViewNode::Use(used));
+            }
+            ViewNode::For(mut row) => {
+                let had = if row.inline {
+                    specialize_slots_in_nodes(
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
+                        &mut row.body, true, in_for.saturating_add(1), spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                    )
+                } else {
+                    let mut h = specialize_slots_in_nodes(
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
+                        &mut row.row.children, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                    );
+                    let mut kept_named = Vec::with_capacity(row.row.named_slots.len());
+                    for mut sf in meter.each(core::mem::take(&mut row.row.named_slots)) {
+                        if specialize_slots_in_nodes(
+                            program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
+                            &mut sf.nodes, true, in_for, spec_depth, direct_slot_uses, forward_use_spans, flipped_ifs,
+                        ) {
+                            h = true;
+                        }
+                        if !sf.nodes.is_empty() {
+                            kept_named.push(sf);
+                        }
+                    }
+                    row.row.named_slots = kept_named;
+                    h
+                };
+                if had {
+                    if !in_use_children {
+                        forward_use_spans.push(row.span);
+                    }
+                    replaced = true;
+                }
+                out.push(ViewNode::For(row));
+            }
+            ViewNode::If { span, keep, condition, written, then, otherwise } => {
+                let mut then_nodes = vec![*then];
+                let mut then_direct = Vec::new();
+                let mut then_fwd = Vec::new();
+                let mut then_flipped = Vec::new();
+                let r1 = specialize_slots_in_nodes(
+                    program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
+                    &mut then_nodes, in_use_children, in_for, spec_depth, &mut then_direct, &mut then_fwd, &mut then_flipped,
+                );
+                let mut else_nodes = otherwise.map(|o| vec![*o]);
+                let mut else_direct = Vec::new();
+                let mut else_fwd = Vec::new();
+                let mut else_flipped = Vec::new();
+                let r2 = if let Some(en) = &mut else_nodes {
+                    specialize_slots_in_nodes(
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
+                        en, in_use_children, in_for, spec_depth, &mut else_direct, &mut else_fwd, &mut else_flipped,
+                    )
+                } else {
+                    false
+                };
+                if r1 || r2 {
+                    replaced = true;
+                }
+                let then_empty = then_nodes.is_empty();
+                let else_empty = else_nodes.as_ref().is_none_or(Vec::is_empty);
+                if then_empty && else_empty {
+                    continue;
+                }
+                if then_empty {
+                    if let Some(en) = else_nodes {
+                        let else_span = Span {
+                            start: Pos { line: span.start.line, column: span.start.column.saturating_add(1) },
+                            end: span.end,
+                        };
+                        let packed = pack_branch_node(
+                            program, meter, owner, else_span, base_components, extra, matched_exprs, info,
+                            en, in_use_children, in_for, spec_depth, else_direct, else_fwd, else_flipped,
+                            direct_slot_uses, forward_use_spans, flipped_ifs,
+                        );
+                        flipped_ifs.push(span);
+                        let neg_cond = Expr {
+                            span: condition.span,
+                            ty: Ty::Boolean,
+                            kind: ExprKind::Not(Box::new(condition)),
+                        };
+                        out.push(ViewNode::If {
+                            span,
+                            keep,
+                            condition: neg_cond,
+                            written,
+                            then: Box::new(packed),
+                            otherwise: None,
+                        });
+                    }
+                    continue;
+                }
+                let packed_then = pack_branch_node(
+                    program, meter, owner, span, base_components, extra, matched_exprs, info,
+                    then_nodes, in_use_children, in_for, spec_depth, then_direct, then_fwd, then_flipped,
+                    direct_slot_uses, forward_use_spans, flipped_ifs,
+                );
+                let packed_else = else_nodes.filter(|en| !en.is_empty()).map(|en| {
+                    let else_span = Span {
+                        start: Pos { line: span.start.line, column: span.start.column.saturating_add(1) },
+                        end: span.end,
+                    };
+                    Box::new(pack_branch_node(
+                        program, meter, owner, else_span, base_components, extra, matched_exprs, info,
+                        en, in_use_children, in_for, spec_depth, else_direct, else_fwd, else_flipped,
+                        direct_slot_uses, forward_use_spans, flipped_ifs,
+                    ))
+                });
+                out.push(ViewNode::If {
+                    span,
+                    keep,
+                    condition,
+                    written,
+                    then: Box::new(packed_then),
+                    otherwise: packed_else,
+                });
+            }
+            ViewNode::Match { span, arm, chosen, mut cases } => {
+                for case in meter.each(cases.iter_mut()) {
+                    let mut case_nodes = vec![core::mem::replace(
+                        case.shows.as_mut(),
+                        ViewNode::Children { span: case.span, slot: None, fallback: Vec::new() },
+                    )];
+                    let mut case_direct = Vec::new();
+                    let mut case_fwd = Vec::new();
+                    let mut case_flipped = Vec::new();
+                    if specialize_slots_in_nodes(
+                        program, meter, owner, slot_specs, base_components, extra, matched_exprs, info,
+                        &mut case_nodes, in_use_children, in_for, spec_depth, &mut case_direct, &mut case_fwd, &mut case_flipped,
+                    ) {
+                        replaced = true;
+                    }
+                    *case.shows = pack_branch_node(
+                        program, meter, owner, case.span, base_components, extra, matched_exprs, info,
+                        case_nodes, in_use_children, in_for, spec_depth, case_direct, case_fwd, case_flipped,
+                        direct_slot_uses, forward_use_spans, flipped_ifs,
+                    );
+                }
+                out.push(ViewNode::Match { span, arm, chosen, cases });
+            }
+        }
+    }
+    *nodes = out;
+    replaced
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_branch_node(
+    program: &Checked,
+    meter: &Meter,
+    owner: &ComponentDecl,
+    span: Span,
+    base_components: usize,
+    extra: &mut Vec<ComponentDecl>,
+    matched_exprs: &mut [Option<Expr>],
+    info: &mut LoweredInfo,
+    mut nodes: Vec<ViewNode>,
+    in_use_children: bool,
+    in_for: u32,
+    spec_depth: usize,
+    sub_direct: Vec<(Span, ComponentId)>,
+    sub_fwd: Vec<Span>,
+    sub_flipped: Vec<Span>,
+    direct_slot_uses: &mut Vec<(Span, ComponentId)>,
+    forward_use_spans: &mut Vec<Span>,
+    flipped_ifs: &mut Vec<Span>,
+) -> ViewNode {
+    if nodes.len() == 1
+        && matches!(
+            nodes.first(),
+            Some(ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::Children { .. })
+        )
+        && let Some(single) = nodes.pop()
+    {
+        direct_slot_uses.extend(meter.each(sub_direct));
+        forward_use_spans.extend(meter.each(sub_fwd));
+        flipped_ifs.extend(meter.each(sub_flipped));
+        return single;
+    }
+    let mut cap = Capture {
+        meter,
+        caller: owner,
+        prop_base: 0,
+        props: Vec::new(),
+        fills: Vec::new(),
+        values: BTreeMap::new(),
+        actions: BTreeMap::new(),
+        bound_matched: HashSet::new(),
+        capture_params_below: (in_for as usize).saturating_mul(2),
+        has_children: false,
+    };
+    cap.rewrite_nodes(&mut nodes, matched_exprs);
+    let provisional_name = format!("{}$fb_{}", owner.name.text, extra.len());
+    meter.charge(provisional_name.len().saturating_add(1));
+    let mut synth = ComponentDecl {
+        file: owner.file,
+        span,
+        name: Name {
+            span,
+            text: provisional_name,
+        },
+        root: false,
+        explicitly_exported: false,
+        transferable: None,
+        slot: cap.has_children.then_some(span),
+        slots: Vec::new(),
+        slot_fill: None,
+        slot_uses: Vec::new(),
+        props: cap.props,
+        states: Vec::new(),
+        derives: Vec::new(),
+        mutations: Vec::new(),
+        reads: Vec::new(),
+        value_order: Vec::new(),
+        actions: Vec::new(),
+        router: None,
+        hearings: Vec::new(),
+        tasks: Vec::new(),
+        view: Vec::new(),
+        host_tags: Vec::new(),
+        recording: None,
+        tests: Vec::new(),
+        animator: None,
+    };
+    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, info, &mut nodes, 0, spec_depth);
+    let mut slot_uses = sub_direct;
+    if !sub_fwd.is_empty() {
+        collect_forwarded_slot_uses(meter, &nodes, &sub_fwd, &mut slot_uses);
+    }
+    let synth_index = base_components.saturating_add(extra.len());
+    let final_name = format!("{}$fb_{}", owner.name.text, extra.len());
+    meter.charge(final_name.len().saturating_add(1));
+    synth.name.text = final_name.clone();
+    synth.slot_uses = slot_uses;
+    synth.view = nodes;
+    let has_slot_uses = !synth.slot_uses.is_empty();
+    extra.push(synth);
+    let fb_id = ComponentId(synth_index);
+    info.specialized.insert(fb_id);
+    info.fallback_components.insert(fb_id);
+    for fspan in meter.each(sub_flipped) {
+        info.flipped_ifs.insert((fb_id, fspan));
+    }
+    if !in_use_children && has_slot_uses {
+        direct_slot_uses.push((span, fb_id));
+    }
+    ViewNode::Use(UseDecl {
+        span,
+        name: Name { span, text: final_name },
+        component: fb_id,
+        id: None,
+        shared_element: None,
+        fills: cap.fills,
+        attributes: Vec::new(),
+        scheme: None,
+        server: false,
+        children: if cap.has_children {
+            vec![ViewNode::Children { span, slot: None, fallback: Vec::new() }]
+        } else {
+            Vec::new()
+        },
+        named_slots: Vec::new(),
+        slot_fill: None,
+        slot_target: None,
+        named_slot_targets: Vec::new(),
+        placement_carrier: false,
+    })
 }
 
 /// Wraps each direct `ViewNode::Children` in a `transferable` slotted
@@ -607,6 +1439,7 @@ fn wrap_transferable_children(
         explicitly_exported: false,
         transferable: None,
         slot: Some(span),
+        slots: Vec::new(),
         slot_fill: Some(None),
         slot_uses: Vec::new(),
         props: Vec::new(),
@@ -619,7 +1452,7 @@ fn wrap_transferable_children(
         router: None,
         hearings: Vec::new(),
         tasks: Vec::new(),
-        view: vec![ViewNode::Children { span }],
+        view: vec![ViewNode::Children { span, slot: None, fallback: Vec::new() }],
         host_tags: Vec::new(),
         recording: None,
         tests: Vec::new(),
@@ -656,7 +1489,7 @@ fn wrap_transferable_nodes(
                     wrap_transferable_nodes(meter, file, name_text, base_components, fwd_id, extra, core::slice::from_mut(&mut case.shows), carrier_uses);
                 }
             }
-            ViewNode::Children { span } => {
+            ViewNode::Children { span, .. } => {
                 let span = *span;
                 let ctx_index = base_components.saturating_add(extra.len());
                 let ctx_name = format!("{name_text}$slot_ctx_{}", extra.len());
@@ -672,6 +1505,7 @@ fn wrap_transferable_nodes(
                     explicitly_exported: false,
                     transferable: None,
                     slot: Some(span),
+                    slots: Vec::new(),
                     slot_fill: None,
                     slot_uses: Vec::new(),
                     props: Vec::new(),
@@ -684,7 +1518,7 @@ fn wrap_transferable_nodes(
                     router: None,
                     hearings: Vec::new(),
                     tasks: Vec::new(),
-                    view: vec![ViewNode::Children { span }],
+                    view: vec![ViewNode::Children { span, slot: None, fallback: Vec::new() }],
                     host_tags: Vec::new(),
                     recording: None,
                     tests: Vec::new(),
@@ -703,8 +1537,10 @@ fn wrap_transferable_nodes(
                     scheme: None,
                     server: false,
                     children: Vec::new(),
+                    named_slots: Vec::new(),
                     slot_fill: Some((fwd_id, Vec::new())),
                     slot_target: None,
+                    named_slot_targets: Vec::new(),
                     placement_carrier: true,
                 });
             }
@@ -1484,6 +2320,9 @@ fn charge_view_nodes_clone(meter: &Meter, nodes: &[ViewNode]) -> bool {
                     }
                 }
                 stack.extend(meter.each(&used.children));
+                for sf in meter.each(&used.named_slots) {
+                    stack.extend(meter.each(&sf.nodes));
+                }
             }
             ViewNode::For(row) => {
                 if !charge_expr_clone(meter, &row.list) || !charge_expr_clone(meter, &row.key) {
@@ -1503,6 +2342,9 @@ fn charge_view_nodes_clone(meter: &Meter, nodes: &[ViewNode]) -> bool {
                     stack.extend(meter.each(&row.body));
                 } else {
                     stack.extend(meter.each(&row.row.children));
+                    for sf in meter.each(&row.row.named_slots) {
+                        stack.extend(meter.each(&sf.nodes));
+                    }
                 }
             }
             ViewNode::If { condition, then, otherwise, .. } => {
@@ -1522,7 +2364,9 @@ fn charge_view_nodes_clone(meter: &Meter, nodes: &[ViewNode]) -> bool {
                     stack.push(&case.shows);
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                stack.extend(meter.each(fallback));
+            }
         }
         if meter.out() {
             return false;
@@ -1812,12 +2656,20 @@ fn nodes_have_children_placeholder(meter: &Meter, nodes: &[ViewNode]) -> bool {
         match node {
             ViewNode::Children { .. } => return true,
             ViewNode::Element(el) => stack.extend(meter.each(&el.children)),
-            ViewNode::Use(used) => stack.extend(meter.each(&used.children)),
+            ViewNode::Use(used) => {
+                stack.extend(meter.each(&used.children));
+                for sf in meter.each(&used.named_slots) {
+                    stack.extend(meter.each(&sf.nodes));
+                }
+            }
             ViewNode::For(row) => {
                 if row.inline {
                     stack.extend(meter.each(&row.body));
                 } else {
                     stack.extend(meter.each(&row.row.children));
+                    for sf in meter.each(&row.row.named_slots) {
+                        stack.extend(meter.each(&sf.nodes));
+                    }
                 }
             }
             ViewNode::If { then, otherwise, .. } => {
@@ -1851,7 +2703,7 @@ fn replace_children_with_use(
     let mut replaced = false;
     for node in meter.each(nodes.iter_mut()) {
         match node {
-            ViewNode::Children { span } => {
+            ViewNode::Children { span, .. } => {
                 let span = *span;
                 meter.charge(fill_name.len().saturating_add(forward_fills.len()));
                 *node = ViewNode::Use(UseDecl {
@@ -1868,12 +2720,14 @@ fn replace_children_with_use(
                     scheme: None,
                     server: false,
                     children: if forward_children {
-                        vec![ViewNode::Children { span }]
+                        vec![ViewNode::Children { span, slot: None, fallback: Vec::new() }]
                     } else {
                         Vec::new()
                     },
+                    named_slots: Vec::new(),
                     slot_fill: None,
                     slot_target: Some(fill_id),
+                    named_slot_targets: Vec::new(),
                     placement_carrier: false,
                 });
                 if !in_use_children {
@@ -1950,6 +2804,7 @@ fn collect_slot_target_uses(
             ViewNode::Element(el) => stack.extend(meter.each(&el.children)),
             ViewNode::Use(used) => {
                 if used.slot_target.is_some()
+                    || !used.named_slot_targets.is_empty()
                     || carries_slot_target(used.component)
                     || used.slot_fill.as_ref().is_some_and(|(fill, _)| carries_slot_target(*fill))
                 {
@@ -1958,6 +2813,7 @@ fn collect_slot_target_uses(
             }
             ViewNode::For(row) => {
                 if row.row.slot_target.is_some()
+                    || !row.row.named_slot_targets.is_empty()
                     || carries_slot_target(row.row.component)
                     || row.row.slot_fill.as_ref().is_some_and(|(fill, _)| carries_slot_target(*fill))
                 {
@@ -2165,8 +3021,9 @@ impl<'a> Capture<'a> {
                         self.bound_matched.remove(&id);
                     }
                 }
-                ViewNode::Children { .. } => {
+                ViewNode::Children { fallback, .. } => {
                     self.has_children = true;
+                    self.rewrite_nodes(fallback, matched_exprs);
                 }
             }
         }
@@ -2457,6 +3314,9 @@ impl<'a> Capture<'a> {
             self.rewrite_shown(shared);
         }
         self.rewrite_nodes(&mut used.children, matched_exprs);
+        for sf in self.meter.each(used.named_slots.iter_mut()) {
+            self.rewrite_nodes(&mut sf.nodes, matched_exprs);
+        }
     }
 
     fn rewrite_attribute(&mut self, attr: &mut AttributeDecl) {

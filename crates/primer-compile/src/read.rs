@@ -2849,9 +2849,10 @@ impl Reader<'_> {
             }
             words::SLOT => {
                 cursor.expect_word(words::SLOT)?;
+                let name = if cursor.done() { None } else { Some(cursor.name("the slot's name")?) };
                 cursor.finish()?;
                 childless(line, &format!("a `{}`", words::SLOT))?;
-                Member::Slot { span, comments: noted(line) }
+                Member::Slot { span, name, comments: noted(line) }
             }
             words::VIEW => {
                 cursor.expect_word(words::VIEW)?;

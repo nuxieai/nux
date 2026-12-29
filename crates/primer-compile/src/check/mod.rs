@@ -1093,6 +1093,7 @@ fn empty_starter_checked(
         explicitly_exported: false,
         transferable: None,
         slot: None,
+        slots: Vec::new(),
         slot_fill: None,
         slot_uses: Vec::new(),
         props: Vec::new(),
@@ -2667,8 +2668,15 @@ struct ComponentInfo<'a> {
     prop_defaults: Vec<Option<std::rc::Rc<out::Expr>>>,
     /// The word `props` that declares them, for a refusal that lists them.
     props_span: Option<Span>,
-    /// Where it declares `slot`, when it accepts child elements from its use sites.
+    /// Where it declares the unnamed default `slot`, when it accepts direct
+    /// child elements from its use sites.
     slot: Option<Span>,
+    /// All declared slots (unnamed default slot and named `slot <name>`
+    /// declarations) in declaration order, with `has_fallback` updated after
+    /// checking the component's view.
+    slots: Vec<out::SlotDecl>,
+    /// Named slots declared on this component (`name -> declaration span`).
+    named_slots: HashMap<&'a str, Span>,
     state_syntax: Vec<&'a syn::State>,
     /// What each state was written with, when it was: `state x: T = …`.
     state_declared: Vec<Option<Ty>>,
@@ -5035,6 +5043,8 @@ impl<'a> Checker<'a> {
             prop_defaults: Vec::new(),
             props_span: None,
             slot: None,
+            slots: Vec::new(),
+            named_slots: HashMap::new(),
             state_syntax: Vec::new(),
             state_declared: Vec::new(),
             state_types: Vec::new(),
@@ -5115,14 +5125,48 @@ impl<'a> Checker<'a> {
                         info.action_syntax.push(action);
                     }
                 }
-                syn::Member::Slot { span, comments: _ } => {
+                syn::Member::Slot { span, name, comments: _ } => {
                     if root {
                         let message = format!("the root declares no `{}`: nothing uses the root in a view", words::SLOT);
                         self.refuse(file, *span, ids::SLOT_ROOT, message, ids::SLOT_ROOT.remedy());
-                    } else if info.slot.is_some() {
-                        self.twice(file, *span, words::SLOT);
+                    } else if let Some(slot_name) = name {
+                        self.not_reserved(file, slot_name, Declares::Value);
+                        if !slot_name.text.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase()) {
+                            let message = format!("a `{}` name starts with a lowercase letter, and `{}` does not", words::SLOT, slot_name.text);
+                            self.refuse(file, slot_name.span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
+                        } else if let Some(&first_at) = info.named_slots.get(slot_name.text.as_str()) {
+                            let message = format!("`{} {}` is declared twice in `{}`", words::SLOT, slot_name.text, component.name.text);
+                            let also = vec![Seen { file, at: first_at, note: format!("the first `{} {}` is here", words::SLOT, slot_name.text) }];
+                            self.raise(Raised { also, ..Raised::new(file, *span, ids::SLOT_TWICE, message, ids::SLOT_TWICE.remedy()) });
+                        } else {
+                            if component.transferable.is_some() {
+                                let message = format!(
+                                    "`{}` is `{}`, so it can't declare named `{} {}`",
+                                    component.name.text,
+                                    words::TRANSFERABLE,
+                                    words::SLOT,
+                                    slot_name.text
+                                );
+                                self.refuse(file, *span, ids::TRANSFERABLE_SLOT, message, ids::TRANSFERABLE_SLOT.remedy());
+                            }
+                            info.named_slots.insert(slot_name.text.as_str(), *span);
+                            info.slots.push(out::SlotDecl {
+                                name: Some(slot_name.text.clone()),
+                                span: *span,
+                                has_fallback: false,
+                            });
+                        }
+                    } else if let Some(first_at) = info.slot {
+                        let message = format!("the unnamed `{}` is declared twice in `{}`", words::SLOT, component.name.text);
+                        let also = vec![Seen { file, at: first_at, note: format!("the first `{}` is here", words::SLOT) }];
+                        self.raise(Raised { also, ..Raised::new(file, *span, ids::SLOT_TWICE, message, ids::SLOT_TWICE.remedy()) });
                     } else {
                         info.slot = Some(*span);
+                        info.slots.push(out::SlotDecl {
+                            name: None,
+                            span: *span,
+                            has_fallback: false,
+                        });
                     }
                 }
                 syn::Member::View { span, nodes, comments: _ } if root && self.table.is_some() => {
@@ -5232,6 +5276,38 @@ impl<'a> Checker<'a> {
                 }
                 syn::Member::Send(send) => self.in_component(file, send.span, words::SEND),
             }
+        }
+        // Check that no named `slot <name>` collides with a prop, state,
+        // derive, action, task, mutation, or resource of this component.
+        for slot_decl in self.meter.each(&info.slots) {
+            let Some(slot_name) = slot_decl.name.as_deref() else { continue };
+            let Some(&present) = info.members.get(slot_name) else { continue };
+            let first = match present {
+                Member::Prop(index) => info.prop_syntax.get(index).map(|field| field.name.span),
+                Member::State(index) => info.state_syntax.get(index).map(|state| state.name.span),
+                Member::Derive(index) => info.derive_syntax.get(index).map(|derive| derive.name.span),
+                Member::Action(index) => info.action_syntax.get(index).map(|action| action.name.span),
+                Member::Task(index) => info.task_syntax.get(index).map(|task| task.name.span),
+                Member::Mutation(index) => info.mutation_syntax.get(index).map(|mutation| mutation.name.span),
+                Member::Read(index) => info.read_syntax.get(index).map(|asked| asked.name.span),
+            };
+            let message = format!(
+                "`{} {slot_name}` shares its name with another member of `{}`",
+                words::SLOT,
+                component.name.text
+            );
+            let also: Vec<Seen> = first.map_or_else(Vec::new, |at| {
+                vec![Seen { file, at, note: format!("`{slot_name}` is declared here") }]
+            });
+            let name_span = self
+                .meter
+                .each(&component.members)
+                .find_map(|m| match m {
+                    syn::Member::Slot { span, name: Some(n), .. } if *span == slot_decl.span => Some(n.span),
+                    _ => None,
+                })
+                .unwrap_or(slot_decl.span);
+            self.raise(Raised { also, ..Raised::new(file, name_span, ids::SLOT_NAME_CONFLICT, message, ids::SLOT_NAME_CONFLICT.remedy()) });
         }
         // Each name a member line the reader refused declares is broken,
         // where no member read is named so ([`syn::Broken`]).
@@ -11150,6 +11226,7 @@ fn assemble_component(meter: &Meter, info: ComponentInfo<'_>) -> out::ComponentD
         explicitly_exported: info.explicitly_exported,
         transferable: info.syntax.transferable,
         slot: info.slot,
+        slots: info.slots,
         slot_fill: None,
         slot_uses: Vec::new(),
         props: info.props,

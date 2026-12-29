@@ -1365,8 +1365,9 @@ pub enum Member {
     State(State),
     Derive(Derive),
     Action(Action),
-    /// `slot`: allows a use of this component to pass child elements beneath it.
-    Slot { span: Span, comments: Vec<Comment> },
+    /// `slot` (default slot) or `slot <name>` (named slot): allows a use of
+    /// this component to pass child elements into this slot.
+    Slot { span: Span, name: Option<Name>, comments: Vec<Comment> },
     View { span: Span, nodes: Vec<Node>, comments: Vec<Comment> },
     /// `animator` and its layers.
     Animator(Animator),
