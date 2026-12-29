@@ -112,6 +112,8 @@ struct ButtonSlotReq {
 enum SlotFillPresence {
     AlwaysPresent,
     IfAnySlot(Vec<Option<String>>),
+    /// Presence depends on a compound `has_slot` guard (e.g. `if has_slot(a) and has_slot(b)`).
+    Conditional,
 }
 
 fn extract_has_slot_guards(
@@ -148,34 +150,6 @@ fn extract_has_slot_guards(
         }
         _ => {}
     }
-}
-
-fn attach_receiver_fallback(
-    meter: &Meter,
-    sources: Vec<crate::emit::semantics::SlotNameSource>,
-    receiver_fb: &[crate::emit::semantics::SlotNameSource],
-    depth: usize,
-) -> Vec<crate::emit::semantics::SlotNameSource> {
-    use crate::emit::semantics::SlotNameSource;
-    if receiver_fb.is_empty() || depth > 16 || meter.out() {
-        return sources;
-    }
-    let mut out = Vec::new();
-    for src in meter.each(sources) {
-        match src {
-            SlotNameSource::Own => out.push(SlotNameSource::Own),
-            SlotNameSource::Slot { slot, fallback } => {
-                let next_fb = if fallback.is_empty() {
-                    meter.charge(receiver_fb.len());
-                    receiver_fb.to_vec()
-                } else {
-                    attach_receiver_fallback(meter, fallback, receiver_fb, depth.saturating_add(1))
-                };
-                out.push(SlotNameSource::Slot { slot, fallback: next_fb });
-            }
-        }
-    }
-    out
 }
 
 impl<'a> Checker<'a> {
@@ -1275,17 +1249,25 @@ impl<'a> Checker<'a> {
 
     fn slot_fill_presence(&self, nodes: &[ViewNode]) -> SlotFillPresence {
         let mut slots = Vec::new();
-        if self.collect_slot_fill_presence(nodes, &mut slots) {
+        let mut conditional = false;
+        if self.collect_slot_fill_presence(nodes, &mut slots, &mut conditional) {
             SlotFillPresence::AlwaysPresent
+        } else if conditional {
+            SlotFillPresence::Conditional
         } else {
             SlotFillPresence::IfAnySlot(slots)
         }
     }
 
-    /// Returns `true` if `nodes` unconditionally produces at least one node,
-    /// otherwise collects every caller slot whose presence can make `nodes`
-    /// non-empty into `slots`.
-    fn collect_slot_fill_presence(&self, nodes: &[ViewNode], slots: &mut Vec<Option<String>>) -> bool {
+    /// Returns `true` if `nodes` unconditionally produces at least one node;
+    /// otherwise records caller slots whose presence makes `nodes` non-empty,
+    /// or sets `conditional = true` for compound `has_slot` predicates.
+    fn collect_slot_fill_presence(
+        &self,
+        nodes: &[ViewNode],
+        slots: &mut Vec<Option<String>>,
+        conditional: &mut bool,
+    ) -> bool {
         for node in self.meter.each(nodes) {
             match node {
                 ViewNode::Children { slot, fallback, .. } => {
@@ -1293,19 +1275,34 @@ impl<'a> Checker<'a> {
                     if !self.meter.each(slots.iter()).any(|s| s == &key) {
                         slots.push(key);
                     }
-                    if self.collect_slot_fill_presence(fallback, slots) {
+                    if self.collect_slot_fill_presence(fallback, slots, conditional) {
                         return true;
                     }
                 }
-                ViewNode::If { condition, then: _, otherwise, .. } => {
+                ViewNode::If { condition, then, otherwise, .. } => {
                     let mut then_guards = Vec::new();
                     extract_has_slot_guards(self.meter, condition, true, &mut then_guards);
-                    let guarded_positive = self.meter.each(&then_guards).any(|(_, expect)| *expect);
-                    if otherwise.is_none() && guarded_positive {
-                        for (g_slot, expect) in self.meter.each(then_guards) {
-                            if expect && !self.meter.each(slots.iter()).any(|s| s == &g_slot) {
-                                slots.push(g_slot);
+                    if otherwise.is_none() && !then_guards.is_empty() {
+                        if let [(g_slot, true)] = then_guards.as_slice() {
+                            let mut body_slots = Vec::new();
+                            let mut body_cond = false;
+                            let body_always = self.collect_slot_fill_presence(
+                                core::slice::from_ref(then.as_ref()),
+                                &mut body_slots,
+                                &mut body_cond,
+                            );
+                            let exact_single = !body_cond
+                                && (body_always
+                                    || (body_slots.len() == 1 && body_slots.first() == Some(g_slot)));
+                            if exact_single {
+                                if !self.meter.each(slots.iter()).any(|s| s == g_slot) {
+                                    slots.push(g_slot.clone());
+                                }
+                            } else {
+                                *conditional = true;
                             }
+                        } else {
+                            *conditional = true;
                         }
                     } else {
                         return true;
@@ -1344,6 +1341,11 @@ impl<'a> Checker<'a> {
                             return None;
                         }
                     }
+                    SlotFillPresence::Conditional => {
+                        // Compound `has_slot` guard on the fill: conservatively
+                        // keep the button requirement live rather than falsely
+                        // discarding it.
+                    }
                     SlotFillPresence::IfAnySlot(outer_slots) => {
                         if outer_slots.is_empty() {
                             if *expect {
@@ -1366,21 +1368,20 @@ impl<'a> Checker<'a> {
                                     combined.push((outer_slot, false));
                                 }
                             }
-                        } else if outer_slots.len() == 1 {
-                            let outer_slot = outer_slots.into_iter().next().unwrap(); // unmetered: len == 1
+                        } else if let [outer_slot] = outer_slots.as_slice() {
                             let conflict = self
                                 .meter
                                 .each(&combined)
-                                .any(|(existing_slot, existing_expect)| existing_slot == &outer_slot && !*existing_expect);
+                                .any(|(existing_slot, existing_expect)| existing_slot == outer_slot && !*existing_expect);
                             if conflict {
                                 return None;
                             }
                             if !self
                                 .meter
                                 .each(&combined)
-                                .any(|(existing_slot, existing_expect)| existing_slot == &outer_slot && *existing_expect)
+                                .any(|(existing_slot, existing_expect)| existing_slot == outer_slot && *existing_expect)
                             {
-                                combined.push((outer_slot, true));
+                                combined.push((outer_slot.clone(), true));
                             }
                         } else {
                             let all_known_absent = self.meter.each(&outer_slots).all(|outer_slot| {
@@ -1414,6 +1415,52 @@ impl<'a> Checker<'a> {
         for src in self.meter.each(sources) {
             match src {
                 SlotNameSource::Own => return vec![SlotNameSource::Own],
+                SlotNameSource::FallbackWhenAllAbsent { when_all_absent, fallback } => {
+                    let mut still_conditional: Vec<Option<String>> = Vec::new();
+                    let mut overridden = false;
+                    for slot in self.meter.each(when_all_absent) {
+                        if let Some(nodes) = self.supplied_slot_nodes(used, slot) {
+                            match self.slot_fill_presence(nodes) {
+                                SlotFillPresence::AlwaysPresent | SlotFillPresence::Conditional => {
+                                    overridden = true;
+                                    break;
+                                }
+                                SlotFillPresence::IfAnySlot(outer_slots) => {
+                                    for outer_slot in self.meter.each(outer_slots) {
+                                        if !self.meter.each(&still_conditional).any(|s| s == &outer_slot) {
+                                            still_conditional.push(outer_slot);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if overridden {
+                        continue;
+                    }
+                    let sub_fb = self.substitute_name_sources(fallback, used, renders, depth.saturating_add(1));
+                    if sub_fb.is_empty() {
+                        continue;
+                    }
+                    if still_conditional.is_empty() {
+                        for item in self.meter.each(sub_fb) {
+                            if matches!(item, SlotNameSource::Own) {
+                                return vec![SlotNameSource::Own];
+                            }
+                            if !self.meter.each(&out).any(|e| *e == item) {
+                                out.push(item);
+                            }
+                        }
+                    } else {
+                        let item = SlotNameSource::FallbackWhenAllAbsent {
+                            when_all_absent: still_conditional,
+                            fallback: sub_fb,
+                        };
+                        if !self.meter.each(&out).any(|e| *e == item) {
+                            out.push(item);
+                        }
+                    }
+                }
                 SlotNameSource::Slot { slot, fallback } => match self.supplied_slot_nodes(used, slot) {
                     None => {
                         let sub = self.substitute_name_sources(fallback, used, renders, depth.saturating_add(1));
@@ -1428,26 +1475,38 @@ impl<'a> Checker<'a> {
                     }
                     Some(nodes) => {
                         let extracted = crate::emit::semantics::extract_name_sources(self.meter, nodes, renders);
-                        let items = match self.slot_fill_presence(nodes) {
-                            SlotFillPresence::AlwaysPresent => extracted,
-                            SlotFillPresence::IfAnySlot(_) => {
-                                // When the forwarded fragment resolves to zero nodes,
-                                // lowering drops the empty fill and renders the
-                                // receiver's own fallback.
-                                let sub_fb = self.substitute_name_sources(fallback, used, renders, depth.saturating_add(1));
-                                if extracted.is_empty() {
-                                    sub_fb
-                                } else {
-                                    attach_receiver_fallback(self.meter, extracted, &sub_fb, 0)
-                                }
-                            }
-                        };
-                        for item in self.meter.each(items) {
+                        for item in self.meter.each(extracted) {
                             if matches!(item, SlotNameSource::Own) {
                                 return vec![SlotNameSource::Own];
                             }
                             if !self.meter.each(&out).any(|e| *e == item) {
                                 out.push(item);
+                            }
+                        }
+                        if let SlotFillPresence::IfAnySlot(outer_slots) = self.slot_fill_presence(nodes) {
+                            // Receiver fallback applies ONLY when the entire
+                            // forwarded fragment collapses to zero nodes (i.e.
+                            // all `outer_slots` are absent).
+                            let sub_fb = self.substitute_name_sources(fallback, used, renders, depth.saturating_add(1));
+                            if !sub_fb.is_empty() {
+                                if outer_slots.is_empty() {
+                                    for item in self.meter.each(sub_fb) {
+                                        if matches!(item, SlotNameSource::Own) {
+                                            return vec![SlotNameSource::Own];
+                                        }
+                                        if !self.meter.each(&out).any(|e| *e == item) {
+                                            out.push(item);
+                                        }
+                                    }
+                                } else {
+                                    let item = SlotNameSource::FallbackWhenAllAbsent {
+                                        when_all_absent: outer_slots,
+                                        fallback: sub_fb,
+                                    };
+                                    if !self.meter.each(&out).any(|e| *e == item) {
+                                        out.push(item);
+                                    }
+                                }
                             }
                         }
                     }

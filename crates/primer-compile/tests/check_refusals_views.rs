@@ -2287,6 +2287,76 @@ component Home
     Card(go=noop)"#,
     );
     clean(&[("main.pr", &compound_has_slot_guard_ok)]);
+
+    // 20. Round 4 P2 #1: sibling forwarded `children a` + `children b` into
+    //     a button with fallback `text "Buy"` refuses when `a` is supplied with
+    //     `box` (overriding the fallback!) even though `b` is omitted.
+    let sibling_partial_empty_refused = shell(
+        r#"component Inner
+  props
+    go: action
+  slot caption
+  view
+    button press=go
+      children caption
+        text "Buy"
+
+component Wrap
+  props
+    go: action
+  slot a
+  slot b
+  view
+    Inner(go=go)
+      slot caption
+        children a
+        children b
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    Wrap(go=noop)
+      slot a
+        box"#,
+    );
+    refused(&sibling_partial_empty_refused, "button.unnamed", "Wrap(go=noop)");
+
+    // 21. Round 4 P2 #2: compound `if has_slot(a) and has_slot(b)` forwarded
+    //     into `caption` does NOT discard `if not has_slot(caption)` when only `a` is supplied.
+    let compound_cond_fwd_refused = shell(
+        r#"component Inner
+  props
+    go: action
+  slot caption
+  slot alt
+  view
+    if not has_slot(caption)
+      button press=go
+        children alt
+
+component Wrap
+  props
+    go: action
+  slot a
+  slot b
+  view
+    Inner(go=go)
+      slot caption
+        if has_slot(a) and has_slot(b)
+          children a
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    Wrap(go=noop)
+      slot a
+        text "OnlyA""#,
+    );
+    refused(&compound_cond_fwd_refused, "button.unnamed", "Inner(go=go)");
 }
 
 

@@ -588,6 +588,13 @@ pub(crate) enum SlotNameSource {
         slot: Option<String>,
         fallback: Vec<SlotNameSource>,
     },
+    /// Receiver fallback that renders ONLY when EVERY slot in `when_all_absent`
+    /// is absent (used when a multi-placeholder forwarded fragment collapses to
+    /// zero nodes).
+    FallbackWhenAllAbsent {
+        when_all_absent: Vec<Option<String>>,
+        fallback: Vec<SlotNameSource>,
+    },
 }
 
 /// If `element` is an unlabeled button (or pressable container) that has no own
