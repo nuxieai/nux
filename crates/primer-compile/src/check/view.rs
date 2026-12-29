@@ -697,13 +697,12 @@ impl<'a> Checker<'a> {
     ///    (`button.unnamed`).
     fn check_slot_uses(&mut self) {
         self.check_transferable_slot_forwards();
-        let in_stack = self.stack_children_components();
-        let top_level_slots = self.top_level_children_components();
-        let mut stack_fors: Vec<(usize, Span)> = Vec::new();
-        let mut called_components: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-        for info in self.meter.each(&self.components) {
-            self.scan_stack_for_uses(info.file, &info.view, false, &in_stack, &top_level_slots, &mut stack_fors, &mut called_components);
+        let mut called_components: HashSet<usize> = HashSet::new();
+        for &(_, ref edge) in self.meter.each(&self.uses) {
+            called_components.insert(edge.to);
         }
+        let mut stack_fors: Vec<(usize, Span)> = Vec::new();
+        let mut seen_stack_fors: HashSet<(usize, Span)> = HashSet::new();
         let mut unnamed_uses: Vec<(usize, Span, String, Option<String>)> = Vec::new();
         let mut blamed_sites: HashSet<(usize, Span)> = HashSet::new();
         for (idx, info) in self.meter.each(self.components.iter().enumerate()) {
@@ -716,13 +715,16 @@ impl<'a> Checker<'a> {
                     use_site: None,
                 };
                 let mut visiting = vec![idx];
-                self.check_unnamed_buttons_in_nodes(
+                self.check_slot_uses_in_nodes(
                     info.file,
                     &info.view,
+                    false,
                     &root_env,
                     &mut visiting,
                     &mut blamed_sites,
                     &mut unnamed_uses,
+                    &mut seen_stack_fors,
+                    &mut stack_fors,
                 );
             }
         }
@@ -750,145 +752,6 @@ impl<'a> Checker<'a> {
             };
             let fix = Remedy::one_of(Written::ButtonUnnamedUse, "", &ways, ".");
             self.refuse(file, span, ids::BUTTON_UNNAMED, message, fix);
-        }
-    }
-
-    /// Per-component set of slots (`None` = unnamed default, `Some(name)` = named
-    /// slot) whose `children` sits directly inside a `stack` (including
-    /// transitively forwarded `children` at top level of a nested use's fill).
-    fn stack_children_components(&self) -> Vec<std::collections::BTreeSet<Option<String>>> {
-        let count = self.components.len();
-        self.meter.charge(count);
-        let mut direct: Vec<std::collections::BTreeSet<Option<String>>> = vec![std::collections::BTreeSet::new(); count]; // unmetered: charged above
-        let mut forwards: Vec<Vec<(Option<String>, usize, Option<String>)>> = vec![Vec::new(); count]; // unmetered: charged above
-        for (index, info) in self.meter.each(self.components.iter().enumerate()) {
-            let mut has_stack = std::collections::BTreeSet::new();
-            let mut edges = Vec::new();
-            self.scan_children_stack(&info.view, false, &mut has_stack, &mut edges);
-            if let Some(slot) = direct.get_mut(index) {
-                *slot = has_stack;
-            }
-            if let Some(slot) = forwards.get_mut(index) {
-                *slot = edges;
-            }
-        }
-        for _ in self.meter.each(0..count) {
-            let mut changed = false;
-            for (index, edges) in self.meter.each(forwards.iter().enumerate()) {
-                let mut to_add: Vec<Option<String>> = Vec::new();
-                for (outer_slot, target, target_slot) in self.meter.each(edges) {
-                    if direct.get(*target).is_some_and(|set| set.contains(target_slot))
-                        && direct.get(index).is_some_and(|set| !set.contains(outer_slot))
-                    {
-                        to_add.push(outer_slot.clone());
-                    }
-                }
-                if !to_add.is_empty()
-                    && let Some(slot) = direct.get_mut(index)
-                {
-                    for s in self.meter.each(to_add) {
-                        if slot.insert(s) {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        direct
-    }
-
-    fn scan_children_stack(
-        &self,
-        nodes: &[ViewNode],
-        in_stack: bool,
-        direct: &mut std::collections::BTreeSet<Option<String>>,
-        forwards: &mut Vec<(Option<String>, usize, Option<String>)>,
-    ) {
-        for node in self.meter.each(nodes) {
-            match node {
-                ViewNode::Element(el) => {
-                    self.scan_children_stack(&el.children, el.tag.text == words::STACK, direct, forwards);
-                }
-                ViewNode::If { then, otherwise, .. } => {
-                    self.scan_children_stack(core::slice::from_ref(then.as_ref()), in_stack, direct, forwards);
-                    if let Some(otherwise) = otherwise {
-                        self.scan_children_stack(core::slice::from_ref(otherwise.as_ref()), in_stack, direct, forwards);
-                    }
-                }
-                ViewNode::Match { cases, .. } => {
-                    for case in self.meter.each(cases) {
-                        self.scan_children_stack(core::slice::from_ref(&case.shows), in_stack, direct, forwards);
-                    }
-                }
-                ViewNode::Use(used) => {
-                    let mut top_default = Vec::new();
-                    self.collect_top_level_children_slots(&used.children, &mut top_default);
-                    for outer_slot in self.meter.each(top_default) {
-                        forwards.push((outer_slot, used.component.0, None));
-                    }
-                    self.scan_children_stack(&used.children, false, direct, forwards);
-                    for slot_fill in self.meter.each(&used.named_slots) {
-                        let mut top_named = Vec::new();
-                        self.collect_top_level_children_slots(&slot_fill.nodes, &mut top_named);
-                        for outer_slot in self.meter.each(top_named) {
-                            forwards.push((outer_slot, used.component.0, Some(slot_fill.name.text.clone())));
-                        }
-                        self.scan_children_stack(&slot_fill.nodes, false, direct, forwards);
-                    }
-                }
-                ViewNode::For(row) => {
-                    if row.inline {
-                        self.scan_children_stack(&row.body, false, direct, forwards);
-                    } else {
-                        let mut top_default = Vec::new();
-                        self.collect_top_level_children_slots(&row.row.children, &mut top_default);
-                        for outer_slot in self.meter.each(top_default) {
-                            forwards.push((outer_slot, row.row.component.0, None));
-                        }
-                        self.scan_children_stack(&row.row.children, false, direct, forwards);
-                        for slot_fill in self.meter.each(&row.row.named_slots) {
-                            let mut top_named = Vec::new();
-                            self.collect_top_level_children_slots(&slot_fill.nodes, &mut top_named);
-                            for outer_slot in self.meter.each(top_named) {
-                                forwards.push((outer_slot, row.row.component.0, Some(slot_fill.name.text.clone())));
-                            }
-                            self.scan_children_stack(&slot_fill.nodes, false, direct, forwards);
-                        }
-                    }
-                }
-                ViewNode::Children { slot, fallback, .. } => {
-                    if in_stack {
-                        direct.insert(slot.as_ref().map(|n| n.text.clone()));
-                    }
-                    self.scan_children_stack(fallback, in_stack, direct, forwards);
-                }
-            }
-        }
-    }
-
-    fn collect_top_level_children_slots(&self, nodes: &[ViewNode], out: &mut Vec<Option<String>>) {
-        for node in self.meter.each(nodes) {
-            match node {
-                ViewNode::Children { slot, fallback, .. } => {
-                    out.push(slot.as_ref().map(|n| n.text.clone()));
-                    self.collect_top_level_children_slots(fallback, out);
-                }
-                ViewNode::If { then, otherwise, .. } => {
-                    self.collect_top_level_children_slots(core::slice::from_ref(then.as_ref()), out);
-                    if let Some(side) = otherwise {
-                        self.collect_top_level_children_slots(core::slice::from_ref(side.as_ref()), out);
-                    }
-                }
-                ViewNode::Match { cases, .. } => {
-                    for case in self.meter.each(cases) {
-                        self.collect_top_level_children_slots(core::slice::from_ref(&case.shows), out);
-                    }
-                }
-                ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::For(_) => {}
-            }
         }
     }
 
@@ -1165,215 +1028,20 @@ impl<'a> Checker<'a> {
         false
     }
 
-    /// Per-component set of slots that sit at top-level of the component's view
-    /// without an intervening layout element (including transitively through
-    /// top-level forwarding `Use` chains like `Wrapper -> Card -> children lead`).
-    fn top_level_children_components(&self) -> Vec<std::collections::BTreeSet<Option<String>>> {
-        let count = self.components.len();
-        self.meter.charge(count);
-        let mut top: Vec<std::collections::BTreeSet<Option<String>>> = vec![std::collections::BTreeSet::new(); count]; // unmetered: charged above
-        let mut forwards: Vec<Vec<(Option<String>, usize, Option<String>)>> = vec![Vec::new(); count]; // unmetered: charged above
-        for (index, info) in self.meter.each(self.components.iter().enumerate()) {
-            let mut direct = std::collections::BTreeSet::new();
-            let mut edges = Vec::new();
-            self.collect_top_level_slot_edges(&info.view, &mut direct, &mut edges);
-            if let Some(slot) = top.get_mut(index) {
-                *slot = direct;
-            }
-            if let Some(slot) = forwards.get_mut(index) {
-                *slot = edges;
-            }
-        }
-        for _ in self.meter.each(0..count) {
-            let mut changed = false;
-            for (index, edges) in self.meter.each(forwards.iter().enumerate()) {
-                let mut to_add: Vec<Option<String>> = Vec::new();
-                for (outer_slot, target, target_slot) in self.meter.each(edges) {
-                    if top.get(*target).is_some_and(|set| set.contains(target_slot))
-                        && top.get(index).is_some_and(|set| !set.contains(outer_slot))
-                    {
-                        to_add.push(outer_slot.clone());
-                    }
-                }
-                if !to_add.is_empty()
-                    && let Some(slot) = top.get_mut(index)
-                {
-                    for s in self.meter.each(to_add) {
-                        if slot.insert(s) {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        top
-    }
-
-    fn collect_top_level_slot_edges(
-        &self,
-        nodes: &[ViewNode],
-        direct: &mut std::collections::BTreeSet<Option<String>>,
-        forwards: &mut Vec<(Option<String>, usize, Option<String>)>,
-    ) {
-        for node in self.meter.each(nodes) {
-            match node {
-                ViewNode::Children { slot, fallback, .. } => {
-                    direct.insert(slot.as_ref().map(|n| n.text.clone()));
-                    self.collect_top_level_slot_edges(fallback, direct, forwards);
-                }
-                ViewNode::If { then, otherwise, .. } => {
-                    self.collect_top_level_slot_edges(core::slice::from_ref(then.as_ref()), direct, forwards);
-                    if let Some(side) = otherwise {
-                        self.collect_top_level_slot_edges(core::slice::from_ref(side.as_ref()), direct, forwards);
-                    }
-                }
-                ViewNode::Match { cases, .. } => {
-                    for case in self.meter.each(cases) {
-                        self.collect_top_level_slot_edges(core::slice::from_ref(&case.shows), direct, forwards);
-                    }
-                }
-                ViewNode::Use(used) => {
-                    let mut top_default = Vec::new();
-                    self.collect_top_level_children_slots(&used.children, &mut top_default);
-                    for outer_slot in self.meter.each(top_default) {
-                        forwards.push((outer_slot, used.component.0, None));
-                    }
-                    for sf in self.meter.each(&used.named_slots) {
-                        let mut top_named = Vec::new();
-                        self.collect_top_level_children_slots(&sf.nodes, &mut top_named);
-                        for outer_slot in self.meter.each(top_named) {
-                            forwards.push((outer_slot, used.component.0, Some(sf.name.text.clone())));
-                        }
-                    }
-                }
-                ViewNode::Element(_) | ViewNode::For(_) => {}
-            }
-        }
-    }
-
+    /// Top-down concrete evaluation of both `button.unnamed` and `for.in_stack`
+    /// across slotted uses, fallbacks, and multi-level slot forwarding.
     #[allow(clippy::too_many_arguments)]
-    fn scan_stack_for_uses(
-        &self,
-        file: usize,
-        nodes: &[ViewNode],
-        parent_is_stack: bool,
-        in_stack: &[std::collections::BTreeSet<Option<String>>],
-        top_level_slots: &[std::collections::BTreeSet<Option<String>>],
-        stack_fors: &mut Vec<(usize, Span)>,
-        called: &mut std::collections::BTreeSet<usize>,
-    ) {
-        for node in self.meter.each(nodes) {
-            match node {
-                ViewNode::Element(el) => {
-                    self.scan_stack_for_uses(file, &el.children, el.tag.text == words::STACK, in_stack, top_level_slots, stack_fors, called);
-                }
-                ViewNode::If { then, otherwise, .. } => {
-                    self.scan_stack_for_uses(file, core::slice::from_ref(then.as_ref()), parent_is_stack, in_stack, top_level_slots, stack_fors, called);
-                    if let Some(side) = otherwise {
-                        self.scan_stack_for_uses(file, core::slice::from_ref(side.as_ref()), parent_is_stack, in_stack, top_level_slots, stack_fors, called);
-                    }
-                }
-                ViewNode::Match { cases, .. } => {
-                    for case in self.meter.each(cases) {
-                        self.scan_stack_for_uses(file, core::slice::from_ref(&case.shows), parent_is_stack, in_stack, top_level_slots, stack_fors, called);
-                    }
-                }
-                ViewNode::Use(used) => {
-                    called.insert(used.component.0);
-                    self.check_stack_fors_on_use(file, used, parent_is_stack, in_stack, top_level_slots, stack_fors);
-                    let default_parent_stack = parent_is_stack
-                        && top_level_slots.get(used.component.0).is_some_and(|s| s.contains(&None));
-                    self.scan_stack_for_uses(file, &used.children, default_parent_stack, in_stack, top_level_slots, stack_fors, called);
-                    for sf in self.meter.each(&used.named_slots) {
-                        let named_parent_stack = parent_is_stack
-                            && top_level_slots
-                                .get(used.component.0)
-                                .is_some_and(|s| s.contains(&Some(sf.name.text.clone())));
-                        self.scan_stack_for_uses(file, &sf.nodes, named_parent_stack, in_stack, top_level_slots, stack_fors, called);
-                    }
-                }
-                ViewNode::For(row) => {
-                    if row.inline {
-                        self.scan_stack_for_uses(file, &row.body, false, in_stack, top_level_slots, stack_fors, called);
-                    } else {
-                        called.insert(row.row.component.0);
-                        self.check_stack_fors_on_use(file, &row.row, false, in_stack, top_level_slots, stack_fors);
-                        self.scan_stack_for_uses(file, &row.row.children, false, in_stack, top_level_slots, stack_fors, called);
-                        for sf in self.meter.each(&row.row.named_slots) {
-                            self.scan_stack_for_uses(file, &sf.nodes, false, in_stack, top_level_slots, stack_fors, called);
-                        }
-                    }
-                }
-                ViewNode::Children { fallback, .. } => {
-                    self.scan_stack_for_uses(file, fallback, parent_is_stack, in_stack, top_level_slots, stack_fors, called);
-                }
-            }
-        }
-    }
-
-    fn check_stack_fors_on_use(
-        &self,
-        file: usize,
-        used: &UseDecl,
-        parent_is_stack: bool,
-        in_stack: &[std::collections::BTreeSet<Option<String>>],
-        top_level_slots: &[std::collections::BTreeSet<Option<String>>],
-        stack_fors: &mut Vec<(usize, Span)>,
-    ) {
-        let stack_slots = in_stack.get(used.component.0);
-        let top_slots = parent_is_stack.then(|| top_level_slots.get(used.component.0)).flatten();
-        let default_in_stack = stack_slots.is_some_and(|s| s.contains(&None))
-            || top_slots.is_some_and(|s| s.contains(&None));
-        if default_in_stack {
-            self.collect_top_level_stack_fors(file, &used.children, stack_fors);
-        }
-        for slot_fill in self.meter.each(&used.named_slots) {
-            let key = Some(slot_fill.name.text.clone());
-            let named_in_stack = stack_slots.is_some_and(|s| s.contains(&key))
-                || top_slots.is_some_and(|s| s.contains(&key));
-            if named_in_stack {
-                self.collect_top_level_stack_fors(file, &slot_fill.nodes, stack_fors);
-            }
-        }
-    }
-
-    fn collect_top_level_stack_fors(&self, file: usize, nodes: &[ViewNode], stack_fors: &mut Vec<(usize, Span)>) {
-        for child in self.meter.each(nodes) {
-            match child {
-                ViewNode::For(row) => stack_fors.push((file, row.span)),
-                ViewNode::Children { fallback, .. } => {
-                    self.collect_top_level_stack_fors(file, fallback, stack_fors);
-                }
-                ViewNode::If { then, otherwise, .. } => {
-                    self.collect_top_level_stack_fors(file, core::slice::from_ref(then.as_ref()), stack_fors);
-                    if let Some(side) = otherwise {
-                        self.collect_top_level_stack_fors(file, core::slice::from_ref(side.as_ref()), stack_fors);
-                    }
-                }
-                ViewNode::Match { cases, .. } => {
-                    for case in self.meter.each(cases) {
-                        self.collect_top_level_stack_fors(file, core::slice::from_ref(&case.shows), stack_fors);
-                    }
-                }
-                ViewNode::Element(_) | ViewNode::Use(_) => {}
-            }
-        }
-    }
-
-    /// Top-down concrete evaluation of `button.unnamed` across slotted uses,
-    /// fallbacks, and multi-level slot forwarding.
-    #[allow(clippy::too_many_arguments)]
-    fn check_unnamed_buttons_in_nodes<'b>(
+    fn check_slot_uses_in_nodes<'b>(
         &self,
         file: usize,
         nodes: &'b [ViewNode],
+        in_stack: bool,
         env: &SlotCheckEnv<'b>,
         visiting: &mut Vec<usize>,
         blamed_sites: &mut HashSet<(usize, Span)>,
         unnamed_uses: &mut Vec<(usize, Span, String, Option<String>)>,
+        seen_stack_fors: &mut HashSet<(usize, Span)>,
+        stack_fors: &mut Vec<(usize, Span)>,
     ) {
         if self.meter.out() {
             return;
@@ -1393,34 +1061,127 @@ impl<'a> Checker<'a> {
                         self.meter.charge(blame.2.len().saturating_add(picture.as_ref().map_or(0, String::len)));
                         unnamed_uses.push((blame.0, blame.1, blame.2.to_owned(), picture));
                     }
-                    self.check_unnamed_buttons_in_nodes(file, &el.children, env, visiting, blamed_sites, unnamed_uses);
+                    self.check_slot_uses_in_nodes(
+                        file,
+                        &el.children,
+                        el.tag.text == words::STACK,
+                        env,
+                        visiting,
+                        blamed_sites,
+                        unnamed_uses,
+                        seen_stack_fors,
+                        stack_fors,
+                    );
                 }
                 ViewNode::If { then, otherwise, .. } => {
-                    self.check_unnamed_buttons_in_nodes(file, core::slice::from_ref(then.as_ref()), env, visiting, blamed_sites, unnamed_uses);
+                    self.check_slot_uses_in_nodes(
+                        file,
+                        core::slice::from_ref(then.as_ref()),
+                        in_stack,
+                        env,
+                        visiting,
+                        blamed_sites,
+                        unnamed_uses,
+                        seen_stack_fors,
+                        stack_fors,
+                    );
                     if let Some(side) = otherwise {
-                        self.check_unnamed_buttons_in_nodes(file, core::slice::from_ref(side.as_ref()), env, visiting, blamed_sites, unnamed_uses);
+                        self.check_slot_uses_in_nodes(
+                            file,
+                            core::slice::from_ref(side.as_ref()),
+                            in_stack,
+                            env,
+                            visiting,
+                            blamed_sites,
+                            unnamed_uses,
+                            seen_stack_fors,
+                            stack_fors,
+                        );
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases) {
-                        self.check_unnamed_buttons_in_nodes(file, core::slice::from_ref(&case.shows), env, visiting, blamed_sites, unnamed_uses);
+                        self.check_slot_uses_in_nodes(
+                            file,
+                            core::slice::from_ref(&case.shows),
+                            in_stack,
+                            env,
+                            visiting,
+                            blamed_sites,
+                            unnamed_uses,
+                            seen_stack_fors,
+                            stack_fors,
+                        );
                     }
                 }
                 ViewNode::Children { slot, fallback, .. } => {
                     let key = slot.as_ref().map(|n| n.text.clone());
-                    let overridden = env.fills.get(&key).is_some_and(|n| self.nodes_survive_env(n, env.parent, 0));
-                    if !overridden && !fallback.is_empty() {
-                        self.check_unnamed_buttons_in_nodes(file, fallback, env, visiting, blamed_sites, unnamed_uses);
+                    if let Some(&caller_nodes) = env.fills.get(&key)
+                        && self.nodes_survive_env(caller_nodes, env.parent, 0)
+                    {
+                        if in_stack && let Some(parent_env) = env.parent {
+                            let caller_file = env.use_site.map_or(file, |(f, _, _)| f);
+                            self.check_stack_fors_in_root(
+                                caller_file,
+                                caller_nodes,
+                                parent_env,
+                                0,
+                                seen_stack_fors,
+                                stack_fors,
+                            );
+                        }
+                    } else if !fallback.is_empty() {
+                        self.check_slot_uses_in_nodes(
+                            file,
+                            fallback,
+                            in_stack,
+                            env,
+                            visiting,
+                            blamed_sites,
+                            unnamed_uses,
+                            seen_stack_fors,
+                            stack_fors,
+                        );
                     }
                 }
                 ViewNode::Use(used) => {
-                    self.check_unnamed_buttons_on_use(file, used, env, visiting, blamed_sites, unnamed_uses);
+                    self.check_slot_uses_on_use(
+                        file,
+                        used,
+                        in_stack,
+                        env,
+                        visiting,
+                        blamed_sites,
+                        unnamed_uses,
+                        seen_stack_fors,
+                        stack_fors,
+                    );
                 }
                 ViewNode::For(row) => {
                     if row.inline {
-                        self.check_unnamed_buttons_in_nodes(file, &row.body, env, visiting, blamed_sites, unnamed_uses);
+                        self.check_slot_uses_in_nodes(
+                            file,
+                            &row.body,
+                            false,
+                            env,
+                            visiting,
+                            blamed_sites,
+                            unnamed_uses,
+                            seen_stack_fors,
+                            stack_fors,
+                        );
                     } else {
-                        self.check_unnamed_buttons_on_use(file, &row.row, env, visiting, blamed_sites, unnamed_uses);
+                        self.check_slot_uses_on_use(
+                            file,
+                            &row.row,
+                            false,
+                            env,
+                            visiting,
+                            blamed_sites,
+                            unnamed_uses,
+                            seen_stack_fors,
+                            stack_fors,
+                        );
                     }
                 }
             }
@@ -1428,42 +1189,159 @@ impl<'a> Checker<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_unnamed_buttons_on_use<'b>(
+    fn check_slot_uses_on_use<'b>(
         &self,
         file: usize,
         used: &'b UseDecl,
+        in_stack: bool,
         env: &SlotCheckEnv<'b>,
         visiting: &mut Vec<usize>,
         blamed_sites: &mut HashSet<(usize, Span)>,
         unnamed_uses: &mut Vec<(usize, Span, String, Option<String>)>,
+        seen_stack_fors: &mut HashSet<(usize, Span)>,
+        stack_fors: &mut Vec<(usize, Span)>,
     ) {
-        if let Some(target) = self.components.get(used.component.0)
-            && (target.slot.is_some() || !target.named_slots.is_empty())
-            && !self.meter.each(visiting.iter()).any(|&c| c == used.component.0)
-            && visiting.len() <= primer_plan::PlanLimits::for_budget(self.budget).max_view_depth as usize
-        {
-            let mut fills = std::collections::BTreeMap::new();
-            if !used.children.is_empty() {
-                fills.insert(None, used.children.as_slice());
-            }
-            for sf in self.meter.each(&used.named_slots) {
-                if !sf.nodes.is_empty() {
-                    fills.insert(Some(sf.name.text.clone()), sf.nodes.as_slice());
+        if let Some(target) = self.components.get(used.component.0) {
+            let target_slotted = target.slot.is_some() || !target.named_slots.is_empty();
+            let max_depth = primer_plan::PlanLimits::for_budget(self.budget).max_view_depth as usize;
+            if (target_slotted || in_stack) && visiting.len() <= max_depth {
+                let mut fills = std::collections::BTreeMap::new();
+                if !used.children.is_empty() {
+                    fills.insert(None, used.children.as_slice());
+                }
+                for sf in self.meter.each(&used.named_slots) {
+                    if !sf.nodes.is_empty() {
+                        fills.insert(Some(sf.name.text.clone()), sf.nodes.as_slice());
+                    }
+                }
+                let child_env = SlotCheckEnv {
+                    parent: Some(env),
+                    fills,
+                    abstract_unbound: false,
+                    use_site: Some((file, used.name.span, used.name.text.as_str())),
+                };
+                if in_stack {
+                    self.check_stack_fors_in_root(
+                        target.file,
+                        &target.view,
+                        &child_env,
+                        0,
+                        seen_stack_fors,
+                        stack_fors,
+                    );
+                }
+                if target_slotted && !self.meter.each(visiting.iter()).any(|&c| c == used.component.0) {
+                    visiting.push(used.component.0);
+                    self.check_slot_uses_in_nodes(
+                        target.file,
+                        &target.view,
+                        false,
+                        &child_env,
+                        visiting,
+                        blamed_sites,
+                        unnamed_uses,
+                        seen_stack_fors,
+                        stack_fors,
+                    );
+                    visiting.pop();
                 }
             }
-            let child_env = SlotCheckEnv {
-                parent: Some(env),
-                fills,
-                abstract_unbound: false,
-                use_site: Some((file, used.name.span, used.name.text.as_str())),
-            };
-            visiting.push(used.component.0);
-            self.check_unnamed_buttons_in_nodes(target.file, &target.view, &child_env, visiting, blamed_sites, unnamed_uses);
-            visiting.pop();
         }
-        self.check_unnamed_buttons_in_nodes(file, &used.children, env, visiting, blamed_sites, unnamed_uses);
+        self.check_slot_uses_in_nodes(
+            file,
+            &used.children,
+            false,
+            env,
+            visiting,
+            blamed_sites,
+            unnamed_uses,
+            seen_stack_fors,
+            stack_fors,
+        );
         for sf in self.meter.each(&used.named_slots) {
-            self.check_unnamed_buttons_in_nodes(file, &sf.nodes, env, visiting, blamed_sites, unnamed_uses);
+            self.check_slot_uses_in_nodes(
+                file,
+                &sf.nodes,
+                false,
+                env,
+                visiting,
+                blamed_sites,
+                unnamed_uses,
+                seen_stack_fors,
+                stack_fors,
+            );
+        }
+    }
+
+    /// Concrete top-down check for `for.in_stack`: walks only root-level nodes
+    /// (stopping at any layout `Element`) through `If`/`Match`, `Use` chains,
+    /// and surviving `Children` fills/fallbacks in `env`.
+    fn check_stack_fors_in_root(
+        &self,
+        file: usize,
+        nodes: &[ViewNode],
+        env: &SlotCheckEnv<'_>,
+        depth: usize,
+        seen_stack_fors: &mut HashSet<(usize, Span)>,
+        stack_fors: &mut Vec<(usize, Span)>,
+    ) {
+        let max_depth = primer_plan::PlanLimits::for_budget(self.budget).max_view_depth as usize;
+        if depth > max_depth || self.meter.out() {
+            return;
+        }
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::For(row) => {
+                    if seen_stack_fors.insert((file, row.span)) {
+                        stack_fors.push((file, row.span));
+                    }
+                }
+                ViewNode::Element(_) => {}
+                ViewNode::If { then, otherwise, .. } => {
+                    self.check_stack_fors_in_root(file, core::slice::from_ref(then.as_ref()), env, depth.saturating_add(1), seen_stack_fors, stack_fors);
+                    if let Some(side) = otherwise {
+                        self.check_stack_fors_in_root(file, core::slice::from_ref(side.as_ref()), env, depth.saturating_add(1), seen_stack_fors, stack_fors);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        self.check_stack_fors_in_root(file, core::slice::from_ref(&case.shows), env, depth.saturating_add(1), seen_stack_fors, stack_fors);
+                    }
+                }
+                ViewNode::Children { slot, fallback, .. } => {
+                    let key = slot.as_ref().map(|n| n.text.clone());
+                    if let Some(&caller_nodes) = env.fills.get(&key)
+                        && self.nodes_survive_env(caller_nodes, env.parent, 0)
+                    {
+                        if let Some(parent_env) = env.parent {
+                            let caller_file = env.use_site.map_or(file, |(f, _, _)| f);
+                            self.check_stack_fors_in_root(caller_file, caller_nodes, parent_env, depth.saturating_add(1), seen_stack_fors, stack_fors);
+                        }
+                    } else if !fallback.is_empty() {
+                        self.check_stack_fors_in_root(file, fallback, env, depth.saturating_add(1), seen_stack_fors, stack_fors);
+                    }
+                }
+                ViewNode::Use(used) => {
+                    if let Some(target) = self.components.get(used.component.0) {
+                        let mut fills = std::collections::BTreeMap::new();
+                        if !used.children.is_empty() {
+                            fills.insert(None, used.children.as_slice());
+                        }
+                        for sf in self.meter.each(&used.named_slots) {
+                            if !sf.nodes.is_empty() {
+                                fills.insert(Some(sf.name.text.clone()), sf.nodes.as_slice());
+                            }
+                        }
+                        let child_env = SlotCheckEnv {
+                            parent: Some(env),
+                            fills,
+                            abstract_unbound: false,
+                            use_site: Some((file, used.name.span, used.name.text.as_str())),
+                        };
+                        self.check_stack_fors_in_root(target.file, &target.view, &child_env, depth.saturating_add(1), seen_stack_fors, stack_fors);
+                    }
+                }
+            }
         }
     }
 
