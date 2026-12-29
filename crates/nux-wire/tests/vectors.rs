@@ -19,10 +19,9 @@ use nux_machine::{
 };
 use primer_plan::{EntryId, ExternId, Number, PlanName, ReadId, RouteId, TaskId, Value};
 use nux_wire::{
-    HEADER_LEN, RECORD_WIRE_VERSION_V7, RECORD_WIRE_VERSION_V8, RecordWireVersion, WireError,
-    decode_counts, decode_known, decode_marks, decode_saved, decode_tally, decode_value,
-    encode_counts, encode_known, encode_marks, encode_saved, encode_saved_version, encode_tally,
-    encode_value,
+    HEADER_LEN, WIRE_VERSION, WireError, decode_counts, decode_known, decode_marks, decode_saved,
+    decode_tally, decode_value, encode_counts, encode_known, encode_marks, encode_saved,
+    encode_tally, encode_value,
 };
 
 /// What a vector holds.
@@ -443,7 +442,7 @@ fn body(value: &Value) -> Vec<u8> {
 fn values_are_written_as_the_form_says() {
     assert_eq!(
         encode_value(&number(1.0)),
-        Ok(vec![0x50, 0x52, 0x4d, 0x57, 0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f])
+        Ok(vec![0x50, 0x52, 0x4d, 0x57, 0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f])
     );
     assert_eq!(body(&Value::Bool(false)), [0x02, 0x00]);
     assert_eq!(body(&Value::text("hi")), [0x03, 2, 0, 0, 0, b'h', b'i']);
@@ -478,7 +477,7 @@ fn a_tally_is_written_as_the_form_says() {
         }],
         folded: Vec::new(),
     };
-    let mut expected = vec![0x50, 0x52, 0x4d, 0x57, 0x06, 0x07, 0x00];
+    let mut expected = vec![0x50, 0x52, 0x4d, 0x57, 0x06, 0x08, 0x00];
     expected.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0, b'a', 1, 1, 0, 0, 0, 0, 0, 0, 0]);
     expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
     expected.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0, b'a', 0, 1, 0, 0, 0, 0, 0, 0, 2]);
@@ -523,83 +522,64 @@ fn a_v3_saved_record_is_refused_with_unknown_version() {
         decode_saved(&v3),
         Err(WireError::UnknownVersion {
             found: 3,
-            known: RECORD_WIRE_VERSION_V8,
+            known: WIRE_VERSION,
         })
     );
 }
 
 #[test]
-fn staged_v7_v8_dual_read_writer_gate_and_hostile_wire_checks() {
-    // 1. Default V8 writer writes header v7 when all reads have zero retry state,
-    //    and header v8 when any read carries active retry state.
+fn wire_v8_retry_round_trip_and_hostile_checks() {
+    assert_eq!(WIRE_VERSION, 8);
+
+    // 1. Plain, backoff-waiting, and in-flight retry records all encode at wire v8
+    //    and round-trip cleanly.
     let plain = shown_and_sending();
-    let plain_v8_default = encode_saved(&plain).expect("encodes plain");
-    let plain_v7 = encode_saved_version(&plain, RecordWireVersion::V7).expect("V7 encodes plain");
-    assert_eq!(plain_v8_default, plain_v7);
-    assert_eq!(u16::from_le_bytes([plain_v7[5], plain_v7[6]]), RECORD_WIRE_VERSION_V7);
-    assert_eq!(decode_saved(&plain_v7), Ok(plain.clone()));
+    let plain_bytes = encode_saved(&plain).expect("encodes plain");
+    assert_eq!(u16::from_le_bytes([plain_bytes[5], plain_bytes[6]]), WIRE_VERSION);
+    assert_eq!(decode_saved(&plain_bytes), Ok(plain));
 
     let retrying = read_retrying();
-    let retrying_v8 = encode_saved_version(&retrying, RecordWireVersion::V8).expect("V8 encodes retrying");
-    assert_eq!(u16::from_le_bytes([retrying_v8[5], retrying_v8[6]]), RECORD_WIRE_VERSION_V8);
-    assert_eq!(decode_saved(&retrying_v8), Ok(retrying.clone()));
+    let retrying_bytes = encode_saved(&retrying).expect("encodes retrying");
+    assert_eq!(u16::from_le_bytes([retrying_bytes[5], retrying_bytes[6]]), WIRE_VERSION);
+    assert_eq!(decode_saved(&retrying_bytes), Ok(retrying));
 
-    // In-flight retry attempt (out=Some, retry_attempts=1, retry_at=None, retry_for=Some) also round-trips on v8.
     let mut inflight_retry = shown_and_sending();
     inflight_retry.reads[0].retry_attempts = 1;
     inflight_retry.reads[0].retry_at = None;
     inflight_retry.reads[0].retry_for = Some(Value::Record(vec![Value::text("us")]));
     let inflight_bytes = encode_saved(&inflight_retry).expect("encodes inflight retry");
-    assert_eq!(u16::from_le_bytes([inflight_bytes[5], inflight_bytes[6]]), RECORD_WIRE_VERSION_V8);
+    assert_eq!(u16::from_le_bytes([inflight_bytes[5], inflight_bytes[6]]), WIRE_VERSION);
     assert_eq!(decode_saved(&inflight_bytes), Ok(inflight_retry));
 
-    // 2. Stage 1 V7 writer MUST refuse any active retry state (attempts, retry_at, or retry_for)
-    //    so retry state is never silently dropped.
-    assert_eq!(
-        encode_saved_version(&retrying, RecordWireVersion::V7),
-        Err(WireError::UnsupportedRetryState { version: RECORD_WIRE_VERSION_V7 })
-    );
-    for mutate in [
-        (|r: &mut ReadRecord| r.retry_attempts = 1) as fn(&mut ReadRecord),
-        |r| r.retry_at = Some(at(5)),
-        |r| r.retry_for = Some(Value::Record(vec![Value::text("us")])),
-    ] {
-        let mut s = not_started();
-        mutate(&mut s.reads[0]);
-        assert_eq!(
-            encode_saved_version(&s, RecordWireVersion::V7),
-            Err(WireError::UnsupportedRetryState { version: RECORD_WIRE_VERSION_V7 })
-        );
-    }
-
-    // 3. Hostile version checks: v6 and v9 rejected for Kind::Record; v8 rejected for non-Record kinds.
-    for bad_ver in [0u16, 6, 9, u16::MAX] {
-        let mut bad = plain_v7.clone();
+    // 2. Hostile version checks: v7 and all other non-v8 versions are rejected
+    //    fail-closed for both Kind::Record and non-Record kinds.
+    for bad_ver in [0u16, 6, 7, 9, u16::MAX] {
+        let mut bad = plain_bytes.clone();
         bad[5..7].copy_from_slice(&bad_ver.to_le_bytes());
         assert_eq!(
             decode_saved(&bad),
             Err(WireError::UnknownVersion {
                 found: bad_ver,
-                known: RECORD_WIRE_VERSION_V8,
+                known: WIRE_VERSION,
             })
         );
     }
-    let mut val_v8 = encode_value(&Value::Bool(true)).expect("encodes value");
-    val_v8[5..7].copy_from_slice(&RECORD_WIRE_VERSION_V8.to_le_bytes());
+    let mut val_v7 = encode_value(&Value::Bool(true)).expect("encodes value");
+    val_v7[5..7].copy_from_slice(&7u16.to_le_bytes());
     assert_eq!(
-        decode_value(&val_v8),
+        decode_value(&val_v7),
         Err(WireError::UnknownVersion {
-            found: RECORD_WIRE_VERSION_V8,
-            known: nux_wire::WIRE_VERSION,
+            found: 7,
+            known: WIRE_VERSION,
         })
     );
 
-    // 4. Trailing bytes on a v7 record are rejected fail-closed.
-    let mut trailing_v7 = plain_v7.clone();
-    trailing_v7.push(0x00);
-    assert_eq!(decode_saved(&trailing_v7), Err(WireError::Trailing { left: 1 }));
+    // 3. Trailing bytes on a v8 record are rejected fail-closed.
+    let mut trailing = plain_bytes;
+    trailing.push(0x00);
+    assert_eq!(decode_saved(&trailing), Err(WireError::Trailing { left: 1 }));
 
-    // 5. Truncated v8 record (including inside the retry fields) fails closed.
+    // 4. Truncated v8 record (including inside the retry fields) fails closed.
     let mut minimal_v8 = not_started();
     minimal_v8.reads[0].retry_attempts = 1;
     minimal_v8.reads[0].retry_at = Some(at(5));
@@ -612,19 +592,14 @@ fn staged_v7_v8_dual_read_writer_gate_and_hostile_wire_checks() {
             minimal_v8_bytes.len()
         );
     }
-
-    // 6. Header v8 wrapping a v7 body (missing retry fields) fails closed.
-    let mut v7_with_v8_header = plain_v7;
-    v7_with_v8_header[5..7].copy_from_slice(&RECORD_WIRE_VERSION_V8.to_le_bytes());
-    assert!(decode_saved(&v7_with_v8_header).is_err());
 }
 
-/// Wave B1: `WIRE_VERSION` MUST stay `7`, and persisted `TypeKind::TaggedEnum`
-/// values (encoded as hybrid `Value::Record([Value::Text(tag), payload...])`)
-/// round-trip losslessly over wire v7 and validate fail-closed against `Tables::fits`.
+/// Persisted `TypeKind::TaggedEnum` values (encoded as hybrid
+/// `Value::Record([Value::Text(tag), payload...])`) round-trip losslessly over
+/// wire v8 and validate fail-closed against `Tables::fits`.
 #[test]
-fn wire_version_stays_7_and_round_trips_tagged_enum_state() {
-    assert_eq!(nux_wire::WIRE_VERSION, 7, "Wave B1 MUST keep WIRE_VERSION at 7");
+fn wire_v8_round_trips_tagged_enum_state() {
+    assert_eq!(WIRE_VERSION, 8);
 
     let mut b = primer_plan::Builder::new("app", "tagged_wire", 1);
     let text = b.text();
@@ -647,12 +622,12 @@ fn wire_version_stays_7_and_round_trips_tagged_enum_state() {
     ]);
     assert!(t.fits(&live_val, panel), "valid tagged enum record must fit Tables::fits");
 
-    // Round-trip inside a full Saved checkpoint on wire v7.
+    // Round-trip inside a full Saved checkpoint on wire v8.
     let mut saved = not_started();
     saved.slots = vec![live_val.clone()];
-    let bytes = encode_saved(&saved).expect("wire v7 encodes Saved with TaggedEnum record");
-    assert_eq!(bytes[5], 7, "header wire version byte must remain 7");
-    let decoded = decode_saved(&bytes).expect("wire v7 decodes Saved with TaggedEnum record");
+    let bytes = encode_saved(&saved).expect("wire v8 encodes Saved with TaggedEnum record");
+    assert_eq!(bytes[5], 8, "header wire version byte must be 8");
+    let decoded = decode_saved(&bytes).expect("wire v8 decodes Saved with TaggedEnum record");
     assert_eq!(decoded, saved);
     assert!(t.fits(&decoded.slots[0], panel));
 

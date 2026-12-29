@@ -32,15 +32,14 @@ pub(crate) const HELD_EXPOSURE_BYTES: usize = 4 + 4 + 4 + 1;
 pub(crate) const MUTATION_BYTES: usize = 1 + 1 + 4 + 4;
 pub(crate) const OUT_BYTES: usize = ID_BYTES + 4;
 pub(crate) const WAITING_BYTES: usize = 4 + 4;
-pub(crate) const READ_BYTES_V7: usize = 7;
-pub(crate) const READ_BYTES_V8: usize = 10;
+pub(crate) const READ_BYTES: usize = 10;
 pub(crate) const STAMP_BYTES: usize = 1;
 pub(crate) const TASK_BYTES: usize = 3;
 pub(crate) const OWED_TASK_BYTES: usize = 4 + 8 + 8 + 8;
 pub(crate) const WEB_PARAM_BYTES: usize = 8;
 pub(crate) const WEB_ROLLBACK_BYTES: usize = 4 + 1 + 1;
 
-pub(crate) fn write_saved(w: &mut Writer, saved: &Saved, wire_version: u16) -> Result<(), WireError> {
+pub(crate) fn write_saved(w: &mut Writer, saved: &Saved) -> Result<(), WireError> {
     let Saved {
         plan,
         version,
@@ -87,11 +86,7 @@ pub(crate) fn write_saved(w: &mut Writer, saved: &Saved, wire_version: u16) -> R
     }
     w.list("sends", sends, MAX_SENDS, write_sent)?;
     w.list("mutations", mutations, MAX_MUTATIONS, write_mutation)?;
-    if wire_version == crate::RECORD_WIRE_VERSION_V8 {
-        w.list("reads", reads, MAX_READS, write_read_v8)?;
-    } else {
-        w.list("reads", reads, MAX_READS, write_read_v7)?;
-    }
+    w.list("reads", reads, MAX_READS, write_read)?;
     write_moment_optional(w, *now);
     known::write_known(w, known)?;
     w.list("stamps", stamps, MAX_PLAN_SIZE, |w, stamp| {
@@ -123,7 +118,7 @@ pub(crate) fn write_saved(w: &mut Writer, saved: &Saved, wire_version: u16) -> R
     Ok(())
 }
 
-pub(crate) fn read_saved(r: &mut Reader<'_>, wire_version: u16) -> Result<Saved, WireError> {
+pub(crate) fn read_saved(r: &mut Reader<'_>) -> Result<Saved, WireError> {
     let plan = PlanName(r.u64()?);
     let version = r.u32()?;
     let id = RecordId(r.u64()?);
@@ -140,11 +135,7 @@ pub(crate) fn read_saved(r: &mut Reader<'_>, wire_version: u16) -> Result<Saved,
     let ended = r.optional(read_ending)?;
     let sends = r.list("sends", MAX_SENDS, SENT_BYTES, read_sent)?;
     let mutations = r.list("mutations", MAX_MUTATIONS, MUTATION_BYTES, read_mutation)?;
-    let reads = if wire_version == crate::RECORD_WIRE_VERSION_V8 {
-        r.list("reads", MAX_READS, READ_BYTES_V8, read_read_v8)?
-    } else {
-        r.list("reads", MAX_READS, READ_BYTES_V7, read_read_v7)?
-    };
+    let reads = r.list("reads", MAX_READS, READ_BYTES, read_read)?;
     let now = read_moment_optional(r)?;
     let known = known::read_known(r)?;
     let stamps = r.list("stamps", MAX_PLAN_SIZE, STAMP_BYTES, read_moment_optional)?;
@@ -360,42 +351,10 @@ fn read_mutation(r: &mut Reader<'_>) -> Result<MutationRecord, WireError> {
     })
 }
 
-/// A read's place in v7: its answer and what it answers, its failure and what
-/// it failed for, its ask out and what that was made with, and whether a
-/// refresh is owed. Refuses active retry state so it is never silently dropped.
-fn write_read_v7(w: &mut Writer, read: &ReadRecord) -> Result<(), WireError> {
-    let ReadRecord {
-        value,
-        answers,
-        failure,
-        failed_for,
-        out,
-        out_for,
-        refresh,
-        retry_attempts,
-        retry_at,
-        retry_for,
-    } = read;
-    if *retry_attempts > 0 || retry_at.is_some() || retry_for.is_some() {
-        return Err(WireError::UnsupportedRetryState {
-            version: crate::RECORD_WIRE_VERSION_V7,
-        });
-    }
-    value::write_optional(w, value.as_ref())?;
-    value::write_optional(w, answers.as_ref())?;
-    write_failure_optional(w, failure.as_ref())?;
-    value::write_optional(w, failed_for.as_ref())?;
-    if let Some(out) = w.mark(out.as_ref()) {
-        write_id(w, out);
-    }
-    value::write_optional(w, out_for.as_ref())?;
-    w.flag(*refresh);
-    Ok(())
-}
-
-/// A read's place in v8: all v7 fields followed by `retry_attempts` (`u8`),
-/// `retry_at` (optional `Moment`), and `retry_for` (optional `Value`).
-fn write_read_v8(w: &mut Writer, read: &ReadRecord) -> Result<(), WireError> {
+/// A read's place: its answer and what it answers, its failure and what it
+/// failed for, its ask out and what that was made with, whether a refresh is
+/// owed, and its retry state (`retry_attempts`, `retry_at`, `retry_for`).
+fn write_read(w: &mut Writer, read: &ReadRecord) -> Result<(), WireError> {
     let ReadRecord {
         value,
         answers,
@@ -423,29 +382,7 @@ fn write_read_v8(w: &mut Writer, read: &ReadRecord) -> Result<(), WireError> {
     Ok(())
 }
 
-fn read_read_v7(r: &mut Reader<'_>) -> Result<ReadRecord, WireError> {
-    let value = value::read_optional(r)?;
-    let answers = value::read_optional(r)?;
-    let failure = r.optional(read_failure)?;
-    let failed_for = value::read_optional(r)?;
-    let out = r.optional(read_id)?;
-    let out_for = value::read_optional(r)?;
-    let refresh = r.flag()?;
-    Ok(ReadRecord {
-        value,
-        answers,
-        failure,
-        failed_for,
-        out,
-        out_for,
-        refresh,
-        retry_attempts: 0,
-        retry_at: None,
-        retry_for: None,
-    })
-}
-
-fn read_read_v8(r: &mut Reader<'_>) -> Result<ReadRecord, WireError> {
+fn read_read(r: &mut Reader<'_>) -> Result<ReadRecord, WireError> {
     let value = value::read_optional(r)?;
     let answers = value::read_optional(r)?;
     let failure = r.optional(read_failure)?;
@@ -565,8 +502,7 @@ mod tests {
         };
         assert_eq!(bytes(|w| write_held_exposure(w, &held_exposure)), HELD_EXPOSURE_BYTES);
         assert_eq!(bytes(|w| write_mutation(w, &MutationRecord::default())), MUTATION_BYTES);
-        assert_eq!(bytes(|w| write_read_v7(w, &ReadRecord::default())), READ_BYTES_V7);
-        assert_eq!(bytes(|w| write_read_v8(w, &ReadRecord::default())), READ_BYTES_V8);
+        assert_eq!(bytes(|w| write_read(w, &ReadRecord::default())), READ_BYTES);
         assert_eq!(bytes(|w| write_task(w, &TaskRecord::default())), TASK_BYTES);
         assert_eq!(
             bytes(|w| {
