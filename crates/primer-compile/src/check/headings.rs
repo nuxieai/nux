@@ -1020,7 +1020,7 @@ impl<'a> Checker<'a> {
     /// The properties `animation` keys, in the order its frames write
     /// them, and `visibility` last where its heading has a range, which
     /// keys it outside the range.
-    fn keyed_by(&self, animation: &Animation) -> Vec<String> {
+    pub(super) fn keyed_by(&self, animation: &Animation) -> Vec<String> {
         if let Some(h) = animation.heading {
             debug_assert!(
                 !self.is_heading_deferred(animation.keyframes, h),
@@ -1046,7 +1046,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The name of the block `animation` plays.
-    fn block_name(&self, animation: &Animation) -> String {
+    pub(super) fn block_name(&self, animation: &Animation) -> String {
         self.keyframes.get(animation.keyframes).and_then(|info| info.checked.as_ref()).map_or(String::new(), |block| block.name.text.clone())
     }
 

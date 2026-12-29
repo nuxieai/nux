@@ -2034,6 +2034,44 @@ fn instance_overrides_refuse_invalid_targets_properties_animations_and_dynamic_c
         assert_eq!(refusals.len(), 1, "expected 1 symbol.size refusal, got: {refusals:#?}");
         assert_eq!(refusals[0].id, "symbol.size");
     }
+
+    // 12. Round 2 regressions:
+    // (a) Separate instances (`Item id="left"` and `Item id="right"`) do NOT collide with `override.twice`
+    clean(&[(
+        "main.pr",
+        &shell("component Item\n  view\n    text \"Hi\" id=\"title\"\ncomponent Pair\n  view\n    row\n      Item id=\"left\"\n      Item id=\"right\"\ncomponent Home\n  view\n    Pair\n      override \"left.title\"\n        text \"Left\"\n      override \"right.title\"\n        text \"Right\""),
+    )]);
+    // (b) Press alias through component-use root (`Wrap` root `Card id="inner"`, `Mid` overrides `"inner"` press, `Home` adds inline root press)
+    refused_nth(
+        &shell("component Card\n  view\n    box\n      text \"Hi\"\ncomponent Wrap\n  view\n    Card id=\"inner\"\ncomponent Mid\n  state a = 0\n  action mid_hit\n    a = a + 1\n  view\n    Wrap\n      override \"inner\"\n        press=mid_hit\ncomponent Home\n  state b = 0\n  action outer_hit\n    b = b + 1\n  view\n    Mid press=outer_hit"),
+        "override.property_invalid",
+        "outer_hit",
+        1,
+    );
+    // (c) Wrapper whose root is a slotted `Card` holding an `input` refuses `Wrap press=hit` with `input.in_button`
+    refused_nth(
+        &shell("component Card\n  slot\n  view\n    box\n      children\ncomponent Wrap\n  state v = \"\"\n  action set_v(s: string)\n    v = s\n  view\n    Card\n      input value=v change=set_v label=\"Name\"\ncomponent Home\n  state n = 0\n  action hit\n    n = n + 1\n  view\n    Wrap press=hit"),
+        "input.in_button",
+        "hit",
+        1,
+    );
+    // (d) Folded-away `has_slot(extra)` branch holding an `input` is excluded when `extra` is unfilled
+    clean(&[(
+        "main.pr",
+        &shell("component Card\n  slot extra\n  state v = \"\"\n  action set_v(s: string)\n    v = s\n  view\n    box\n      if has_slot(extra)\n        input value=v change=set_v label=\"Extra\"\n      else\n        text \"Plain\"\ncomponent Home\n  state n = 0\n  action hit\n    n = n + 1\n  view\n    Card press=hit"),
+    )]);
+    // (e) Setting `border-top-style="none"` when `border-top-width` is animated refuses with `override.animated`;
+    //     setting unrelated `border-left-style="none"` is allowed.
+    refused_nth(
+        &shell("keyframes pulse\n  from\n    border-top-width=1\n  to\n    border-top-width=4\ncomponent Card\n  view\n    box id=\"badge\" border-top-width=2 border-top-style=\"solid\" border-top-color=#111111 animation=\"pulse 1s infinite\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        border-top-style=\"none\""),
+        "override.animated",
+        "border-top-style",
+        1,
+    );
+    clean(&[(
+        "main.pr",
+        &shell("keyframes pulse\n  from\n    border-top-width=1\n  to\n    border-top-width=4\ncomponent Card\n  view\n    box id=\"badge\" border-top-width=2 border-top-style=\"solid\" border-top-color=#111111 animation=\"pulse 1s infinite\"\n      text \"Pro\"\ncomponent Home\n  view\n    Card\n      override \"badge\"\n        border-left-style=\"none\""),
+    )]);
 }
 
 

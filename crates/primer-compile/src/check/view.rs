@@ -2867,7 +2867,7 @@ impl<'a> Checker<'a> {
         class_at: Option<Span>,
         run: Option<Vec<AttributeDecl>>,
         attributes: &mut Vec<AttributeDecl>,
-    ) {
+    ) -> Vec<String> {
         if let Some(bad) = self.meter.each(&*attributes).find(|attribute| !words::RUN_TAKES.contains(&attribute.name.text.as_str())) {
             let at = class_at.unwrap_or(element.tag.span);
             let message = format!(
@@ -2879,6 +2879,7 @@ impl<'a> Checker<'a> {
             self.refuse(file, at, ids::RUN_PROPERTY, message, ids::RUN_PROPERTY.remedy());
         }
         attributes.retain(|attribute| words::RUN_TAKES.contains(&attribute.name.text.as_str()));
+        let mut run_inherited = Vec::new();
         if let Some(inherited) = &run {
             for parent_attr in self.meter.each(inherited) {
                 if let Some(own) = self.meter.each(attributes.iter_mut()).find(|attribute| attribute.name.text == parent_attr.name.text) {
@@ -2886,10 +2887,13 @@ impl<'a> Checker<'a> {
                     own.value = filled;
                     own.lines.value = line;
                 } else {
+                    self.meter.charge(parent_attr.name.text.len());
+                    run_inherited.push(parent_attr.name.text.clone());
                     attributes.push(parent_attr.clone());
                 }
             }
         }
+        run_inherited
     }
 
     /// Moves a paragraph's inherited text looks (`font-size`, `line-height`,
@@ -4341,6 +4345,7 @@ impl<'a> Checker<'a> {
         }
         let hint = input.then(|| given.contains_key(words::PLACEHOLDER));
         let mut attributes = self.placed(class.as_ref(), attributes, disabled.is_some(), condition.as_ref(), hint, pressable);
+        let raw_border_widths = super::look::raw_border_widths_before_fold(self.meter, disabled.as_ref(), &attributes);
         self.borders_resolved(disabled.as_ref(), &mut attributes);
         self.one_transition(file, class_at.unwrap_or(element.tag.span), &mut attributes);
         // A gradient is drawn as it is written: one a choice or a
@@ -4348,9 +4353,11 @@ impl<'a> Checker<'a> {
         // unmetered: `zip` joins two options, not lists
         self.gradient_held(file, class_at, disabled.as_ref().zip(disabled_at.map(|attribute| attribute.span)), &attributes);
         self.shadow_inset_consistent(file, disabled.as_ref(), &attributes);
-        if is_run {
-            self.apply_run_looks(file, element, class_at, run, &mut attributes);
-        }
+        let run_inherited = if is_run {
+            self.apply_run_looks(file, element, class_at, run, &mut attributes)
+        } else {
+            Vec::new()
+        };
         if let Some(choice) = class.as_ref().filter(|_| input) {
             self.hint_chosen(file, choice, own_color.as_ref(), disabled.as_ref(), class_at, &mut attributes);
         }
@@ -5226,6 +5233,8 @@ impl<'a> Checker<'a> {
             part: None,
             face,
             face_from,
+            raw_border_widths,
+            run_inherited,
             animation,
             enter_animation,
             exit_animation,
@@ -9409,9 +9418,6 @@ impl<'a> Checker<'a> {
                     attributes: self.apart(inline_root_attrs),
                     press: inline_root_press,
                     content: None,
-                    face: None,
-                    face_from: Vec::new(),
-                    run_faces: Vec::new(),
                     symbol_box: None,
                 });
             }

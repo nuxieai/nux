@@ -94,14 +94,6 @@ pub struct UseOverride {
     pub press: Option<Press>,
     /// Optional static `text`, `image`, or `symbol` content override.
     pub content: Option<OverrideContent>,
-    /// Recomputed `FaceDecl` when `font`, `font-family`, `font-style`, or `font-weight`
-    /// is overridden on a text-showing target element.
-    pub face: Option<FaceDecl>,
-    /// Overridden `font-family` / `font-style` attributes preserved for map/editor inspection.
-    pub face_from: Vec<AttributeDecl>,
-    /// Recomputed `(run_span, FaceDecl, caller_owns_slant)` entries for child text runs
-    /// when a paragraph's inherited typography is overridden.
-    pub run_faces: Vec<(Span, FaceDecl, bool)>,
     /// Recomputed `(size, least, written)` symbol box geometry when an override
     /// replaces a `symbol` or changes its width/height/padding/border dimensions.
     pub symbol_box: Option<((f64, f64), (Option<f64>, Option<f64>), (bool, bool))>,
@@ -361,6 +353,15 @@ pub struct ElementDecl {
     /// given on the element or by its style: they are not among its
     /// attributes. The editor's map reads where each is written.
     pub face_from: Vec<AttributeDecl>,
+    /// Pre-fold `border-*-width` attributes preserved when `borders_resolved`
+    /// folded a side under `border-*-style="none"`, so instance overrides that
+    /// switch `border-*-style` back to `"solid"` recover the authored widths.
+    pub raw_border_widths: Vec<AttributeDecl>,
+    /// On a text run (`run == true`), the names of paragraph-inherited text
+    /// look properties copied by `apply_run_looks` (not owned by the run's own
+    /// attributes or `class=`). Used so paragraph instance overrides preserve
+    /// run-local `class=` styles.
+    pub run_inherited: Vec<String>,
     /// `animation=…`: the one animation it plays from when it is shown.
     pub animation: Option<Animation>,
     /// `-primer-enter-animation=…`: one-shot animation played automatically on mount.

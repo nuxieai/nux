@@ -120,15 +120,15 @@ pub(super) enum Within {
 /// whether it draws italic text, and its row of the folder.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Face<'a> {
-    weights: (f64, f64),
-    italic: bool,
-    path: &'a str,
+    pub(super) weights: (f64, f64),
+    pub(super) italic: bool,
+    pub(super) path: &'a str,
     /// Where its path is written, in the file that declares the font.
     at: Span,
     bytes: u64,
     /// Whether it was refused as too large where a text first drew in it,
     /// so it is not refused again.
-    too_large: bool,
+    pub(super) too_large: bool,
 }
 
 impl Weighed for Face<'_> {
@@ -796,133 +796,47 @@ impl<'a> Checker<'a> {
         self.font_face(file, family_at, is_run, (family, disabled), style, slants, weights).unwrap_or(FaceDecl::UPRIGHT)
     }
 
-    /// Recomputes `FaceDecl` and expands `font` text-style shorthand for an
-    /// instance override targeting a text-showing element (`check/overrides.rs`).
-    /// Returns `(recomputed_face, override_face_from, run_faces)` when any font
-    /// attribute (`font`, `font-family`, `font-style`, `font-weight`) was overridden.
-    pub(super) fn override_face_and_text_style(
-        &mut self,
-        file: usize,
-        target: &OverrideFontTarget,
-        ov_attrs: &mut Vec<AttributeDecl>,
-    ) -> (Option<FaceDecl>, Vec<AttributeDecl>, Vec<(Span, FaceDecl, bool)>) {
-        // Expand `font="..."` shorthand into `font-size` and `font-weight`
-        // wherever the override did not already write them explicitly.
-        if let Some(font) = self.taken(ov_attrs, words::FONT) {
-            let parts: [(&str, fn(TextStyle) -> Calc); 2] = [
-                (words::FONT_SIZE, Calc::StyleSize),
-                (words::FONT_WEIGHT, Calc::StyleWeight),
-            ];
-            for (name, part) in parts { // unmetered: two
-                let already = self.meter.each(ov_attrs.iter()).any(|a| a.name.text == name);
-                if !already {
-                    let value = self.styled(&font.value, part);
-                    ov_attrs.push(AttributeDecl {
-                        span: font.span,
-                        name: syn::Name { text: name.to_owned(), span: font.name.span },
-                        value,
-                        from: font.from,
-                        disabled: None,
-                        lines: font.lines,
-                    });
-                }
+    /// Expands `font="..."` shorthand on an instance override's attributes into
+    /// `font-size` and `font-weight` wherever the override did not already give them.
+    pub(super) fn expand_font_shorthand(&self, ov_attrs: &mut Vec<AttributeDecl>) {
+        let Some(font) = self.taken(ov_attrs, words::FONT) else { return };
+        let parts: [(&str, fn(TextStyle) -> Calc); 2] = [
+            (words::FONT_SIZE, Calc::StyleSize),
+            (words::FONT_WEIGHT, Calc::StyleWeight),
+        ];
+        for (name, part) in parts { // unmetered: two
+            let already = self.meter.each(ov_attrs.iter()).any(|a| a.name.text == name);
+            if !already {
+                let value = self.styled(&font.value, part);
+                ov_attrs.push(AttributeDecl {
+                    span: font.span,
+                    name: syn::Name { text: name.to_owned(), span: font.name.span },
+                    value,
+                    from: font.from,
+                    disabled: None,
+                    lines: font.lines,
+                });
             }
         }
-        let ov_family = self.taken(ov_attrs, words::FONT_FAMILY);
-        let ov_style = self.taken(ov_attrs, words::FONT_STYLE);
-        let ov_weight = self.meter.each(ov_attrs.iter()).find(|a| a.name.text == words::FONT_WEIGHT).cloned();
-        if ov_family.is_none() && ov_style.is_none() && ov_weight.is_none() {
-            return (None, Vec::new(), Vec::new());
-        }
-        let mut face_from = Vec::new();
-        if let Some(f) = &ov_family {
-            face_from.push(f.clone());
-        }
-        if let Some(s) = &ov_style {
-            face_from.push(s.clone());
-        }
-        if target.paragraph {
-            if let Some(fam) = &ov_family
-                && self.written_family(&fam.value).is_none()
-            {
-                let message = format!("`{}` here is not a font's name written out", words::FONT_FAMILY);
-                self.refuse(file, fam.name.span, ids::FONT_RUNS, message, ids::FONT_RUNS.remedy());
-                return (None, face_from, Vec::new());
-            }
-            let mut run_faces = Vec::new();
-            for run in self.meter.each(&target.runs) {
-                let affects = (ov_family.is_some() && !run.owns_family)
-                    || (ov_style.is_some() && !run.owns_style)
-                    || (ov_weight.is_some() && !run.owns_weight);
-                if !affects {
-                    continue;
-                }
-                let caller_owns_slant = ov_style.is_some() && !run.owns_style;
-                let family = if run.owns_family {
-                    run.family.clone()
-                } else {
-                    ov_family.clone().or_else(|| run.family.clone())
-                };
-                let style = if run.owns_style {
-                    run.style.clone()
-                } else {
-                    ov_style.clone().or_else(|| run.style.clone())
-                };
-                let weight = if run.owns_weight {
-                    run.weight.clone()
-                } else {
-                    ov_weight.clone().or_else(|| run.weight.clone())
-                };
-                let disabled = run.disabled.as_ref();
-                let slants = match style.as_ref().map(|s| s.held(disabled)) {
-                    None => (true, false),
-                    Some((value, part)) => {
-                        let (u, i) = self.slants(value);
-                        let (pu, pi) = part.map_or((false, false), |(_, p)| self.slants(p));
-                        (u || pu, i || pi)
-                    }
-                };
-                let weights = match weight.as_ref().map(|w| w.held(disabled)) {
-                    None => Some(vec![primer_plan::property::words::NORMAL_WEIGHT]),
-                    Some((value, part)) => {
-                        let mut weights = Vec::new();
-                        let known = self.weights(value, &mut weights) && part.is_none_or(|(_, p)| self.weights(p, &mut weights));
-                        known.then_some(weights)
-                    }
-                };
-                let family_at = family.as_ref().map_or(run.span, |f| f.name.span);
-                let face = self
-                    .font_face(file, family_at, true, (family, disabled), style, slants, weights)
-                    .unwrap_or(FaceDecl::UPRIGHT);
-                run_faces.push((run.span, face, caller_owns_slant));
-            }
-            return (None, face_from, run_faces);
-        }
-        let family = ov_family.or_else(|| target.family.clone());
-        let style = ov_style.or_else(|| target.style.clone());
-        let weight = ov_weight.or_else(|| target.weight.clone());
-        let disabled = target.disabled.as_ref();
-        let slants = match style.as_ref().map(|s| s.held(disabled)) {
-            None => (true, false),
-            Some((value, part)) => {
-                let (u, i) = self.slants(value);
-                let (pu, pi) = part.map_or((false, false), |(_, p)| self.slants(p));
-                (u || pu, i || pi)
-            }
+    }
+
+    /// Validates that every font face reachable by an override's combined
+    /// `(family, slants, weights)` fits within the asset size limits without
+    /// duplicating any `AttributeDecl` or `Expr` per run.
+    pub(super) fn check_override_font_fits(&mut self, family: Option<&str>, slants: (bool, bool), weights: Option<&[f64]>) {
+        let Some(name) = family else { return };
+        let Some(&font) = self.font_names.get(name) else { return };
+        let faces = self.fonts.get(font).map(|info| info.faces.clone()).unwrap_or_default();
+        let reached = match faces.as_slice() {
+            [] => return,
+            [_] => vec![0],
+            _ => self.faces_reached(&faces, slants, weights),
         };
-        let weights = match weight.as_ref().map(|w| w.held(disabled)) {
-            None => Some(vec![primer_plan::property::words::NORMAL_WEIGHT]),
-            Some((value, part)) => {
-                let mut weights = Vec::new();
-                let known = self.weights(value, &mut weights) && part.is_none_or(|(_, p)| self.weights(p, &mut weights));
-                known.then_some(weights)
+        for at in self.meter.each(reached) {
+            if !self.face_fits(font, at) {
+                return;
             }
-        };
-        let family_at = family.as_ref().map_or(target.span, |f| f.name.span);
-        let face = self
-            .font_face(file, family_at, target.run, (family, disabled), style, slants, weights)
-            .unwrap_or(FaceDecl::UPRIGHT);
-        (Some(face), face_from, Vec::new())
+        }
     }
 
     /// [`Checker::face`] once `font-family` and `font-style` have left the
@@ -1192,16 +1106,7 @@ impl<'a> Checker<'a> {
     /// A choice is as deep as `class=` is written, which the reader
     /// bounds.
     pub(super) fn written_family(&self, shown: &Shown) -> Option<Option<String>> {
-        self.meter.charge(1);
-        match shown {
-            Shown::Fixed(Expr { kind: ExprKind::Text(name), .. }) => Some(Some(name.clone())),
-            Shown::Unset => Some(None),
-            Shown::Chosen { then, otherwise, .. } => {
-                let then = self.written_family(then)?;
-                (self.written_family(otherwise)? == then).then_some(then)
-            }
-            _ => None,
-        }
+        written_family_with(self.meter, shown)
     }
 
     /// Whether a `font-style`'s value may draw upright and whether italic:
@@ -1209,17 +1114,8 @@ impl<'a> Checker<'a> {
     /// each slant a side gives; either where it is worked out as the view
     /// runs. A choice is as deep as `class=` is written, which the reader
     /// bounds.
-    fn slants(&self, shown: &Shown) -> (bool, bool) {
-        self.meter.charge(1);
-        match shown {
-            Shown::Keyword(word) | Shown::Fixed(Expr { kind: ExprKind::Text(word), .. }) => (word.as_str() != primer_plan::property::words::ITALIC, word.as_str() == primer_plan::property::words::ITALIC),
-            Shown::Unset => (true, false),
-            Shown::Chosen { then, otherwise, .. } => {
-                let (then, otherwise) = (self.slants(then), self.slants(otherwise));
-                (then.0 || otherwise.0, then.1 || otherwise.1)
-            }
-            _ => (true, true),
-        }
+    pub(super) fn slants(&self, shown: &Shown) -> (bool, bool) {
+        slants_with(self.meter, shown)
     }
 
     /// Each weight a `font-weight`'s value may take, put in `weights`: the
@@ -1229,24 +1125,8 @@ impl<'a> Checker<'a> {
     /// default setting ([`TextStyle::default_weight`]). `false` where it is
     /// worked out as the view runs. A choice is as deep as `class=` is
     /// written, which the reader bounds.
-    fn weights(&self, shown: &Shown, weights: &mut Vec<f64>) -> bool {
-        self.meter.charge(1);
-        let weight = match shown {
-            Shown::Fixed(Expr { kind: ExprKind::Number(weight), .. }) => *weight,
-            Shown::Keyword(word) => match self.meter.each(primer_plan::property::words::WEIGHT_WORDS).find(|(known, _)| *known == word.as_str()) {
-                Some((_, weight)) => *weight,
-                None => return false,
-            },
-            Shown::Unset => primer_plan::property::words::NORMAL_WEIGHT,
-            Shown::Length(tree) => match &**tree {
-                Calc::StyleWeight(style) => style.default_weight(),
-                _ => return false,
-            },
-            Shown::Chosen { then, otherwise, .. } => return self.weights(then, weights) && self.weights(otherwise, weights),
-            _ => return false,
-        };
-        weights.push(weight);
-        true
+    pub(super) fn weights(&self, shown: &Shown, weights: &mut Vec<f64>) -> bool {
+        weights_with(self.meter, shown, weights)
     }
 
     /// Whether the face `face` of the font `font` is within what the phone
@@ -3570,27 +3450,176 @@ impl<'a> Checker<'a> {
     }
 }
 
-/// Flat font-target metadata extracted without cloning an `ElementDecl`'s subtree.
-pub(super) struct OverrideFontTarget {
-    pub(super) span: Span,
-    pub(super) run: bool,
-    pub(super) paragraph: bool,
-    pub(super) disabled: Option<Shown>,
-    pub(super) family: Option<AttributeDecl>,
-    pub(super) style: Option<AttributeDecl>,
-    pub(super) weight: Option<AttributeDecl>,
-    pub(super) runs: Vec<OverrideRunFontTarget>,
+fn written_family_with(meter: &super::meter::Meter, shown: &Shown) -> Option<Option<String>> {
+    meter.charge(1);
+    match shown {
+        Shown::Fixed(Expr { kind: ExprKind::Text(name), .. }) => Some(Some(name.clone())),
+        Shown::Unset => Some(None),
+        Shown::Chosen { then, otherwise, .. } => {
+            let then = written_family_with(meter, then)?;
+            (written_family_with(meter, otherwise)? == then).then_some(then)
+        }
+        _ => None,
+    }
 }
 
-pub(super) struct OverrideRunFontTarget {
-    pub(super) span: Span,
-    pub(super) disabled: Option<Shown>,
-    pub(super) owns_family: bool,
-    pub(super) owns_style: bool,
-    pub(super) owns_weight: bool,
-    pub(super) family: Option<AttributeDecl>,
-    pub(super) style: Option<AttributeDecl>,
-    pub(super) weight: Option<AttributeDecl>,
+fn slants_with(meter: &super::meter::Meter, shown: &Shown) -> (bool, bool) {
+    meter.charge(1);
+    match shown {
+        Shown::Keyword(word) | Shown::Fixed(Expr { kind: ExprKind::Text(word), .. }) => {
+            (word.as_str() != primer_plan::property::words::ITALIC, word.as_str() == primer_plan::property::words::ITALIC)
+        }
+        Shown::Unset => (true, false),
+        Shown::Chosen { then, otherwise, .. } => {
+            let (then, otherwise) = (slants_with(meter, then), slants_with(meter, otherwise));
+            (then.0 || otherwise.0, then.1 || otherwise.1)
+        }
+        _ => (true, true),
+    }
+}
+
+fn weights_with(meter: &super::meter::Meter, shown: &Shown, weights: &mut Vec<f64>) -> bool {
+    meter.charge(1);
+    let weight = match shown {
+        Shown::Fixed(Expr { kind: ExprKind::Number(weight), .. }) => *weight,
+        Shown::Keyword(word) => match meter.each(primer_plan::property::words::WEIGHT_WORDS).find(|(known, _)| *known == word.as_str()) {
+            Some((_, weight)) => *weight,
+            None => return false,
+        },
+        Shown::Unset => primer_plan::property::words::NORMAL_WEIGHT,
+        Shown::Length(tree) => match &**tree {
+            Calc::StyleWeight(style) => style.default_weight(),
+            _ => return false,
+        },
+        Shown::Chosen { then, otherwise, .. } => return weights_with(meter, then, weights) && weights_with(meter, otherwise, weights),
+        _ => return false,
+    };
+    weights.push(weight);
+    true
+}
+
+/// Computes the final [`FaceDecl`] of a text-showing element from its combined
+/// `face_from` (`font-family`, `font-style`), `attributes` (`font-weight`),
+/// `disabled`, and program `fonts`. Used by `emit/slots.rs` after applying all
+/// instance overrides (including paragraph + run and wrapper chains).
+pub(crate) fn select_face(
+    meter: &super::meter::Meter,
+    fonts: &[(String, Vec<FaceFile>)],
+    disabled: Option<&Shown>,
+    face_from: &[AttributeDecl],
+    attributes: &[AttributeDecl],
+) -> FaceDecl {
+    let family = meter.each(face_from).find(|a| a.name.text == words::FONT_FAMILY);
+    let style = meter.each(face_from).find(|a| a.name.text == words::FONT_STYLE);
+    let weight = meter.each(attributes).find(|a| a.name.text == words::FONT_WEIGHT);
+    let slants = match style.map(|s| s.held(disabled)) {
+        None => (true, false),
+        Some((value, part)) => {
+            let (u, i) = slants_with(meter, value);
+            let (pu, pi) = part.map_or((false, false), |(_, p)| slants_with(meter, p));
+            (u || pu, i || pi)
+        }
+    };
+    let weights = match weight.map(|w| w.held(disabled)) {
+        None => Some(vec![primer_plan::property::words::NORMAL_WEIGHT]),
+        Some((value, part)) => {
+            let mut weights = Vec::new();
+            let known = weights_with(meter, value, &mut weights)
+                && part.is_none_or(|(_, p)| weights_with(meter, p, &mut weights));
+            known.then_some(weights)
+        }
+    };
+    let name = match family {
+        None => None,
+        Some(fam) => {
+            let (value, part) = fam.held(disabled);
+            let name = written_family_with(meter, value);
+            let fixed = match (&name, part) {
+                (Some(_), Some((_, part))) => written_family_with(meter, part) == name,
+                (named, None) => named.is_some(),
+                (None, Some(_)) => false,
+            };
+            match name.filter(|_| fixed) {
+                Some(name) => name,
+                None => return FaceDecl::UPRIGHT,
+            }
+        }
+    };
+    let Some(name) = name else {
+        return match slants {
+            (true, true) => {
+                let face = |italic| FaceFile { weights: words::WEIGHTS, italic, path: None };
+                FaceDecl::Running { files: vec![face(false), face(true)], slant: style.cloned() }
+            }
+            (_, italic) => FaceDecl::Platform { italic },
+        };
+    };
+    let Some((_, faces)) = meter.each(fonts).find(|(n, _)| n == &name) else {
+        return FaceDecl::UPRIGHT;
+    };
+    let reached = match faces.as_slice() {
+        [] => return FaceDecl::UPRIGHT,
+        [_] => vec![0],
+        _ => {
+            let mut out = Vec::new();
+            for italic in [false, true].into_iter().filter(|&italic| if italic { slants.1 } else { slants.0 }) { // unmetered: two
+                match weights.as_deref() {
+                    Some(ws) => {
+                        for &w in meter.each(ws) {
+                            meter.charge(faces.len());
+                            out.extend(nearest(faces, w, italic));
+                        }
+                    }
+                    None => {
+                        if let Some((start, drawn)) = drawn_slant(faces, italic) {
+                            meter.charge(drawn.len());
+                            out.extend(start..start.saturating_add(drawn.len()));
+                        }
+                    }
+                }
+            }
+            // unmetered: the faces of one font, charged as each was reached
+            out.sort_unstable();
+            out.dedup();
+            out
+        }
+    };
+    let mut files = Vec::new();
+    for at in meter.each(reached) {
+        if let Some(face) = faces.get(at) {
+            meter.charge(face.path.as_ref().map_or(1, String::len));
+            files.push(face.clone());
+        }
+    }
+    match files.len() {
+        0 => FaceDecl::UPRIGHT,
+        1 => files.pop().and_then(|one| one.path).map_or(FaceDecl::UPRIGHT, FaceDecl::File),
+        _ => FaceDecl::Running { files, slant: style.cloned() },
+    }
+}
+
+/// Captures pre-fold `border-*-width` attributes for any side whose
+/// `border-*-style` is or may be `"none"`, so instance overrides that switch
+/// `border-*-style` back to `"solid"` recover the authored widths.
+pub(crate) fn raw_border_widths_before_fold(
+    meter: &super::meter::Meter,
+    disabled: Option<&Shown>,
+    attributes: &[AttributeDecl],
+) -> Vec<AttributeDecl> {
+    let mut raw = Vec::new();
+    for (width_name, style_name) in words::BORDER_WIDTH_SIDES.into_iter().zip(words::BORDER_STYLE_SIDES) { // unmetered: four sides
+        let Some(style) = meter.each(attributes).find(|a| a.name.text == style_name) else { continue };
+        let folds_value = style_may_be_none_with(meter, &style.value);
+        let folds_disabled = disabled.is_some()
+            && style.disabled.as_ref().map_or(folds_value, |part| style_may_be_none_with(meter, part));
+        if !folds_value && !folds_disabled {
+            continue;
+        }
+        if let Some(width) = meter.each(attributes).find(|a| a.name.text == width_name) {
+            raw.push(width.clone());
+        }
+    }
+    raw
 }
 
 /// Whether `shown` leaves the property unset on either side of a choice.

@@ -10038,5 +10038,190 @@ component Home
         r1_t.components.iter().filter_map(|c| r1_t.string(c.name)).any(|n| n.starts_with("IconCard$spec_")),
         "expected specialized IconCard"
     );
+
+    // Round 2 regressions:
+    // (1) Combined typography (`Para font-style="italic"` + `override "label" { font-weight=700 }` AND
+    //     wrapper italic + caller bold) keeps italic across every run (never emits upright PlatformFont).
+    let r2_combo_src = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Para
+  view
+    text font-size=16
+      text "Lead "
+      text "Label" id="label"
+
+component BaseText
+  view
+    text "Wrapped" id="t"
+
+component ItalicWrap
+  view
+    BaseText font-style="italic"
+
+component Home
+  view
+    column
+      Para font-style="italic"
+        override "label"
+          font-weight=700
+      ItalicWrap font-weight=700
+"##;
+    let r2_combo_files = [("main.pr", r2_combo_src)];
+    let (r2_combo_plan, _, _) = primer_compile::compile_with_scene_in(&r2_combo_files, &[], &[], "main", &HEADER)
+        .unwrap_or_else(|e| panic!("R2 combined typography failed:\n{}", e.text(&r2_combo_files)));
+    let ct = r2_combo_plan.tables();
+    let component_font_assets = |tables: &primer_plan::Tables, prefix: &str| -> Vec<String> {
+        let cid = tables
+            .components
+            .iter()
+            .enumerate()
+            .find_map(|(i, c)| tables.string(c.name).is_some_and(|n| n.starts_with(prefix)).then_some(ComponentId(i as u32)))
+            .unwrap_or_else(|| panic!("missing specialized component {prefix}"));
+        tables
+            .elements
+            .iter()
+            .filter(|e| e.component == cid)
+            .flat_map(|e| tables.element_objects.get(e.objects.start as usize..(e.objects.start + e.objects.len) as usize).unwrap_or(&[]))
+            .flat_map(|o| tables.constants.get(o.constants.start as usize..(o.constants.start + o.constants.len) as usize).unwrap_or(&[]))
+            .filter_map(|c| match c.value {
+                primer_plan::EngineValue::Asset(s) => tables.string(s).map(str::to_owned),
+                _ => None,
+            })
+            .collect()
+    };
+    let para_fonts = component_font_assets(ct, "Para$spec_");
+    assert_eq!(para_fonts, vec!["System Italic", "System Italic"], "expected both Para$spec_ runs italic, got: {para_fonts:?}");
+    let wrapped_fonts = component_font_assets(ct, "BaseText$spec_");
+    assert_eq!(wrapped_fonts, vec!["System Italic"], "expected BaseText$spec_ italic after wrapper+caller combo, got: {wrapped_fonts:?}");
+
+    // (2) Run-local `class=Strong` survives paragraph `font-style="normal" font-weight=400` override.
+    let r2_class_src = r##"routes nav
+  home "/"
+
+event client started()
+
+style Strong
+  font-style="italic"
+  font-weight=700
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Para
+  view
+    text font-size=16
+      text "Plain "
+      text "BoldItalic" class=Strong
+
+component Home
+  view
+    Para font-style="normal" font-weight=400
+"##;
+    let r2_class_files = [("main.pr", r2_class_src)];
+    let (r2_class_plan, _, _) = primer_compile::compile_with_scene_in(&r2_class_files, &[], &[], "main", &HEADER)
+        .unwrap_or_else(|e| panic!("R2 class run failed:\n{}", e.text(&r2_class_files)));
+    let class_fonts = component_font_assets(r2_class_plan.tables(), "Para$spec_");
+    assert_eq!(class_fonts, vec!["System", "System Italic"], "expected Plain upright and Strong run italic preserved, got: {class_fonts:?}");
+
+    // (3) Forwarded wrapper symbol sizing (24 -> 48x48 wrapper -> padding=4 caller => 40x40),
+    //     symbol sizing after `border-style="none"` (48x48 w/ border 4 -> 48x48), and
+    //     border-width recovery (`border-width=4 border-style="none"` -> `border-style="solid"` => 4.0).
+    let r2_geom_src = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component BaseIcon
+  view
+    symbol "lucide:check" id="g"
+
+component BigIcon
+  view
+    BaseIcon
+      override "g"
+        width=48
+        height=48
+
+component BorderedIcon
+  view
+    symbol "lucide:check" id="g" width=48 height=48 border-width=4 border-style="solid" border-color=#111111
+
+component DisabledBorderBox
+  view
+    box id="b" border-width=4 border-style="none" border-color=#111111
+      text "Box"
+
+component Home
+  view
+    column
+      BigIcon padding=4
+      BorderedIcon
+        override "g"
+          border-style="none"
+      DisabledBorderBox
+        override "b"
+          border-style="solid"
+"##;
+    let r2_geom_files = [("main.pr", r2_geom_src)];
+    let r2_geom_checked = primer_compile::check_in(&r2_geom_files, &[], &drawings, "main")
+        .unwrap_or_else(|e| panic!("R2 geom check failed:\n{}", e.text(&r2_geom_files)));
+    let home_comp = r2_geom_checked.components.iter().find(|c| c.name.text == "Home").expect("Home");
+    let primer_compile::checked::ViewNode::Element(col) = &home_comp.view[0] else { panic!("expected column") };
+    let primer_compile::checked::ViewNode::Use(big_use) = &col.children[0] else { panic!("expected BigIcon use") };
+    let primer_compile::checked::ViewNode::Use(bordered_use) = &col.children[1] else { panic!("expected BorderedIcon use") };
+    assert_eq!(
+        big_use.overrides[0].symbol_box.map(|b| b.0),
+        Some((40.0, 40.0)),
+        "expected forwarded 48x48 + padding 4 => 40x40 symbol drawing"
+    );
+    assert_eq!(
+        bordered_use.overrides[0].symbol_box.map(|b| b.0),
+        Some((48.0, 48.0)),
+        "expected 48x48 symbol with border-style=\"none\" => 48x48 symbol drawing"
+    );
+    let r2_geom_plan = primer_compile::emit(&r2_geom_checked, &Header { app: "app", experience: "exp", version: 1 })
+        .unwrap_or_else(|e| panic!("R2 geom emit failed:\n{}", e.text(&r2_geom_files)));
+    let gt = r2_geom_plan.tables();
+    let box_cid = gt
+        .components
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| gt.string(c.name).is_some_and(|n| n.starts_with("DisabledBorderBox$spec_")).then_some(ComponentId(i as u32)))
+        .expect("DisabledBorderBox$spec_");
+    let has_width_4 = gt
+        .elements
+        .iter()
+        .filter(|e| e.component == box_cid)
+        .flat_map(|e| gt.element_objects.get(e.objects.start as usize..(e.objects.start + e.objects.len) as usize).unwrap_or(&[]))
+        .flat_map(|o| gt.constants.get(o.constants.start as usize..(o.constants.start + o.constants.len) as usize).unwrap_or(&[]))
+        .any(|c| matches!(c.value, primer_plan::EngineValue::Number(v) if (v - 4.0).abs() < 1e-3));
+    assert!(has_width_4, "expected recovered border-width 4.0 on DisabledBorderBox$spec_");
 }
 

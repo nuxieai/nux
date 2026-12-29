@@ -299,6 +299,9 @@ pub struct Checked {
     /// `Some("pkg:<name>")` / `Some("file:<idx>")` for private tokens scoped to
     /// an unexported package or local file.
     pub(crate) token_scopes: Vec<Option<String>>,
+    /// Declared fonts `(name, faces)` preserved so instance-override
+    /// specialization can recompute final `FaceDecl` from combined typography.
+    pub(crate) fonts: Vec<(String, Vec<FaceFile>)>,
     /// Compiler-backed symbol and reference index populated when
     /// [`crate::CheckOptions::collect_refs`] is `true` (`None` on ordinary compiles).
     pub symbols: Option<crate::refs::SymbolIndex>,
