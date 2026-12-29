@@ -3285,10 +3285,37 @@ impl<'a> StandaloneSession<'a> {
             if self.hidden(instance, &path, &line.under).is_some() {
                 continue;
             }
+            let line_path = if line.within.is_empty() {
+                path.clone()
+            } else {
+                let mut combined = Vec::with_capacity(path.len() + line.within.len());
+                combined.extend(path.iter().cloned());
+                for within in &line.within {
+                    combined.push(Step {
+                        region: within.region,
+                        key: match &within.key {
+                            WithinKey::Arm(arm) => Key::Arm(*arm),
+                            WithinKey::Row(key) => Key::Row(key.to_value()),
+                        },
+                    });
+                }
+                combined
+            };
+            let mut nested_hidden = false;
+            for (depth, side) in &line.nested_under {
+                let prefix_len = path.len().saturating_add(*depth).min(line_path.len());
+                if self.hidden(instance, &line_path[..prefix_len], core::slice::from_ref(side)).is_some() {
+                    nested_hidden = true;
+                    break;
+                }
+            }
+            if nested_hidden {
+                continue;
+            }
             let said = match &line.words {
                 primer_compile::Words::Written(written) => Some(written.clone()),
                 Words::Read { object, key } => {
-                    self.text_property_at(instance, &path, on.view, *object, key)
+                    self.text_property_at(instance, &line_path, line.view.unwrap_or(on.view), *object, key)
                 }
             };
             let Some(said) = said.filter(|said| !said.is_empty()) else {

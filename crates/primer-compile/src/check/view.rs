@@ -698,10 +698,11 @@ impl<'a> Checker<'a> {
     fn check_slot_uses(&mut self) {
         self.check_transferable_slot_forwards();
         let in_stack = self.stack_children_components();
+        let top_level_slots = self.top_level_children_components();
         let mut stack_fors: Vec<(usize, Span)> = Vec::new();
         let mut called_components: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         for info in self.meter.each(&self.components) {
-            self.scan_stack_for_uses(info.file, &info.view, false, &in_stack, &mut stack_fors, &mut called_components);
+            self.scan_stack_for_uses(info.file, &info.view, false, &in_stack, &top_level_slots, &mut stack_fors, &mut called_components);
         }
         let mut unnamed_uses: Vec<(usize, Span, String, Option<String>)> = Vec::new();
         let mut blamed_sites: HashSet<(usize, Span)> = HashSet::new();
@@ -1164,53 +1165,150 @@ impl<'a> Checker<'a> {
         false
     }
 
+    /// Per-component set of slots that sit at top-level of the component's view
+    /// without an intervening layout element (including transitively through
+    /// top-level forwarding `Use` chains like `Wrapper -> Card -> children lead`).
+    fn top_level_children_components(&self) -> Vec<std::collections::BTreeSet<Option<String>>> {
+        let count = self.components.len();
+        self.meter.charge(count);
+        let mut top: Vec<std::collections::BTreeSet<Option<String>>> = vec![std::collections::BTreeSet::new(); count]; // unmetered: charged above
+        let mut forwards: Vec<Vec<(Option<String>, usize, Option<String>)>> = vec![Vec::new(); count]; // unmetered: charged above
+        for (index, info) in self.meter.each(self.components.iter().enumerate()) {
+            let mut direct = std::collections::BTreeSet::new();
+            let mut edges = Vec::new();
+            self.collect_top_level_slot_edges(&info.view, &mut direct, &mut edges);
+            if let Some(slot) = top.get_mut(index) {
+                *slot = direct;
+            }
+            if let Some(slot) = forwards.get_mut(index) {
+                *slot = edges;
+            }
+        }
+        for _ in self.meter.each(0..count) {
+            let mut changed = false;
+            for (index, edges) in self.meter.each(forwards.iter().enumerate()) {
+                let mut to_add: Vec<Option<String>> = Vec::new();
+                for (outer_slot, target, target_slot) in self.meter.each(edges) {
+                    if top.get(*target).is_some_and(|set| set.contains(target_slot))
+                        && top.get(index).is_some_and(|set| !set.contains(outer_slot))
+                    {
+                        to_add.push(outer_slot.clone());
+                    }
+                }
+                if !to_add.is_empty()
+                    && let Some(slot) = top.get_mut(index)
+                {
+                    for s in self.meter.each(to_add) {
+                        if slot.insert(s) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        top
+    }
+
+    fn collect_top_level_slot_edges(
+        &self,
+        nodes: &[ViewNode],
+        direct: &mut std::collections::BTreeSet<Option<String>>,
+        forwards: &mut Vec<(Option<String>, usize, Option<String>)>,
+    ) {
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Children { slot, fallback, .. } => {
+                    direct.insert(slot.as_ref().map(|n| n.text.clone()));
+                    self.collect_top_level_slot_edges(fallback, direct, forwards);
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    self.collect_top_level_slot_edges(core::slice::from_ref(then.as_ref()), direct, forwards);
+                    if let Some(side) = otherwise {
+                        self.collect_top_level_slot_edges(core::slice::from_ref(side.as_ref()), direct, forwards);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        self.collect_top_level_slot_edges(core::slice::from_ref(&case.shows), direct, forwards);
+                    }
+                }
+                ViewNode::Use(used) => {
+                    let mut top_default = Vec::new();
+                    self.collect_top_level_children_slots(&used.children, &mut top_default);
+                    for outer_slot in self.meter.each(top_default) {
+                        forwards.push((outer_slot, used.component.0, None));
+                    }
+                    for sf in self.meter.each(&used.named_slots) {
+                        let mut top_named = Vec::new();
+                        self.collect_top_level_children_slots(&sf.nodes, &mut top_named);
+                        for outer_slot in self.meter.each(top_named) {
+                            forwards.push((outer_slot, used.component.0, Some(sf.name.text.clone())));
+                        }
+                    }
+                }
+                ViewNode::Element(_) | ViewNode::For(_) => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn scan_stack_for_uses(
         &self,
         file: usize,
         nodes: &[ViewNode],
         parent_is_stack: bool,
         in_stack: &[std::collections::BTreeSet<Option<String>>],
+        top_level_slots: &[std::collections::BTreeSet<Option<String>>],
         stack_fors: &mut Vec<(usize, Span)>,
         called: &mut std::collections::BTreeSet<usize>,
     ) {
         for node in self.meter.each(nodes) {
             match node {
                 ViewNode::Element(el) => {
-                    self.scan_stack_for_uses(file, &el.children, el.tag.text == words::STACK, in_stack, stack_fors, called);
+                    self.scan_stack_for_uses(file, &el.children, el.tag.text == words::STACK, in_stack, top_level_slots, stack_fors, called);
                 }
                 ViewNode::If { then, otherwise, .. } => {
-                    self.scan_stack_for_uses(file, core::slice::from_ref(then.as_ref()), parent_is_stack, in_stack, stack_fors, called);
+                    self.scan_stack_for_uses(file, core::slice::from_ref(then.as_ref()), parent_is_stack, in_stack, top_level_slots, stack_fors, called);
                     if let Some(side) = otherwise {
-                        self.scan_stack_for_uses(file, core::slice::from_ref(side.as_ref()), parent_is_stack, in_stack, stack_fors, called);
+                        self.scan_stack_for_uses(file, core::slice::from_ref(side.as_ref()), parent_is_stack, in_stack, top_level_slots, stack_fors, called);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases) {
-                        self.scan_stack_for_uses(file, core::slice::from_ref(&case.shows), parent_is_stack, in_stack, stack_fors, called);
+                        self.scan_stack_for_uses(file, core::slice::from_ref(&case.shows), parent_is_stack, in_stack, top_level_slots, stack_fors, called);
                     }
                 }
                 ViewNode::Use(used) => {
                     called.insert(used.component.0);
-                    self.check_stack_fors_on_use(file, used, parent_is_stack, in_stack, stack_fors);
-                    self.scan_stack_for_uses(file, &used.children, false, in_stack, stack_fors, called);
+                    self.check_stack_fors_on_use(file, used, parent_is_stack, in_stack, top_level_slots, stack_fors);
+                    let default_parent_stack = parent_is_stack
+                        && top_level_slots.get(used.component.0).is_some_and(|s| s.contains(&None));
+                    self.scan_stack_for_uses(file, &used.children, default_parent_stack, in_stack, top_level_slots, stack_fors, called);
                     for sf in self.meter.each(&used.named_slots) {
-                        self.scan_stack_for_uses(file, &sf.nodes, false, in_stack, stack_fors, called);
+                        let named_parent_stack = parent_is_stack
+                            && top_level_slots
+                                .get(used.component.0)
+                                .is_some_and(|s| s.contains(&Some(sf.name.text.clone())));
+                        self.scan_stack_for_uses(file, &sf.nodes, named_parent_stack, in_stack, top_level_slots, stack_fors, called);
                     }
                 }
                 ViewNode::For(row) => {
                     if row.inline {
-                        self.scan_stack_for_uses(file, &row.body, false, in_stack, stack_fors, called);
+                        self.scan_stack_for_uses(file, &row.body, false, in_stack, top_level_slots, stack_fors, called);
                     } else {
                         called.insert(row.row.component.0);
-                        self.check_stack_fors_on_use(file, &row.row, false, in_stack, stack_fors);
-                        self.scan_stack_for_uses(file, &row.row.children, false, in_stack, stack_fors, called);
+                        self.check_stack_fors_on_use(file, &row.row, false, in_stack, top_level_slots, stack_fors);
+                        self.scan_stack_for_uses(file, &row.row.children, false, in_stack, top_level_slots, stack_fors, called);
                         for sf in self.meter.each(&row.row.named_slots) {
-                            self.scan_stack_for_uses(file, &sf.nodes, false, in_stack, stack_fors, called);
+                            self.scan_stack_for_uses(file, &sf.nodes, false, in_stack, top_level_slots, stack_fors, called);
                         }
                     }
                 }
                 ViewNode::Children { fallback, .. } => {
-                    self.scan_stack_for_uses(file, fallback, parent_is_stack, in_stack, stack_fors, called);
+                    self.scan_stack_for_uses(file, fallback, parent_is_stack, in_stack, top_level_slots, stack_fors, called);
                 }
             }
         }
@@ -1222,24 +1320,20 @@ impl<'a> Checker<'a> {
         used: &UseDecl,
         parent_is_stack: bool,
         in_stack: &[std::collections::BTreeSet<Option<String>>],
+        top_level_slots: &[std::collections::BTreeSet<Option<String>>],
         stack_fors: &mut Vec<(usize, Span)>,
     ) {
-        let mut top_slots = Vec::new();
-        if parent_is_stack
-            && let Some(target) = self.components.get(used.component.0)
-        {
-            self.collect_top_level_children_slots(&target.view, &mut top_slots);
-        }
         let stack_slots = in_stack.get(used.component.0);
+        let top_slots = parent_is_stack.then(|| top_level_slots.get(used.component.0)).flatten();
         let default_in_stack = stack_slots.is_some_and(|s| s.contains(&None))
-            || self.meter.each(&top_slots).any(Option::is_none);
+            || top_slots.is_some_and(|s| s.contains(&None));
         if default_in_stack {
             self.collect_top_level_stack_fors(file, &used.children, stack_fors);
         }
         for slot_fill in self.meter.each(&used.named_slots) {
             let key = Some(slot_fill.name.text.clone());
             let named_in_stack = stack_slots.is_some_and(|s| s.contains(&key))
-                || self.meter.each(&top_slots).any(|s| s == &key);
+                || top_slots.is_some_and(|s| s.contains(&key));
             if named_in_stack {
                 self.collect_top_level_stack_fors(file, &slot_fill.nodes, stack_fors);
             }

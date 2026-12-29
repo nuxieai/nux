@@ -1727,6 +1727,17 @@ component App
     //    (e) Exit animation eligibility is tracked per-slot, not per-component.
     let exit_anim_sibling_slot_refused = shell("keyframes out\n  0% opacity=1\n  100% opacity=0\ncomponent Card\n  props\n    show: boolean = true\n  slot lead\n  slot badge\n  view\n    column\n      children lead\n      if show\n        children badge\ncomponent Home\n  view\n    Card\n      slot lead\n        box -primer-exit-animation=\"out 200ms ease\"");
     refused(&exit_anim_sibling_slot_refused, "exit-animation.place", "\"out 200ms ease\"");
+
+    // 9. Codex R2 regressions:
+    //    (a) Root-level slot forwarding through `stack -> Wrapper -> Card -> children lead`
+    //        (with no intervening layout element) refuses top-level `for` with `for.in_stack`.
+    let root_fwd_stack_for = shell("component Card\n  slot lead\n  view\n    children lead\ncomponent Wrapper\n  slot lead\n  view\n    Card\n      slot lead\n        children lead\ncomponent Home\n  state items: string[] = [\"a\", \"b\"]\n  view\n    stack\n      Wrapper\n        slot lead\n          for item in items key=item\n            text item");
+    refused(&root_fwd_stack_for, "for.in_stack", "for item");
+
+    //    (b) Duplicate `scroll-timeline` names across sibling fallbacks sharing a board
+    //        refuse with `scroll-timeline.value`.
+    let dup_sibling_fb_timeline = shell("component Card\n  slot a\n  slot b\n  view\n    column\n      children a\n        scroll scroll-timeline=\"--info y\"\n          text \"A\"\n      children b\n        scroll scroll-timeline=\"--info y\"\n          text \"B\"\ncomponent Home\n  view\n    Card");
+    refused_nth(&dup_sibling_fb_timeline, "scroll-timeline.value", "\"--info y\"", 1);
 }
 
 

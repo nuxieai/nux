@@ -2951,26 +2951,34 @@ impl<'a> Checker<'a> {
     /// their own synthetic components, so each gets its own isolated timeline
     /// scope rather than binding to a scroll/drag source on an outer board.
     fn scroll_timelines_in(&mut self, file: usize, view: &mut [ViewNode]) {
+        let mut board_declared: HashMap<String, Span> = HashMap::new();
         let mut declared: HashMap<String, (Span, Span, FollowAxis, f32)> = HashMap::new();
-        self.collect_scroll_timelines(file, view, &mut declared);
-        self.resolve_scroll_timelines(file, view, &declared, false);
+        self.collect_scroll_timelines(file, view, &mut board_declared, &mut declared);
+        self.resolve_scroll_timelines(file, view, &mut board_declared, &declared, false);
     }
 
-    fn collect_scroll_timelines(&mut self, file: usize, nodes: &[ViewNode], declared: &mut HashMap<String, (Span, Span, FollowAxis, f32)>) {
+    fn collect_scroll_timelines(
+        &mut self,
+        file: usize,
+        nodes: &[ViewNode],
+        board_declared: &mut HashMap<String, Span>,
+        declared: &mut HashMap<String, (Span, Span, FollowAxis, f32)>,
+    ) {
         for node in self.meter.each(nodes) {
             match node {
                 ViewNode::Element(element) => {
                     if let Some(timeline) = &element.scroll_timeline {
-                        if let Some(&(_, first, _, _)) = declared.get(&timeline.name) {
+                        if let Some(&first) = board_declared.get(&timeline.name) {
                             let message = format!("`{}` is already declared on another element in this component: each timeline in a component has its own name", timeline.name);
                             let also = vec![Seen { file, at: first, note: format!("the first `{}` is here", timeline.name) }];
                             self.raise(Raised { also, ..Raised::new(file, timeline.span, ids::SCROLL_TIMELINE_VALUE, message, ids::SCROLL_TIMELINE_VALUE.remedy()) });
                         } else {
+                            board_declared.insert(timeline.name.clone(), timeline.span);
                             declared.insert(timeline.name.clone(), (element.span, timeline.span, timeline.axis, 1.0));
                         }
                     }
                     if let Some(timeline) = &element.drag_timeline {
-                        if let Some(&(_, first, _, _)) = declared.get(&timeline.name) {
+                        if let Some(&first) = board_declared.get(&timeline.name) {
                             let message = format!("`{}` is already declared on another element in this component: each timeline in a component has its own name", timeline.name);
                             let also = vec![Seen { file, at: first, note: format!("the first `{}` is here", timeline.name) }];
                             self.raise(Raised { also, ..Raised::new(file, timeline.span, ids::DRAG_TIMELINE_VALUE, message, ids::DRAG_TIMELINE_VALUE.remedy()) });
@@ -2982,20 +2990,21 @@ impl<'a> Checker<'a> {
                             } else {
                                 1.0
                             };
+                            board_declared.insert(timeline.name.clone(), timeline.span);
                             declared.insert(timeline.name.clone(), (element.span, timeline.span, timeline.axis, default_end));
                         }
                     }
-                    self.collect_scroll_timelines(file, &element.children, declared);
+                    self.collect_scroll_timelines(file, &element.children, board_declared, declared);
                 }
                 ViewNode::If { then, otherwise, .. } => {
-                    self.collect_scroll_timelines(file, core::slice::from_ref(then.as_ref()), declared);
+                    self.collect_scroll_timelines(file, core::slice::from_ref(then.as_ref()), board_declared, declared);
                     if let Some(otherwise) = otherwise {
-                        self.collect_scroll_timelines(file, core::slice::from_ref(otherwise.as_ref()), declared);
+                        self.collect_scroll_timelines(file, core::slice::from_ref(otherwise.as_ref()), board_declared, declared);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases) {
-                        self.collect_scroll_timelines(file, core::slice::from_ref(&case.shows), declared);
+                        self.collect_scroll_timelines(file, core::slice::from_ref(&case.shows), board_declared, declared);
                     }
                 }
                 ViewNode::Use(_) | ViewNode::For(_) | ViewNode::Children { .. } => {}
@@ -3007,6 +3016,7 @@ impl<'a> Checker<'a> {
         &mut self,
         file: usize,
         nodes: &mut [ViewNode],
+        board_declared: &mut HashMap<String, Span>,
         declared: &HashMap<String, (Span, Span, FollowAxis, f32)>,
         in_single_node_arm: bool,
     ) {
@@ -3017,17 +3027,17 @@ impl<'a> Checker<'a> {
                     if let Some(svg) = &mut element.svg {
                         self.resolve_parts_follow(file, &mut svg.parts, declared);
                     }
-                    self.resolve_scroll_timelines(file, &mut element.children, declared, false);
+                    self.resolve_scroll_timelines(file, &mut element.children, board_declared, declared, false);
                 }
                 ViewNode::If { then, otherwise, .. } => {
-                    self.resolve_scroll_timelines(file, core::slice::from_mut(then.as_mut()), declared, true);
+                    self.resolve_scroll_timelines(file, core::slice::from_mut(then.as_mut()), board_declared, declared, true);
                     if let Some(otherwise) = otherwise {
-                        self.resolve_scroll_timelines(file, core::slice::from_mut(otherwise.as_mut()), declared, true);
+                        self.resolve_scroll_timelines(file, core::slice::from_mut(otherwise.as_mut()), board_declared, declared, true);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases.iter_mut()) {
-                        self.resolve_scroll_timelines(file, core::slice::from_mut(&mut case.shows), declared, true);
+                        self.resolve_scroll_timelines(file, core::slice::from_mut(&mut case.shows), board_declared, declared, true);
                     }
                 }
                 ViewNode::Use(used) => {
@@ -3067,8 +3077,8 @@ impl<'a> Checker<'a> {
                         } else {
                             self.meter.charge(declared.len().saturating_add(1));
                             let mut fb_declared = declared.clone();
-                            self.collect_scroll_timelines(file, fallback, &mut fb_declared);
-                            self.resolve_scroll_timelines(file, fallback, &fb_declared, in_single_node_arm);
+                            self.collect_scroll_timelines(file, fallback, board_declared, &mut fb_declared);
+                            self.resolve_scroll_timelines(file, fallback, board_declared, &fb_declared, in_single_node_arm);
                         }
                     }
                 }
