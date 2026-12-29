@@ -1021,8 +1021,10 @@ struct NormVisited {
     /// Entries temporarily masked to `None` preserve de Bruijn distances while
     /// preventing caller argument thunks from capturing callee lambda binders.
     matched_binders: Vec<Option<usize>>,
-    /// Work bound for `hash_expr` on pathological deep function DAGs.
-    hash_steps: usize,
+    /// Per-function bitmask indicating which parameters are read more than once
+    /// in the function body (so `hash_expr` memoizes multi-use parameters while
+    /// streaming single-use parameters inline for exact beta-equivalence).
+    fn_multi_params: BTreeMap<checked::FunctionId, Vec<bool>>,
     derive_cache: BTreeMap<(ComponentId, usize), String>,
     fact_cache: BTreeMap<checked::FactId, String>,
     derive_hashes: BTreeMap<(ComponentId, usize), u64>,
@@ -1042,12 +1044,14 @@ enum ParamScope<'e, 'b> {
     FnCall {
         owner: checked::FunctionId,
         args: Vec<Option<&'e Expr>>,
+        multi_use: Vec<bool>,
         caller_comp: ComponentId,
         caller_prop_env: &'b PropEnv,
         caller_params: &'b ParamScope<'e, 'b>,
         caller_locals: &'b BTreeMap<usize, String>,
         caller_binders_len: usize,
         norm_cache: RefCell<BTreeMap<(usize, usize), String>>,
+        hash_cache: RefCell<BTreeMap<(usize, usize), u64>>,
     },
 }
 
@@ -3828,6 +3832,7 @@ impl<'a> Extractor<'a> {
                         caller_locals,
                         caller_binders_len,
                         norm_cache,
+                        ..
                     } => match args.get(*idx).copied() {
                         Some(Some(arg_expr)) => {
                             let cur_len = visited.matched_binders.len();
@@ -3836,26 +3841,36 @@ impl<'a> Extractor<'a> {
                                 cached
                             } else {
                                 let mask_start = (*caller_binders_len).min(cur_len);
-                                let saved: Vec<Option<usize>> = visited.matched_binders
-                                    [mask_start..cur_len]
+                                let mask_len = cur_len.saturating_sub(mask_start);
+                                let saved: Vec<Option<usize>> = visited
+                                    .matched_binders
                                     .iter_mut()
+                                    .skip(mask_start)
+                                    .take(mask_len)
                                     .map(Option::take)
                                     .collect();
                                 let removed = visited.functions.remove(owner);
+                                // Keep beta-reduction transparent to the inline
+                                // normalization depth threshold (`depth > 64`).
+                                // Termination is guaranteed because `FnCall`
+                                // frames follow the acyclic call graph.
                                 let val = self.norm_expr_inner(
                                     *caller_comp,
                                     caller_prop_env,
                                     caller_params,
                                     caller_locals,
                                     arg_expr,
-                                    depth.saturating_add(1),
+                                    depth,
                                     visited,
                                 );
                                 if removed {
                                     visited.functions.insert(*owner);
                                 }
-                                for (slot, orig) in visited.matched_binders[mask_start..cur_len]
+                                for (slot, orig) in visited
+                                    .matched_binders
                                     .iter_mut()
+                                    .skip(mask_start)
+                                    .take(mask_len)
                                     .zip(saved)
                                 {
                                     *slot = orig;
@@ -4196,15 +4211,18 @@ impl<'a> Extractor<'a> {
                             *slot = Some(&a.value);
                         }
                     }
+                    let multi_use = self.fn_multi_use_params(*function, decl, visited);
                     let fn_scope = ParamScope::FnCall {
                         owner: *function,
                         args: arg_exprs,
+                        multi_use,
                         caller_comp: comp_id,
                         caller_prop_env: prop_env,
                         caller_params: bound_params,
                         caller_locals: locals,
                         caller_binders_len: visited.matched_binders.len(),
                         norm_cache: RefCell::new(BTreeMap::new()),
+                        hash_cache: RefCell::new(BTreeMap::new()),
                     };
                     let res = self.norm_expr_inner(
                         comp_id,
@@ -4517,6 +4535,168 @@ impl<'a> Extractor<'a> {
         }
     }
 
+    fn fn_multi_use_params(
+        &self,
+        function: checked::FunctionId,
+        decl: &checked::FunctionDecl,
+        visited: &mut NormVisited,
+    ) -> Vec<bool> {
+        if let Some(cached) = visited.fn_multi_params.get(&function) {
+            return cached.clone();
+        }
+        let mut counts = vec![0u8; decl.parameters.len()];
+        let mut seen_matched = BTreeSet::new();
+        self.count_param_reads(&decl.body, &mut counts, &mut seen_matched);
+        let flags: Vec<bool> = counts.into_iter().map(|c| c > 1).collect();
+        visited.fn_multi_params.insert(function, flags.clone());
+        flags
+    }
+
+    fn count_param_reads(
+        &self,
+        expr: &Expr,
+        counts: &mut [u8],
+        seen_matched: &mut BTreeSet<usize>,
+    ) {
+        match &expr.kind {
+            ExprKind::Number(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Text(_)
+            | ExprKind::None
+            | ExprKind::Duration(_)
+            | ExprKind::Refused => {}
+            ExprKind::Template(parts) => {
+                for part in parts {
+                    if let Part::Value(v) = part {
+                        self.count_param_reads(v, counts, seen_matched);
+                    }
+                }
+            }
+            ExprKind::List(items) => {
+                for item in items {
+                    self.count_param_reads(item, counts, seen_matched);
+                }
+            }
+            ExprKind::Read(read) => match read {
+                Read::Parameter(idx) => {
+                    if let Some(slot) = counts.get_mut(*idx) {
+                        *slot = slot.saturating_add(1).min(2);
+                    }
+                }
+                Read::Matched(id) => {
+                    if let Some(subj) = self.checked.matched_subject(*id)
+                        && seen_matched.insert(*id)
+                    {
+                        self.count_param_reads(subj, counts, seen_matched);
+                        seen_matched.remove(id);
+                    }
+                }
+                _ => {}
+            },
+            ExprKind::Field { of, .. }
+            | ExprKind::Unwrap(of)
+            | ExprKind::As(of)
+            | ExprKind::Not(of)
+            | ExprKind::Negative(of)
+            | ExprKind::Given { value: of, .. } => self.count_param_reads(of, counts, seen_matched),
+            ExprKind::Index { of, index } => {
+                self.count_param_reads(of, counts, seen_matched);
+                self.count_param_reads(index, counts, seen_matched);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.count_param_reads(left, counts, seen_matched);
+                self.count_param_reads(right, counts, seen_matched);
+            }
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                self.count_param_reads(condition, counts, seen_matched);
+                self.count_param_reads(then, counts, seen_matched);
+                self.count_param_reads(otherwise, counts, seen_matched);
+            }
+            ExprKind::Match { value, cases } => {
+                self.count_param_reads(value, counts, seen_matched);
+                for case in cases {
+                    self.count_param_reads(&case.value, counts, seen_matched);
+                }
+            }
+            ExprKind::Call(call) => match call {
+                Call::Function { arguments, .. } => {
+                    for arg in arguments {
+                        self.count_param_reads(&arg.value, counts, seen_matched);
+                    }
+                }
+                Call::Shape { spread, fields, .. } => {
+                    for f in fields {
+                        match f {
+                            crate::checked::ShapeField::Explicit(e) => {
+                                self.count_param_reads(e, counts, seen_matched);
+                            }
+                            crate::checked::ShapeField::Copied { .. } => {
+                                if let Some(base) = spread.as_deref() {
+                                    self.count_param_reads(base, counts, seen_matched);
+                                }
+                            }
+                        }
+                    }
+                }
+                Call::Since(e)
+                | Call::Valid { of: e, .. }
+                | Call::Problem { of: e, .. }
+                | Call::BuiltinLength(e)
+                | Call::BuiltinAbs(e)
+                | Call::BuiltinParseInt(e)
+                | Call::BuiltinParseNumber(e)
+                | Call::BuiltinRound { value: e, .. }
+                | Call::BuiltinSum { list: e, .. }
+                | Call::BuiltinSortBy { list: e, .. } => {
+                    self.count_param_reads(e, counts, seen_matched);
+                }
+                Call::BuiltinParseDigits { text: a, width: b }
+                | Call::BuiltinMap { list: a, body: b, .. }
+                | Call::BuiltinFilter { list: a, body: b, .. }
+                | Call::BuiltinFind { list: a, body: b, .. }
+                | Call::BuiltinAny { list: a, body: b, .. }
+                | Call::BuiltinAll { list: a, body: b, .. }
+                | Call::BuiltinCount { list: a, body: b, .. }
+                | Call::BuiltinContains { list: a, value: b }
+                | Call::BuiltinRemove { list: a, value: b } => {
+                    self.count_param_reads(a, counts, seen_matched);
+                    self.count_param_reads(b, counts, seen_matched);
+                }
+                Call::Router(rc) => match rc {
+                    RouterCall::New => {}
+                    RouterCall::Path { values, .. } => {
+                        for v in values {
+                            self.count_param_reads(v, counts, seen_matched);
+                        }
+                    }
+                    RouterCall::Change { router, place, .. } => {
+                        self.count_param_reads(router, counts, seen_matched);
+                        if let Some(p) = place {
+                            self.count_param_reads(p, counts, seen_matched);
+                        }
+                    }
+                    RouterCall::Top { router: e }
+                    | RouterCall::Depth { router: e }
+                    | RouterCall::Query { entry: e, .. } => {
+                        self.count_param_reads(e, counts, seen_matched);
+                    }
+                },
+                Call::Pending(_)
+                | Call::Failed(_)
+                | Call::Failure(_)
+                | Call::ReadPending(_)
+                | Call::ReadFailed(_)
+                | Call::ReadFailure(_)
+                | Call::Current(_)
+                | Call::Env(_) => {}
+            },
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn hash_expr<'e>(
         &'e self,
@@ -4538,11 +4718,6 @@ impl<'a> Extractor<'a> {
             mix(h, tag);
             mix(h, &(text.len() as u64).to_le_bytes());
             mix(h, text.as_bytes());
-        }
-        visited.hash_steps = visited.hash_steps.saturating_add(1);
-        if visited.hash_steps > 32_768 {
-            mix(hash, b"HASH_LIMIT");
-            return;
         }
         let comp = self.checked.components.get(comp_id.0);
         let root = self.checked.components.get(self.checked.root.0);
@@ -4635,39 +4810,92 @@ impl<'a> Extractor<'a> {
                     ParamScope::FnCall {
                         owner,
                         args,
+                        multi_use,
                         caller_comp,
                         caller_prop_env,
                         caller_params,
                         caller_locals,
                         caller_binders_len,
+                        hash_cache,
                         ..
                     } => match args.get(*idx).copied() {
                         Some(Some(arg_expr)) => {
                             let cur_len = visited.matched_binders.len();
-                            let mask_start = (*caller_binders_len).min(cur_len);
-                            let saved: Vec<Option<usize>> = visited.matched_binders
-                                [mask_start..cur_len]
-                                .iter_mut()
-                                .map(Option::take)
-                                .collect();
-                            let removed = visited.functions.remove(owner);
-                            self.hash_expr(
-                                *caller_comp,
-                                caller_prop_env,
-                                caller_params,
-                                caller_locals,
-                                arg_expr,
-                                visited,
-                                hash,
-                            );
-                            if removed {
-                                visited.functions.insert(*owner);
-                            }
-                            for (slot, orig) in visited.matched_binders[mask_start..cur_len]
-                                .iter_mut()
-                                .zip(saved)
-                            {
-                                *slot = orig;
+                            let is_multi = multi_use.get(*idx).copied().unwrap_or(false);
+                            if is_multi {
+                                let key = (*idx, cur_len);
+                                if let Some(&cached) = hash_cache.borrow().get(&key) {
+                                    mix(hash, b"PARAM_MEMO:");
+                                    mix(hash, &cached.to_le_bytes());
+                                } else {
+                                    let mask_start = (*caller_binders_len).min(cur_len);
+                                    let mask_len = cur_len.saturating_sub(mask_start);
+                                    let saved: Vec<Option<usize>> = visited
+                                        .matched_binders
+                                        .iter_mut()
+                                        .skip(mask_start)
+                                        .take(mask_len)
+                                        .map(Option::take)
+                                        .collect();
+                                    let removed = visited.functions.remove(owner);
+                                    let mut ah = 0xcbf2_9ce4_8422_2325_u64;
+                                    self.hash_expr(
+                                        *caller_comp,
+                                        caller_prop_env,
+                                        caller_params,
+                                        caller_locals,
+                                        arg_expr,
+                                        visited,
+                                        &mut ah,
+                                    );
+                                    if removed {
+                                        visited.functions.insert(*owner);
+                                    }
+                                    for (slot, orig) in visited
+                                        .matched_binders
+                                        .iter_mut()
+                                        .skip(mask_start)
+                                        .take(mask_len)
+                                        .zip(saved)
+                                    {
+                                        *slot = orig;
+                                    }
+                                    hash_cache.borrow_mut().insert(key, ah);
+                                    mix(hash, b"PARAM_MEMO:");
+                                    mix(hash, &ah.to_le_bytes());
+                                }
+                            } else {
+                                let mask_start = (*caller_binders_len).min(cur_len);
+                                let mask_len = cur_len.saturating_sub(mask_start);
+                                let saved: Vec<Option<usize>> = visited
+                                    .matched_binders
+                                    .iter_mut()
+                                    .skip(mask_start)
+                                    .take(mask_len)
+                                    .map(Option::take)
+                                    .collect();
+                                let removed = visited.functions.remove(owner);
+                                self.hash_expr(
+                                    *caller_comp,
+                                    caller_prop_env,
+                                    caller_params,
+                                    caller_locals,
+                                    arg_expr,
+                                    visited,
+                                    hash,
+                                );
+                                if removed {
+                                    visited.functions.insert(*owner);
+                                }
+                                for (slot, orig) in visited
+                                    .matched_binders
+                                    .iter_mut()
+                                    .skip(mask_start)
+                                    .take(mask_len)
+                                    .zip(saved)
+                                {
+                                    *slot = orig;
+                                }
                             }
                         }
                         Some(None) => mix(hash, b"NONE"),
@@ -4852,15 +5080,18 @@ impl<'a> Extractor<'a> {
                                     *slot = Some(&a.value);
                                 }
                             }
+                            let multi_use = self.fn_multi_use_params(*function, decl, visited);
                             let fn_scope = ParamScope::FnCall {
                                 owner: *function,
                                 args: arg_exprs,
+                                multi_use,
                                 caller_comp: comp_id,
                                 caller_prop_env: prop_env,
                                 caller_params: bound_params,
                                 caller_locals: locals,
                                 caller_binders_len: visited.matched_binders.len(),
                                 norm_cache: RefCell::new(BTreeMap::new()),
+                                hash_cache: RefCell::new(BTreeMap::new()),
                             };
                             self.hash_expr(
                                 comp_id,
