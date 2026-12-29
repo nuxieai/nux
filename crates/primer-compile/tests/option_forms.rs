@@ -4623,6 +4623,22 @@ component App
         "spread in `stack(..nav)` must refuse with call.arguments: {r:#?}"
     );
 
+    let main_for_test = r#"source fetch_note(): string  needs server
+
+component App
+  resource check = fetch_note()
+"#;
+    for status_call in ["pending(..check)", "failed(..check)", "current(..check)"] {
+        let test_file = format!(
+            "test \"check_spread\"\n  expect state {status_call}\n"
+        );
+        let r = support::refused(&[("main.pr", main_for_test), ("main.test.pr", test_file.as_str())], "main");
+        assert!(
+            r.iter().any(|e| e.id == "call.arguments"),
+            "spread in `expect state {status_call}` must refuse with call.arguments: {r:#?}"
+        );
+    }
+
     // 4. Reserved words as collection lambda parameters must be refused with `name.reserved`.
     for (what, expr) in [
         ("count with true param", "count([false], true => true)"),
