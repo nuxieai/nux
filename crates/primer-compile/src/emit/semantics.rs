@@ -575,15 +575,29 @@ pub(crate) fn unnamed(meter: &Meter, element: &ElementDecl) -> bool {
     true
 }
 
+/// Source of an accessible name for an unlabeled button that relies on
+/// `children` placeholders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SlotNameSource {
+    /// Speaking text or a labeled image directly inside the subtree.
+    Own,
+    /// A visible `children` placeholder for `slot` (`None` = default slot,
+    /// `Some(name)` = named slot). When the caller supplies `slot`, the
+    /// caller's fill must supply a name; when omitted, `fallback` applies.
+    Slot {
+        slot: Option<String>,
+        fallback: Vec<SlotNameSource>,
+    },
+}
+
 /// If `element` is an unlabeled button (or pressable container) that has no own
 /// visible text or labeled image and relies on one or more visible `children`
-/// placeholders for its accessible name, returns each contributing slot as
-/// `(slot_name, fallback_provides_name)`.
+/// placeholders for its accessible name, returns each contributing slot source.
 pub(crate) fn button_children_name_slots(
     meter: &Meter,
     element: &ElementDecl,
     renders_children: &dyn Fn(usize, Option<&str>) -> bool,
-) -> Option<Vec<(Option<String>, bool)>> {
+) -> Option<Vec<SlotNameSource>> {
     if !element.read_as_button() || element.label().is_some() {
         return None;
     }
@@ -607,80 +621,44 @@ pub(crate) fn button_children_name_slots(
             return None;
         }
     }
-    let mut slots: Vec<(Option<String>, bool)> = Vec::new();
+    let mut slots: Vec<SlotNameSource> = Vec::new();
     for (parent, hidden, slot_name, fallback) in meter.each(&heard.children) {
         let above = parent.and_then(|parent| out.get(parent).copied()).unwrap_or(false);
         if !above && hidden.fixed() != Some(true) {
-            let fb_names = !fallback.is_empty() && nodes_provide_name(meter, fallback, renders_children);
-            slots.push((slot_name.clone(), fb_names));
+            let fb_sources = if fallback.is_empty() {
+                Vec::new()
+            } else {
+                extract_name_sources_depth(meter, fallback, renders_children, 0)
+            };
+            slots.push(SlotNameSource::Slot {
+                slot: slot_name.clone(),
+                fallback: fb_sources,
+            });
         }
     }
     if slots.is_empty() { None } else { Some(slots) }
 }
 
-/// Visible `children` placeholders in `nodes` (outside nested buttons and
-/// hidden subtrees) along with whether each placeholder's fallback supplies a
-/// visible accessible name.
-pub(crate) fn visible_children_name_slots(
+/// Extracts accessible name sources from `nodes` (outside nested buttons and
+/// hidden subtrees): returns `[SlotNameSource::Own]` when own speaking text or
+/// a labeled image is present; otherwise returns each visible `children`
+/// placeholder with its own recursively extracted fallback sources.
+pub(crate) fn extract_name_sources(
     meter: &Meter,
     nodes: &[ViewNode],
     renders_children: &dyn Fn(usize, Option<&str>) -> bool,
-) -> Vec<(Option<String>, bool)> {
-    if nodes.is_empty() {
+) -> Vec<SlotNameSource> {
+    extract_name_sources_depth(meter, nodes, renders_children, 0)
+}
+
+fn extract_name_sources_depth(
+    meter: &Meter,
+    nodes: &[ViewNode],
+    renders_children: &dyn Fn(usize, Option<&str>) -> bool,
+    depth: usize,
+) -> Vec<SlotNameSource> {
+    if nodes.is_empty() || depth > 16 || meter.out() {
         return Vec::new();
-    }
-    let mut pending = Vec::new();
-    pushed(meter, &mut pending, nodes, None, &Hidden::default(), &Hidden::default(), Some(renders_children));
-    let heard = walk(meter, None, Some(renders_children), pending);
-    let mut out: Vec<bool> = Vec::with_capacity(heard.rows.len());
-    for row in meter.each(&heard.rows) {
-        let above = row.parent.and_then(|parent| out.get(parent).copied()).unwrap_or(false);
-        let stops = row.roles != 0 && (row.roles & !PRESSED == 0 || row.hidden.fixed() == Some(true));
-        out.push(above || stops);
-    }
-    let mut slots = Vec::new();
-    for (parent, hidden, slot_name, fallback) in meter.each(&heard.children) {
-        let above = parent.and_then(|parent| out.get(parent).copied()).unwrap_or(false);
-        if !above && hidden.fixed() != Some(true) {
-            let fb_names = !fallback.is_empty() && nodes_provide_name(meter, fallback, renders_children);
-            slots.push((slot_name.clone(), fb_names));
-        }
-    }
-    slots
-}
-
-/// Whether `nodes` (content passed into a slotted component's `children`)
-/// supplies at least one visible accessible name (speaking text, labeled image,
-/// or a forwarded `children` placeholder) outside nested buttons and hidden
-/// subtrees, descending into nested slotted uses whose receiver renders that
-/// slot (`renders_children`).
-pub(crate) fn nodes_provide_name(
-    meter: &Meter,
-    nodes: &[ViewNode],
-    renders_children: &dyn Fn(usize, Option<&str>) -> bool,
-) -> bool {
-    nodes_provide_name_inner(meter, nodes, true, renders_children)
-}
-
-/// Like [`nodes_provide_name`], but ignores `ViewNode::Children` placeholders
-/// so a forwarding wrapper only satisfies the button name on its own when it
-/// supplies speaking text or a labeled image directly.
-pub(crate) fn nodes_provide_own_name(
-    meter: &Meter,
-    nodes: &[ViewNode],
-    renders_children: &dyn Fn(usize, Option<&str>) -> bool,
-) -> bool {
-    nodes_provide_name_inner(meter, nodes, false, renders_children)
-}
-
-fn nodes_provide_name_inner(
-    meter: &Meter,
-    nodes: &[ViewNode],
-    allow_children: bool,
-    renders_children: &dyn Fn(usize, Option<&str>) -> bool,
-) -> bool {
-    if nodes.is_empty() {
-        return false;
     }
     let mut pending = Vec::new();
     pushed(meter, &mut pending, nodes, None, &Hidden::default(), &Hidden::default(), Some(renders_children));
@@ -696,18 +674,25 @@ fn nodes_provide_name_inner(
         let image = row.roles & IMAGE != 0 && row.label.is_some();
         let text = row.text_hidden.as_ref().is_some_and(|hidden| hidden.fixed() != Some(true)) && row.may_speak();
         if image || text {
-            return true;
+            return vec![SlotNameSource::Own];
         }
     }
-    if allow_children {
-        for (parent, hidden, _, _) in meter.each(&heard.children) {
-            let above = parent.and_then(|parent| out.get(parent).copied()).unwrap_or(false);
-            if !above && hidden.fixed() != Some(true) {
-                return true;
-            }
+    let mut slots = Vec::new();
+    for (parent, hidden, slot_name, fallback) in meter.each(&heard.children) {
+        let above = parent.and_then(|parent| out.get(parent).copied()).unwrap_or(false);
+        if !above && hidden.fixed() != Some(true) {
+            let fb_sources = if fallback.is_empty() {
+                Vec::new()
+            } else {
+                extract_name_sources_depth(meter, fallback, renders_children, depth.saturating_add(1))
+            };
+            slots.push(SlotNameSource::Slot {
+                slot: slot_name.clone(),
+                fallback: fb_sources,
+            });
         }
     }
-    false
+    slots
 }
 
 /// Each element of `nodes`, with each side of an `if`, pushed to be read

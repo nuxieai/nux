@@ -516,6 +516,7 @@ mod theme_circle;
 mod time_of_day_form;
 mod transferable_on_use;
 mod transferable_page;
+mod transferable_slot;
 mod transient_handed_in;
 mod transition_bound;
 mod transition_chosen;
@@ -1083,6 +1084,7 @@ pub mod public {
     pub use super::time_of_day_form::TIME_OF_DAY_FORM;
     pub use super::transferable_on_use::TRANSFERABLE_ON_USE;
     pub use super::transferable_page::TRANSFERABLE_PAGE;
+    pub use super::transferable_slot::TRANSFERABLE_SLOT;
     pub use super::transient_handed_in::TRANSIENT_HANDED_IN;
     pub use super::transition_bound::TRANSITION_BOUND;
     pub use super::transition_chosen::TRANSITION_CHOSEN;
@@ -1651,6 +1653,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(time_of_day_form::ORDER), time_of_day_form::TIME_OF_DAY_FORM),
     (Some(transferable_on_use::ORDER), transferable_on_use::TRANSFERABLE_ON_USE),
     (Some(transferable_page::ORDER), transferable_page::TRANSFERABLE_PAGE),
+    (Some(transferable_slot::ORDER), transferable_slot::TRANSFERABLE_SLOT),
     (Some(transient_handed_in::ORDER), transient_handed_in::TRANSIENT_HANDED_IN),
     (Some(transition_bound::ORDER), transition_bound::TRANSITION_BOUND),
     (Some(transition_chosen::ORDER), transition_chosen::TRANSITION_CHOSEN),
@@ -2304,6 +2307,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/time_of_day_form.rs", time_of_day_form::TIME_OF_DAY_FORM),
     ("src/refusals/kinds/transferable_on_use.rs", transferable_on_use::TRANSFERABLE_ON_USE),
     ("src/refusals/kinds/transferable_page.rs", transferable_page::TRANSFERABLE_PAGE),
+    ("src/refusals/kinds/transferable_slot.rs", transferable_slot::TRANSFERABLE_SLOT),
     ("src/refusals/kinds/transient_handed_in.rs", transient_handed_in::TRANSIENT_HANDED_IN),
     ("src/refusals/kinds/transition_bound.rs", transition_bound::TRANSITION_BOUND),
     ("src/refusals/kinds/transition_chosen.rs", transition_chosen::TRANSITION_CHOSEN),
@@ -3442,6 +3446,7 @@ const _: () = {
     let _: u32 = transferable_on_use::ORDER;
     let _: bool = transferable_on_use::READER;
     let _: u32 = transferable_page::ORDER;
+    let _: u32 = transferable_slot::ORDER;
     let _: u32 = transient_handed_in::ORDER;
     let _: u32 = transition_bound::ORDER;
     let _: u32 = transition_chosen::ORDER;

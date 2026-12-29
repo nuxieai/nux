@@ -1166,22 +1166,26 @@ impl<'a> Extractor<'a> {
                 }
 
                 let mut visited = BTreeSet::new();
+                let empty_slots = BTreeSet::new();
                 self.walk_component(
                     &route_name,
                     &[],
                     route.component,
                     &child_env,
+                    &empty_slots,
                     &BTreeSet::new(),
                     &mut visited,
                 );
             }
         } else if !root.view.is_empty() {
             let mut visited = BTreeSet::new();
+            let empty_slots = BTreeSet::new();
             self.walk_component(
                 "<root>",
                 &[],
                 self.checked.root,
                 &PropEnv::default(),
+                &empty_slots,
                 &BTreeSet::new(),
                 &mut visited,
             );
@@ -1463,6 +1467,7 @@ impl<'a> Extractor<'a> {
         use_site_path: &[String],
         comp_id: ComponentId,
         prop_env: &PropEnv,
+        filled_slots: &BTreeSet<Option<String>>,
         view_guards: &BTreeSet<String>,
         visited: &mut BTreeSet<ComponentId>,
     ) {
@@ -1483,6 +1488,7 @@ impl<'a> Extractor<'a> {
             use_site_path,
             comp_id,
             prop_env,
+            filled_slots,
             &comp.view,
             view_guards,
             &mut tag_counts,
@@ -1519,6 +1525,69 @@ impl<'a> Extractor<'a> {
         visited.remove(&comp_id);
     }
 
+    fn eval_has_slot_const(expr: &Expr, filled_slots: &BTreeSet<Option<String>>) -> Option<bool> {
+        match &expr.kind {
+            ExprKind::Call(Call::HasSlot(slot)) => Some(filled_slots.contains(slot)),
+            ExprKind::Not(operand) => Self::eval_has_slot_const(operand, filled_slots).map(|b| !b),
+            ExprKind::Binary {
+                operator: crate::syntax::Operator::And,
+                left,
+                right,
+            } => match (
+                Self::eval_has_slot_const(left, filled_slots),
+                Self::eval_has_slot_const(right, filled_slots),
+            ) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            ExprKind::Binary {
+                operator: crate::syntax::Operator::Or,
+                left,
+                right,
+            } => match (
+                Self::eval_has_slot_const(left, filled_slots),
+                Self::eval_has_slot_const(right, filled_slots),
+            ) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn slot_fill_is_active(nodes: &[ViewNode], caller_filled: &BTreeSet<Option<String>>) -> bool {
+        if nodes.is_empty() {
+            return false;
+        }
+        if nodes.len() == 1 {
+            match &nodes[0] {
+                ViewNode::Children { slot, fallback, .. } if fallback.is_empty() => {
+                    return caller_filled.contains(&slot.as_ref().map(|n| n.text.clone()));
+                }
+                ViewNode::If {
+                    condition,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    if let Some(val) = Self::eval_has_slot_const(condition, caller_filled) {
+                        return if val {
+                            Self::slot_fill_is_active(core::slice::from_ref(then.as_ref()), caller_filled)
+                        } else {
+                            otherwise.as_ref().is_some_and(|o| {
+                                Self::slot_fill_is_active(core::slice::from_ref(o.as_ref()), caller_filled)
+                            })
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn walk_nodes(
         &mut self,
@@ -1526,6 +1595,7 @@ impl<'a> Extractor<'a> {
         use_site_path: &[String],
         comp_id: ComponentId,
         prop_env: &PropEnv,
+        filled_slots: &BTreeSet<Option<String>>,
         nodes: &[ViewNode],
         view_guards: &BTreeSet<String>,
         tag_counts: &mut BTreeMap<String, usize>,
@@ -1541,6 +1611,7 @@ impl<'a> Extractor<'a> {
                         use_site_path,
                         comp_id,
                         prop_env,
+                        filled_slots,
                         el,
                         view_guards,
                         tag_counts,
@@ -1555,6 +1626,7 @@ impl<'a> Extractor<'a> {
                         use_site_path,
                         comp_id,
                         prop_env,
+                        filled_slots,
                         used,
                         view_guards,
                         tag_counts,
@@ -1569,6 +1641,38 @@ impl<'a> Extractor<'a> {
                     otherwise,
                     ..
                 } => {
+                    if let Some(const_val) = Self::eval_has_slot_const(condition, filled_slots) {
+                        if const_val {
+                            self.walk_nodes(
+                                route_name,
+                                use_site_path,
+                                comp_id,
+                                prop_env,
+                                filled_slots,
+                                core::slice::from_ref(then.as_ref()),
+                                view_guards,
+                                tag_counts,
+                                use_counts,
+                                for_count,
+                                visited,
+                            );
+                        } else if let Some(other) = otherwise {
+                            self.walk_nodes(
+                                route_name,
+                                use_site_path,
+                                comp_id,
+                                prop_env,
+                                filled_slots,
+                                core::slice::from_ref(other.as_ref()),
+                                view_guards,
+                                tag_counts,
+                                use_counts,
+                                for_count,
+                                visited,
+                            );
+                        }
+                        continue;
+                    }
                     let cond_fp = self.norm_expr(comp_id, prop_env, condition);
                     let mut then_guards = view_guards.clone();
                     then_guards.insert(format!("view_if({cond_fp})"));
@@ -1577,6 +1681,7 @@ impl<'a> Extractor<'a> {
                         use_site_path,
                         comp_id,
                         prop_env,
+                        filled_slots,
                         core::slice::from_ref(then.as_ref()),
                         &then_guards,
                         tag_counts,
@@ -1592,6 +1697,7 @@ impl<'a> Extractor<'a> {
                             use_site_path,
                             comp_id,
                             prop_env,
+                            filled_slots,
                             core::slice::from_ref(other.as_ref()),
                             &else_guards,
                             tag_counts,
@@ -1611,6 +1717,7 @@ impl<'a> Extractor<'a> {
                             use_site_path,
                             comp_id,
                             prop_env,
+                            filled_slots,
                             core::slice::from_ref(case.shows.as_ref()),
                             &case_guards,
                             tag_counts,
@@ -1637,6 +1744,7 @@ impl<'a> Extractor<'a> {
                             &next_path,
                             comp_id,
                             prop_env,
+                            filled_slots,
                             &for_decl.body,
                             &row_guards,
                             &mut inner_tags,
@@ -1653,6 +1761,7 @@ impl<'a> Extractor<'a> {
                             &next_path,
                             comp_id,
                             prop_env,
+                            filled_slots,
                             &for_decl.row,
                             &row_guards,
                             &mut inner_tags,
@@ -1662,13 +1771,15 @@ impl<'a> Extractor<'a> {
                         );
                     }
                 }
-                ViewNode::Children { fallback, .. } => {
-                    if !fallback.is_empty() {
+                ViewNode::Children { slot, fallback, .. } => {
+                    let slot_key = slot.as_ref().map(|n| n.text.clone());
+                    if !fallback.is_empty() && !filled_slots.contains(&slot_key) {
                         self.walk_nodes(
                             route_name,
                             use_site_path,
                             comp_id,
                             prop_env,
+                            filled_slots,
                             fallback,
                             view_guards,
                             tag_counts,
@@ -1689,6 +1800,7 @@ impl<'a> Extractor<'a> {
         use_site_path: &[String],
         comp_id: ComponentId,
         prop_env: &PropEnv,
+        filled_slots: &BTreeSet<Option<String>>,
         used: &UseDecl,
         view_guards: &BTreeSet<String>,
         tag_counts: &mut BTreeMap<String, usize>,
@@ -1708,11 +1820,21 @@ impl<'a> Extractor<'a> {
         let mut child_path = use_site_path.to_vec();
         child_path.push(segment);
         let child_env = self.build_prop_env(comp_id, prop_env, &used.fills);
+        let mut child_filled = BTreeSet::new();
+        if Self::slot_fill_is_active(&used.children, filled_slots) {
+            child_filled.insert(None);
+        }
+        for slot_fill in &used.named_slots {
+            if Self::slot_fill_is_active(&slot_fill.nodes, filled_slots) {
+                child_filled.insert(Some(slot_fill.name.text.clone()));
+            }
+        }
         self.walk_component(
             route_name,
             &child_path,
             used.component,
             &child_env,
+            &child_filled,
             view_guards,
             visited,
         );
@@ -1722,6 +1844,7 @@ impl<'a> Extractor<'a> {
                 use_site_path,
                 comp_id,
                 prop_env,
+                filled_slots,
                 &used.children,
                 view_guards,
                 tag_counts,
@@ -1737,6 +1860,7 @@ impl<'a> Extractor<'a> {
                     use_site_path,
                     comp_id,
                     prop_env,
+                    filled_slots,
                     &slot_fill.nodes,
                     view_guards,
                     tag_counts,
@@ -1755,6 +1879,7 @@ impl<'a> Extractor<'a> {
         use_site_path: &[String],
         comp_id: ComponentId,
         prop_env: &PropEnv,
+        filled_slots: &BTreeSet<Option<String>>,
         el: &ElementDecl,
         view_guards: &BTreeSet<String>,
         tag_counts: &mut BTreeMap<String, usize>,
@@ -1918,6 +2043,7 @@ impl<'a> Extractor<'a> {
             use_site_path,
             comp_id,
             prop_env,
+            filled_slots,
             &el.children,
             view_guards,
             tag_counts,

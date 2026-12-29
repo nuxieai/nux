@@ -1911,6 +1911,238 @@ component Home
           text item"#,
     );
     refused(&stack_named_for_refused, "for.in_stack", "for item");
+
+    // 11. Round 2 P2 #8: bare slot forwarding preserves inner button fallback name.
+    let fwd_preserves_fb = shell(
+        r#"component ActionCard
+  props
+    go: action
+  slot caption
+  view
+    button press=go
+      children caption
+        text "Buy"
+
+component Wrapper
+  props
+    go: action
+  slot forwarded
+  view
+    ActionCard(go=go)
+      slot caption
+        children forwarded
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    Wrapper(go=noop)"#,
+    );
+    clean(&[("main.pr", &fwd_preserves_fb)]);
+
+    let fwd_override_empty_refused = shell(
+        r#"component ActionCard
+  props
+    go: action
+  slot caption
+  view
+    button press=go
+      children caption
+        text "Buy"
+
+component Wrapper
+  props
+    go: action
+  slot forwarded
+  view
+    ActionCard(go=go)
+      slot caption
+        children forwarded
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    Wrapper(go=noop)
+      slot forwarded
+        box"#,
+    );
+    refused(&fwd_override_empty_refused, "button.unnamed", "Wrapper(go=noop)");
+
+    // 12. Round 2 P2 #9: button inside `if has_slot(caption)` skipped when absent.
+    let guarded_button_absent_ok = shell(
+        r#"component ActionCard
+  props
+    go: action
+  slot caption
+  view
+    if has_slot(caption)
+      button press=go
+        children caption
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    ActionCard(go=noop)"#,
+    );
+    clean(&[("main.pr", &guarded_button_absent_ok)]);
+
+    let guarded_button_empty_refused = shell(
+        r#"component ActionCard
+  props
+    go: action
+  slot caption
+  view
+    if has_slot(caption)
+      button press=go
+        children caption
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    ActionCard(go=noop)
+      slot caption
+        box"#,
+    );
+    refused(&guarded_button_empty_refused, "button.unnamed", "ActionCard(go=noop)");
+
+    // 13. Round 2 P2 #10: nested fallback `children caption { children alt }`
+    //     checks `alt` when `caption` is omitted, and refuses when both are absent.
+    let nested_fb_both_omitted = shell(
+        r#"component ActionCard
+  props
+    go: action
+  slot caption
+  slot alt
+  view
+    button press=go
+      children caption
+        children alt
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    ActionCard(go=noop)"#,
+    );
+    refused(&nested_fb_both_omitted, "button.unnamed", "ActionCard(go=noop)");
+
+    let nested_fb_alt_supplied_ok = shell(
+        r#"component ActionCard
+  props
+    go: action
+  slot caption
+  slot alt
+  view
+    button press=go
+      children caption
+        children alt
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    ActionCard(go=noop)
+      slot alt
+        text "FallbackAlt""#,
+    );
+    clean(&[("main.pr", &nested_fb_alt_supplied_ok)]);
+
+    // 14. Round 2 P2 #11: forwarded fallback `for` inside `stack` slot refused.
+    let fwd_fallback_for_in_stack = shell(
+        r#"component InnerStack
+  slot overlay
+  view
+    stack
+      children overlay
+
+component OuterWrap
+  slot content
+  state items: string[] = ["a", "b"]
+  view
+    InnerStack
+      slot overlay
+        children content
+          for item in items key=item
+            text item
+
+component Home
+  view
+    OuterWrap"#,
+    );
+    refused(&fwd_fallback_for_in_stack, "for.in_stack", "for item");
+
+    // 15. `transferable.slot`: named slot, `children` fallback, `has_slot`, and
+    //     forwarding `children` into an enhanced component are each refused on
+    //     `transferable` components.
+    let xfer_named = shell(
+        r#"component Card transferable
+  slot badge
+  view
+    column
+      children badge
+
+component Home
+  view
+    Card"#,
+    );
+    refused(&xfer_named, "transferable.slot", "slot badge");
+
+    let xfer_fallback = shell(
+        r#"component Card transferable
+  slot
+  view
+    column
+      children
+        text "Fallback"
+
+component Home
+  view
+    Card"#,
+    );
+    refused(&xfer_fallback, "transferable.slot", "children");
+
+    let xfer_has_slot = shell(
+        r#"component Card transferable
+  slot
+  view
+    column
+      if has_slot()
+        children
+
+component Home
+  view
+    Card"#,
+    );
+    refused(&xfer_has_slot, "transferable.slot", "has_slot()");
+
+    let xfer_forward_enhanced = shell(
+        r#"component Inner
+  slot
+  view
+    column
+      if has_slot()
+        children
+
+component Outer transferable
+  slot
+  view
+    Inner
+      children
+
+component Home
+  view
+    Outer"#,
+    );
+    refused_nth(&xfer_forward_enhanced, "transferable.slot", "Inner", 1);
 }
 
 

@@ -9121,8 +9121,11 @@ component Home
 
 #[test]
 fn named_slots_round1_review_regressions() {
-    // 1. Transferable component with named slots, fallback, and has_slot
-    //    preserves single shared ComponentId & transferable carry identity.
+    // 1. Bare-slot `transferable` component (including nested `TransferCard`
+    //    inside its own slot, and using a non-transferable named-slot component
+    //    inside its view) preserves single shared ComponentId & carry identity
+    //    with zero component cycles; non-transferable named-slot self-nesting
+    //    also compiles cleanly.
     let xfer_src = r##"routes nav
   first "/"
   second "/second"
@@ -9143,21 +9146,35 @@ component App
       if e.name == "second"
         Second presentation="custom"
 
-component TransferCard transferable
-  slot leading
+component Pill
   slot badge
+  view
+    row
+      if has_slot(badge)
+        children badge
+      else
+        text "None"
+
+component TransferCard transferable
+  slot
   state clicks = 0
   action bump
     clicks = clicks + 1
   view
-    column padding=(has_slot(badge) ? 12 : 16)
+    column
       button press=bump
         text "Bump"
-      children leading
-        text "TransferFallback" id="t_fb"
-      if has_slot(badge)
-        box id="t_badge"
-          children badge
+      Pill
+        slot badge
+          text "InTransfer"
+      children
+
+component NestCard
+  slot badge
+  view
+    column
+      children badge
+        text "Leaf" id="nest_leaf"
 
 component First
   props
@@ -9165,10 +9182,11 @@ component First
   view
     column
       TransferCard id="hero" shared-element="hero"
-        slot leading
-          text "FirstLead"
+        TransferCard
+          text "NestedInTransfer"
+      NestCard
         slot badge
-          text "New"
+          NestCard
       button press=on_next
         text "Next"
 
@@ -9177,16 +9195,15 @@ component Second
   view
     column
       TransferCard id="hero" shared-element="hero"
-        slot leading
-          text title id="b_title"
+        text title id="b_title"
 "##;
-    let xfer_test = r##"test "transferable named slots keep carry identity"
+    let xfer_test = r##"test "transferable bare slot keeps carry identity without cycles"
   event started
   expect missing "b_title"
 "##;
     let xfer_files = [("main.pr", xfer_src), ("main.test.pr", xfer_test)];
     let (plan, _, _) = primer_compile::compile_with_scene_in(&xfer_files, &[], &[], "main", &HEADER)
-        .unwrap_or_else(|e| panic!("transferable named slots compile failed:\n{}", e.text(&xfer_files)));
+        .unwrap_or_else(|e| panic!("transferable bare slot compile failed:\n{}", e.text(&xfer_files)));
     let t = plan.tables();
     let find_comp = |name: &str| {
         (0..t.components.len())
@@ -9294,6 +9311,18 @@ component ChainForwardOuter
         else if has_slot(b)
           children b
 
+component FillWithPackedFb
+  props
+    show: boolean = true
+  slot badge
+  view
+    InnerBox
+      slot leading
+        if show
+          children badge
+            text "FillFbA" id="fill_fb_a"
+            text "FillFbB" id="fill_fb_b"
+
 component Home
   state picked = "none"
   state list: string[] = ["one"]
@@ -9314,6 +9343,7 @@ component Home
       ChainForwardOuter id="cf_b"
         slot b
           text "FromB" id="from_b"
+      FillWithPackedFb id="fp_empty"
 "##;
     let test_src = r##"test "round 1 regressions"
   event started
@@ -9323,6 +9353,8 @@ component Home
   expect has "active_fb" in "ff_empty"
   expect has "ea" in "ff_empty"
   expect text "ea" in "ff_empty" == "ExtraA"
+  expect has "fill_fb_a" in "fp_empty"
+  expect text "fill_fb_a" in "fp_empty" == "FillFbA"
   expect has "guarded_in_fill" in "fg_filled"
   expect missing "guarded_in_fill" in "fg_empty"
   expect has "inner_fb" in "cf_empty"
@@ -9379,6 +9411,7 @@ component Home
     };
     assert_eq!(has_count("active_fb"), 1, "control-flow fallback under runtime if must resolve");
     assert_eq!(has_count("ea"), 1, "multi-node fallback under runtime if must resolve through $fb_K");
+    assert_eq!(has_count("fill_fb_a"), 1, "packed multi-node fallback inside a synthetic slot fill must resolve");
     assert_eq!(has_count("guarded_in_fill"), 1, "folded guard inside synthetic fill must resolve when filled");
     assert_eq!(missing_count("guarded_in_fill"), 0, "folded guard inside synthetic fill must prune when empty");
     assert_eq!(has_count("inner_fb"), 1, "empty constant if/else-if chain must drop forwarded slot so inner fallback renders");
@@ -9495,5 +9528,53 @@ component Home
     assert!(
         diff_text.contains("fb_btn") && diff_text.contains("slot_btn"),
         "semantic diff must report presses inside both named slot fills and children fallbacks:\n{diff_text}"
+    );
+
+    // 11. Round 2 P2 #12: overriding a slot whose fallback held a button removes
+    //     that fallback button from the semantic surface!
+    let diff_overridden = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Card
+  props
+    on_fb: action
+  slot badge
+  slot leading
+  view
+    column
+      children leading
+        button id="fb_btn" press=on_fb
+          text "FallbackTap"
+      children badge
+
+component Home
+  state x = 0
+  action inc
+    x = x + 1
+  view
+    Card(on_fb=inc)
+      slot leading
+        text "StaticOverride"
+      slot badge
+        button id="slot_btn" press=inc
+          text "SlotTap"
+"##;
+    let c_overridden = primer_compile::check(&[("main.pr", diff_overridden)], "main").expect("diff_overridden check");
+    let override_diff = primer_compile::diff::diff_programs(&c_after, &c_overridden);
+    let override_diff_text = override_diff.text();
+    assert!(
+        !override_diff.is_empty() && override_diff_text.contains("fb_btn"),
+        "overriding a slot with text-only content must report removal of the fallback button `fb_btn`:\n{override_diff_text}"
     );
 }

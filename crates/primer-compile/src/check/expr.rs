@@ -2510,6 +2510,15 @@ impl<'a> Checker<'a> {
             };
             return self.refused_with(cx, at, ids::VIEW_SLOT_UNKNOWN, message, ids::VIEW_SLOT_UNKNOWN.remedy());
         }
+        if self.components.get(component).is_some_and(|info| info.syntax.transferable.is_some()) {
+            let comp_name = self.components.get(component).map_or("", |info| info.syntax.name.text.as_str());
+            let message = format!(
+                "`{comp_name}` is `{}`, so it can't call `{}`",
+                words::TRANSFERABLE,
+                words::HAS_SLOT
+            );
+            return self.refused_with(cx, span, ids::TRANSFERABLE_SLOT, message, ids::TRANSFERABLE_SLOT.remedy());
+        }
         if let Some(info) = self.components.get_mut(component) {
             info.uses_has_slot = true;
         }

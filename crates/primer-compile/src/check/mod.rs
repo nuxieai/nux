@@ -4506,6 +4506,16 @@ impl<'a> Checker<'a> {
                             let also = vec![Seen { file, at: first_at, note: format!("the first `{} {}` is here", words::SLOT, slot_name.text) }];
                             self.raise(Raised { also, ..Raised::new(file, *span, ids::SLOT_TWICE, message, ids::SLOT_TWICE.remedy()) });
                         } else {
+                            if component.transferable.is_some() {
+                                let message = format!(
+                                    "`{}` is `{}`, so it can't declare named `{} {}`",
+                                    component.name.text,
+                                    words::TRANSFERABLE,
+                                    words::SLOT,
+                                    slot_name.text
+                                );
+                                self.refuse(file, *span, ids::TRANSFERABLE_SLOT, message, ids::TRANSFERABLE_SLOT.remedy());
+                            }
                             info.named_slots.insert(slot_name.text.as_str(), *span);
                             info.slots.push(out::SlotDecl {
                                 name: Some(slot_name.text.clone()),
