@@ -735,7 +735,7 @@ impl<'p> Emit<'p> {
         // Each animation of each: its own, its enter/exit animations, and each it joins.
         let animated: Vec<(&'p ElementDecl, &'p Animation, &'p [KeyedPaint])> = meter
             .each(animated)
-            .flat_map(|(one, paints)| one.keying().chain(one.enter_animation.iter()).map(move |animation| (one, animation, paints)))
+            .flat_map(|(one, paints)| one.keying().map(move |animation| (one, animation, paints)))
             .collect();
         for (one, animation, paints) in meter.each(animated) {
             let Some(block) = program.keyframes.get(animation.keyframes) else { continue };

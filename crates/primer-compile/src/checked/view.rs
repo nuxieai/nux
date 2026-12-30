@@ -783,10 +783,15 @@ pub struct HostTagPlace {
 }
 
 impl ElementDecl {
-    /// Each animation that keys it: its own, then each it joins, then its exit
-    /// animation and any exit headings it joins.
+    /// Each animation that keys it: its own, its enter animation, each it
+    /// joins, then its exit animation and any exit headings it joins.
     pub fn keying(&self) -> impl Iterator<Item = &Animation> {
-        self.animation.iter().chain(&self.joins).chain(self.exit_animation.iter()).chain(&self.exit_joins)
+        self.animation
+            .iter()
+            .chain(self.enter_animation.iter())
+            .chain(&self.joins)
+            .chain(self.exit_animation.iter())
+            .chain(&self.exit_joins)
     }
 
     /// Whether this element is drawn as a platform native island (`appearance == Platform`).

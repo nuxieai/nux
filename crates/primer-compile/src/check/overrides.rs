@@ -1514,13 +1514,7 @@ impl<'a> Checker<'a> {
 
     fn keyed_border_sides_of_element(&self, el: &ElementDecl) -> Vec<(usize, String, String)> {
         let mut out = Vec::new();
-        for anim in self.meter.each(
-            [el.animation.as_ref(), el.enter_animation.as_ref(), el.exit_animation.as_ref()]
-                .into_iter() // unmetered: fixed array of 3
-                .flatten()
-                .chain(el.joins.iter())
-                .chain(el.exit_joins.iter()),
-        ) {
+        for anim in self.meter.each(el.keying()) {
             let block = self.block_name(anim);
             for property in self.meter.each(self.keyed_by(anim)) {
                 let sides: &[usize] = if property == "border-width" {
@@ -1545,13 +1539,7 @@ impl<'a> Checker<'a> {
 
     fn animated_properties_of_element(&self, el: &ElementDecl) -> Vec<String> {
         let mut props: Vec<String> = Vec::new();
-        for anim in self.meter.each(
-            [el.animation.as_ref(), el.enter_animation.as_ref(), el.exit_animation.as_ref()]
-                .into_iter() // unmetered: fixed array of 3
-                .flatten()
-                .chain(el.joins.iter())
-                .chain(el.exit_joins.iter()),
-        ) {
+        for anim in self.meter.each(el.keying()) {
             props.extend(self.meter.each(self.keyed_properties(anim)));
         }
         for gjoin in self.meter.each(&el.graphics_keys) {
