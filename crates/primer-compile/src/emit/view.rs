@@ -737,7 +737,9 @@ fn worked<'e>(meter: &Meter, tokens: &[TokenDecl], element: &'e ElementDecl, inh
             }
         }
     }
-    if let Some(model) = &element.model3d {
+    if let Some(model) = &element.model3d
+        && !matches!(model.source, crate::checked::Model3dSource::Empty)
+    {
         for (key, opt) in [
             (words::MODEL3D_YAW, &model.yaw),
             (words::MODEL3D_PITCH, &model.pitch),

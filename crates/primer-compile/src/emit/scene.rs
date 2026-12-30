@@ -6171,10 +6171,11 @@ impl<'p> Emit<'p> {
             Some((attribute, _, writer)) => self.gradient(&mut writing, keys, viewed, at, attribute, writer)?,
             None => Vec::new(),
         };
-        // An unassigned `image ""` or `video ""` placeholder draws a subtle
+        // An unassigned `image ""`, `video ""` or `model3d ""` placeholder draws a subtle
         // neutral surface fill when no background fill or gradient is authored.
         let is_empty_media_placeholder = element.picture_placeholder
-            || matches!(&element.video, Some(video) if matches!(video.source, crate::checked::VideoSource::Empty));
+            || matches!(&element.video, Some(video) if matches!(video.source, crate::checked::VideoSource::Empty))
+            || matches!(&element.model3d, Some(model) if matches!(model.source, crate::checked::Model3dSource::Empty));
         if is_empty_media_placeholder && background.is_none() && gradient.is_empty() {
             let fill = writing.push(keys.get("FillBase"), vec![property(parent_id, V::Uint(at))]);
             writing.push(
@@ -6986,7 +6987,9 @@ impl<'p> Emit<'p> {
             self.emit_shader_inputs(&mut writing, keys, parent_id, node, &effect.inputs, inherits, &mut canvas_bound, None);
         }
         // Native `model3d` (`Model3d`).
-        if let Some(model) = &element.model3d {
+        if let Some(model) = &element.model3d
+            && let crate::checked::Model3dSource::One(path) = &model.source
+        {
             let model_name = element.scene_name();
             let model_name = if model_name.is_empty() { crate::library::MODEL3D } else { model_name };
             let mut props = vec![
@@ -7001,7 +7004,7 @@ impl<'p> Emit<'p> {
             }
             let node = writing.push(keys.get("Model3dBase"), props);
             graphics_drawn.model3d = Some(node);
-            writing.drew_model3d(node, &model.path);
+            writing.drew_model3d(node, path);
             for (attr_key, opt, prop_name, vkind) in [
                 (words::MODEL3D_YAW, &model.yaw, "Model3dBase::yawPropertyKey", ValueKind::Number),
                 (words::MODEL3D_PITCH, &model.pitch, "Model3dBase::pitchPropertyKey", ValueKind::Number),

@@ -38,7 +38,7 @@ use super::names::Declares;
 use super::scope::Row;
 use super::types::{bare, is_poison, poison};
 use super::{Checker, Cx, Item, Member, Site};
-use crate::checked::{self as out, AttributeDecl, AttributeFrom, Canvas, CanvasInput, CanvasInputKind, CanvasInputValue, Chosen, ComponentId, Content, ElementDecl, EnumId, ForDecl, ImageFit, InputDecl, Model3d, OptionDecl, Picture, PictureChoice, PictureChoices, Press, ProgressDecl, RuntimePicture, Scene3d, Scene3dEnvironment, Scene3dEvent, Scene3dEventKind, Scene3dInput, Scene3dInputKind, Scene3dInputValue, Scheme, SelectDecl, Shader, ShaderEffect, ShaderGeometry, ShaderInput, ShaderInputKind, ShaderInputValue, ShaderPaint, Shown, SliderDecl, StyleLines, ToggleDecl, Ty, UseDecl, Video, VideoAsset, VideoAudioPolicy, VideoPoster, VideoSource, ViewNode};
+use crate::checked::{self as out, AttributeDecl, AttributeFrom, Canvas, CanvasInput, CanvasInputKind, CanvasInputValue, Chosen, ComponentId, Content, ElementDecl, EnumId, ForDecl, ImageFit, InputDecl, Model3d, Model3dSource, OptionDecl, Picture, PictureChoice, PictureChoices, Press, ProgressDecl, RuntimePicture, Scene3d, Scene3dEnvironment, Scene3dEvent, Scene3dEventKind, Scene3dInput, Scene3dInputKind, Scene3dInputValue, Scheme, SelectDecl, Shader, ShaderEffect, ShaderGeometry, ShaderInput, ShaderInputKind, ShaderInputValue, ShaderPaint, Shown, SliderDecl, StyleLines, ToggleDecl, Ty, UseDecl, Video, VideoAsset, VideoAudioPolicy, VideoPoster, VideoSource, ViewNode};
 use primer_plan::field::{Appearance, InputKind};
 use primer_plan::limits::MAX_ARMS;
 use crate::limits::{MAX_ASSET_BYTES, MAX_ASSET_MB, MAX_ASSETS_BYTES, MAX_ASSETS_MB, MAX_PICTURE_PIXELS, MAX_PICTURE_SIDE};
@@ -3333,7 +3333,7 @@ impl<'a> Checker<'a> {
         let mut shader_feedback = false;
         let mut shader_depth: Option<Shown> = None;
         let mut shader_resolution_scale: Option<Shown> = None;
-        let mut model3d_path: Option<String> = None;
+        let mut model3d_source: Option<Model3dSource> = None;
         let mut model3d_yaw: Option<Shown> = None;
         let mut model3d_pitch: Option<Shown> = None;
         let mut model3d_distance: Option<Shown> = None;
@@ -3397,8 +3397,8 @@ impl<'a> Checker<'a> {
             }
             Some(written) if model3d => {
                 given.insert(words::CONTENT_KEY, ());
-                model3d_path = self.model3d_file(file, component, written);
-                refused_shown |= model3d_path.is_none();
+                model3d_source = self.model3d_source(file, component, written);
+                refused_shown |= model3d_source.is_none();
                 None
             }
             Some(written) if scene3d => {
@@ -4449,7 +4449,7 @@ impl<'a> Checker<'a> {
                 path: loaded.path.clone(),
                 analysis: Rc::clone(&loaded.analysis),
             })
-        } else if model3d_path.is_some() {
+        } else if model3d_source.is_some() {
             Some(super::GraphicsContract::Model3d)
         } else {
             scene3d_loaded.as_ref().map(|loaded| super::GraphicsContract::Scene3d {
@@ -5062,8 +5062,8 @@ impl<'a> Checker<'a> {
             resolution_scale: shader_resolution_scale,
             inputs: shader_inputs,
         });
-        let model3d = model3d_path.map(|path| Model3d {
-            path,
+        let model3d = model3d_source.map(|source| Model3d {
+            source,
             yaw: model3d_yaw,
             pitch: model3d_pitch,
             distance: model3d_distance,
@@ -8646,6 +8646,15 @@ impl<'a> Checker<'a> {
             let message = format!("a `{tag}` at the top of a view must name an element with `{}=\"id\"`, or be nested inside an element", words::SHADER_TARGET);
             self.refuse(file, element.tag.span, ids::TAG_VALUE, message, ids::TAG_VALUE.remedy());
         }
+    }
+
+    /// Resolves a `model3d` element's model: the explicit empty placeholder
+    /// (`model3d ""`), or the one `.glb` its words name ([`Self::model3d_file`]).
+    fn model3d_source(&mut self, file: usize, component: usize, written: &'a syn::Expr) -> Option<Model3dSource> {
+        if matches!(&written.kind, syn::ExprKind::Text(path) if path.is_empty()) {
+            return Some(Model3dSource::Empty);
+        }
+        self.model3d_file(file, component, written).map(Model3dSource::One)
     }
 
     fn model3d_file(&mut self, file: usize, component: usize, written: &'a syn::Expr) -> Option<String> {

@@ -1365,6 +1365,9 @@ impl<'p> Emit<'p> {
         let mut tracks = Vec::with_capacity(keyed_attrs.len());
         for (attr_name, target, first, last) in self.m().each(keyed_attrs) {
             match target {
+                // `model3d ""` has no record to key until a file is chosen.
+                GraphicsKeyTarget::Model3d(_)
+                    if matches!(&element.model3d, Some(model) if matches!(model.source, crate::checked::Model3dSource::Empty)) => {}
                 GraphicsKeyTarget::Model3d(symbol) => {
                     let Some(local_id) = graphics.model3d else {
                         return Err(self.fault("a `model3d` animation with no `Model3dBase` record"));

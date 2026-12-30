@@ -2857,7 +2857,9 @@ fn charge_element_clone(meter: &Meter, root: &ElementDecl) -> bool {
             }
         }
         if let Some(model) = &el.model3d {
-            if !meter.charge(model.path.len().max(1)) {
+            if let crate::checked::Model3dSource::One(path) = &model.source
+                && !meter.charge(path.len().max(1))
+            {
                 return false;
             }
             for opt in [
