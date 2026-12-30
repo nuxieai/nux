@@ -3008,3 +3008,22 @@ fn empty_placeholder_model3d_compiles_as_a_box_with_no_model() {
     let refused = check_in(&[("main.pr", bare.as_str())], &[], &[], "main").expect_err("a bare model3d must be refused");
     assert_eq!(refused.refusals.iter().map(|r| r.id).collect::<Vec<_>>(), ["canvas.source"]);
 }
+
+/// `tag_library` names the library of every tag the shipped libraries
+/// declare, as they are read, and of nothing else.
+#[test]
+fn every_tag_of_a_shipped_library_names_its_library() {
+    let mut declared = 0;
+    for &(path, text) in primer_compile::library::LIBRARIES {
+        for declaration in primer_compile::read(text).file.declarations {
+            if let primer_compile::syntax::Declaration::Tag(tag) = declaration {
+                assert_eq!(primer_compile::library::tag_library(&tag.name.text), Some(path), "`{}`", tag.name.text);
+                declared += 1;
+            }
+        }
+    }
+    assert!(declared > 0);
+    for tag in ["column", "image", "video", "Card", ""] {
+        assert_eq!(primer_compile::library::tag_library(tag), None, "`{tag}`");
+    }
+}

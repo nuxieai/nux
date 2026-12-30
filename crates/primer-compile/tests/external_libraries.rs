@@ -1833,6 +1833,13 @@ component Home
         lowering.with_look(col_key, "color", "\"secret_ink\"").is_err(),
         "with_look must refuse unexported private theme token from package"
     );
+
+    // An element is inserted beside a package's style, a shipped library's
+    // tag as much as a built-in one.
+    for new in ["video \"\"", "model3d \"\"", "box\n  model3d \"\" width=20"] {
+        let rows = lowering.new_element(home_comp_id, Some(0), new).unwrap_or_else(|r| panic!("`{new}` must lower: {r:#?}"));
+        assert_eq!(rows.len(), new.lines().count(), "`{new}`");
+    }
 }
 
 #[test]

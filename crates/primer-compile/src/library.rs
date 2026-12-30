@@ -805,6 +805,14 @@ pub fn library(path: &str) -> Option<&'static str> {
     shipped(path).map(|(_, text)| text)
 }
 
+/// The path of the shipped library that declares the view tag `tag`, if one
+/// does: `"nux/graphics"` for `model3d`. A file shows such a tag only where a
+/// `use` line brings it in.
+pub fn tag_library(tag: &str) -> Option<&'static str> {
+    let declares = |text: &str| text.lines().any(|line| line.strip_prefix("tag ").and_then(|rest| rest.split_whitespace().next()) == Some(tag));
+    LIBRARIES.iter().find(|(_, text)| declares(text)).map(|(path, _)| *path) // unmetered: the shipped libraries, a fixed list
+}
+
 /// The shipped library a `use` names by `path`, if there is one: its path
 /// as the compiler ships it, and its text.
 pub(crate) fn shipped(path: &str) -> Option<(&'static str, &'static str)> {
