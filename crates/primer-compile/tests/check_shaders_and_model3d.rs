@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use primer_compile::engine_keys::{property_symbol_for_key, type_symbol_for_key};
 use primer_compile::{
     Asset, AssetKind, Header, ResolvedMedia, ResolvedPoster, check_in, check_in_with_media,
-    compile_with_scene_in, emit_for_host,
+    compile_with_scene_in, emit_for_host, emit_with_warnings,
 };
 use primer_plan::{EngineValue, SceneAsset};
 
@@ -2943,4 +2943,68 @@ component Stage
         "expected folder audio prop in scene.assets: {:?}",
         folder_host.scene.assets
     );
+}
+
+/// An explicit empty placeholder `model3d ""` compiles with no folder assets,
+/// draws what an empty `video` draws, emits no model record or asset even
+/// where its pose is set or keyed, warns `media.empty`, and maps its `"file"`
+/// look entry. A bare `model3d` stays refused.
+#[test]
+fn empty_placeholder_model3d_compiles_as_a_box_with_no_model() {
+    let main = |line: &str| {
+        let shell = program_shell(&format!("      {line}\n"));
+        // A `keyframes` block may key a pose only where a `model3d` plays it.
+        let keyed: String = ["spin", "turn"]
+            .into_iter()
+            .filter(|name| line.contains(&format!("=\"{name} ")))
+            .map(|name| {
+                let (from, to) = if name == "turn" { (" opacity=0.5", " opacity=1") } else { ("", "") };
+                format!("keyframes {name}\n  0% yaw=-20{from}\n  100% yaw=20{to}\n\n")
+            })
+            .collect();
+        shell.replacen("theme\n", &format!("{keyed}theme\n"), 1)
+    };
+    let compile = |line: &str| {
+        let main = main(line);
+        let files = [("main.pr", main.as_str())];
+        let program = check_in(&files, &[], &[], "main").unwrap_or_else(|r| panic!("`{line}` must check:\n{}", r.text(&files)));
+        let (written, warnings) = emit_with_warnings(&program, &files, &HEADER);
+        written.unwrap_or_else(|r| panic!("`{line}` must emit:\n{}", r.text(&files)));
+        let empty: Vec<String> = warnings.warnings.iter().filter(|w| w.id == "media.empty").map(|w| w.message.clone()).collect();
+        let host = emit_for_host(&program, &files, &HEADER).unwrap_or_else(|r| panic!("`{line}` must emit for the host:\n{}", r.text(&files)));
+        (host, empty)
+    };
+
+    let (video, _) = compile(r#"video "" width=260 height=160"#);
+    let (model, warned) = compile(r#"model3d "" width=260 height=160"#);
+    assert_eq!(model.plan.tables().element_objects, video.plan.tables().element_objects, "an empty model draws what an empty video draws");
+    assert!(
+        model.plan.tables().element_objects.iter().any(|o| type_symbol_for_key(o.kind) == Some("SolidColorBase")),
+        "an empty model draws the neutral fill"
+    );
+    assert_eq!(warned, ["Home has a 3D model with no file."]);
+
+    for line in [
+        r#"model3d "" width=260 height=160"#,
+        r#"model3d "" width=260 height=160 yaw=30 pitch=tilt orbit=true environment="warm""#,
+        r#"model3d "" width=260 height=160 animation="spin 1s infinite""#,
+        r#"model3d "" width=260 height=160 animation="turn 1s""#,
+        r#"if active
+        model3d "" width=260 height=160 pitch=tilt animation="spin 1s infinite" -primer-exit-animation="turn 1s""#,
+    ] {
+        let (host, warned) = compile(line);
+        assert!(host.scene.assets.is_empty(), "`{line}` must name no asset: {:?}", host.scene.assets);
+        assert!(
+            host.plan.tables().element_objects.iter().all(|o| type_symbol_for_key(o.kind) != Some("Model3dBase")),
+            "`{line}` must write no model record"
+        );
+        assert_eq!(warned.len(), 1, "`{line}` must warn once: {warned:?}");
+        let home = host.map.components.iter().find(|c| c.name == "Home").expect("Home in map");
+        let mapped = home.elements.iter().find(|e| e.tag == "model3d").expect("model3d in map");
+        assert!(mapped.looks.iter().any(|look| look.property == "file"), "`{line}` must map its file: {:?}", mapped.looks);
+    }
+
+    let bare = main("model3d width=260 height=160");
+    let refused = check_in(&[("main.pr", bare.as_str())], &[], &[], "main").expect_err("a bare model3d must be refused");
+    assert_eq!(refused.refusals.iter().map(|r| r.id).collect::<Vec<_>>(), ["canvas.source"]);
 }

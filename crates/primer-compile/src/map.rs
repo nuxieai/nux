@@ -1533,7 +1533,8 @@ impl<'p, 's, 't> Maker<'p, 's, 't> {
     /// Each property of the look `written` writes itself, on its tag, as
     /// an argument or in a part beneath it, in the order written (plus a
     /// `video`'s quoted `file` and its own `poster`, `fit`, `autoplay`,
-    /// `muted` and `loop` attributes when `is_video` is true):
+    /// `muted` and `loop` attributes when `is_video` is true, and the
+    /// `file` of an `image` or `model3d`):
     /// `attributes` are what the checker gave it, and `disabled` the
     /// element's `disabled=`. A property the checker keeps no attribute of
     /// gives nothing: one given again later, a `font` whose size and
@@ -1558,7 +1559,7 @@ impl<'p, 's, 't> Maker<'p, 's, 't> {
                 looks.push(Look { property: words::VIDEO_FILE.to_owned(), value: at(file, content.span), origin });
             }
         } else if let Some(el) = element
-            && (el.picture.is_some() || el.picture_placeholder || el.picture_choices.is_some() || el.runtime_picture.is_some())
+            && (el.picture.is_some() || el.picture_placeholder || el.picture_choices.is_some() || el.runtime_picture.is_some() || el.model3d.is_some())
             && let Some(content) = &written.content
         {
             let origin = if literal(content) {

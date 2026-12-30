@@ -6033,7 +6033,7 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                 return true;
             }
             if let Some(crate::checked::Model3d {
-                path: _,
+                source: _,
                 yaw,
                 pitch,
                 distance,

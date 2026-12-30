@@ -1156,10 +1156,20 @@ pub struct ShaderPaint {
     pub inputs: Vec<ShaderInput>,
 }
 
+/// The model a `model3d` shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Model3dSource {
+    /// `model3d ""`: an explicit empty placeholder before a `.glb` is
+    /// assigned. Emits its layout box without a model record or an asset.
+    Empty,
+    /// The path of its `.glb` file.
+    One(String),
+}
+
 /// `model3d "assets/trophy.glb" yaw=30 orbit=true`: native PBR 3D model drawable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model3d {
-    pub path: String,
+    pub source: Model3dSource,
     pub yaw: Option<Shown>,
     pub pitch: Option<Shown>,
     pub distance: Option<Shown>,

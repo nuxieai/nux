@@ -1,5 +1,6 @@
-//! `media.empty`: an `image` or `video` whose file is empty (`""`), either
-//! written directly on the element (`image ""`, `video ""`) or passed as a
+//! `media.empty`: an `image`, `video` or `model3d` whose file is empty (`""`),
+//! either written directly on the element (`image ""`, `video ""`,
+//! `model3d ""`) or, for an `image` or `video`, passed as a
 //! literal empty string through a component prop (`Card(photo="")` for
 //! `image photo`), unless guarded by a non-empty check (`if photo != ""`).
 //!
@@ -17,8 +18,8 @@ use primer_plan::Tables;
 use super::{Example, Kind, Warned};
 use crate::check::meter::Meter;
 use crate::checked::{
-    Checked, Chosen, ComponentDecl, ElementDecl, Expr, ExprKind, Fill, Read, UseDecl, VideoSource,
-    ViewNode,
+    Checked, Chosen, ComponentDecl, ElementDecl, Expr, ExprKind, Fill, Model3dSource, Read, UseDecl,
+    VideoSource, ViewNode,
 };
 use crate::refusals::{File, Mark, Seen};
 use crate::syntax::{Operator, Span};
@@ -104,7 +105,7 @@ const EXAMPLE_ASSETS: &[Asset<'static>] = &[Asset {
 
 pub(crate) const KIND: Kind = Kind {
     id: "media.empty",
-    rule: "An `image` or `video` with an empty file (`\"\"`) draws an empty box until a file is chosen.",
+    rule: "An `image`, `video` or `model3d` with an empty file (`\"\"`) draws an empty box until a file is chosen.",
     fix: "It will show as an empty box. Pick a file or remove it.",
     warned: Example {
         files: &[File { path: "main.pr", text: WARNED }],
@@ -140,7 +141,7 @@ fn span_key(span: Span) -> SpanKey {
     (span.start.line, span.start.column, span.end.line, span.end.column)
 }
 
-/// Finds every reachable `image` or `video` with an empty file (`""`), either
+/// Finds every reachable `image`, `video` or `model3d` with an empty file (`""`), either
 /// written directly on the element or passed through a prop chain from a call
 /// site in the published view tree.
 pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Warned> {
@@ -377,6 +378,10 @@ impl<'p> Walker<'p> {
                 }
                 VideoSource::One(_) | VideoSource::Choices(_, _) => {}
             }
+        }
+
+        if matches!(&element.model3d, Some(model) if matches!(model.source, Model3dSource::Empty)) {
+            self.push_direct(component, element, "a 3D model");
         }
     }
 
