@@ -373,9 +373,10 @@ impl Lowering {
         validate_builtin_element_tree(new_syn_el, &file_path)?;
 
         if !is_literal_element_tree(new_syn_el) {
-            return self.new_element_in_component_scope(snap, comp, parent, &file_path, &dedented, &preamble.font_assets);
+            return self.new_element_in_component_scope(snap, comp, parent, &file_path, new_syn_el, &dedented, &preamble.font_assets);
         }
 
+        let probe_src = library_tag_uses(new_syn_el, &[]) + &probe_src;
         let (assets, drawings) = build_probe_assets(snap, &preamble.font_assets);
         let probe_checked = check_lowering_probe(&probe_src, &preamble.aux_files, &assets, &drawings)?;
         let probe_comp = probe_checked.components.iter().find(|c| c.name.text == "_LoweringNew").ok_or_else(|| {
@@ -462,7 +463,7 @@ impl Lowering {
         };
         validate_builtin_element_tree(new_syn_el, &file_path)?;
 
-        let probe_checked = self.check_spliced_insert(snap, comp, parent, &file_path, &dedented, &preamble.font_assets)?;
+        let probe_checked = self.check_spliced_insert(snap, comp, parent, &file_path, new_syn_el, &dedented, &preamble.font_assets)?;
         let Some(emitted) = emit::emit_checked_for_insert(&probe_checked, &file_path, &comp.name.text, &self.header(snap))? else {
             return Err(refuse(
                 ids::SYNTAX_EXPECTED,
@@ -530,13 +531,17 @@ impl Lowering {
 
     /// Splices `dedented` into `comp`'s file in memory and runs `check_in` on
     /// the folder so component-scoped props, state, actions, and expressions
-    /// type-check against the real declaration.
+    /// type-check against the real declaration. A tag of a shipped library
+    /// the file does not bring in comes with its `use` line, as it does in
+    /// the edit that writes the element.
+    #[allow(clippy::too_many_arguments)]
     fn check_spliced_insert(
         &self,
         snap: &Snapshot,
         comp: &ComponentDecl,
         parent: Option<u32>,
         file_path: &str,
+        new_syn_el: &syn::Element,
         dedented: &str,
         font_assets: &[String],
     ) -> Result<Checked, Refused> {
@@ -602,6 +607,9 @@ impl Lowering {
             )
         })?;
 
+        let uses = self.parsed_sources().iter().find(|parsed| parsed.path == file_path).map_or(&[][..], |parsed| parsed.file.uses.as_slice());
+        let modified_source = library_tag_uses(new_syn_el, uses) + &modified_source;
+
         let mut found_file = false;
         let probe_files: Vec<(&str, &str)> = snap
             .files
@@ -646,16 +654,18 @@ impl Lowering {
     /// component-scoped names (props, state, actions, or dynamic expressions,
     /// e.g. a pasted button/text from the same component) by splicing it into
     /// the target component's source in memory and checking the folder.
+    #[allow(clippy::too_many_arguments)]
     fn new_element_in_component_scope(
         &self,
         snap: &Snapshot,
         comp: &ComponentDecl,
         parent: Option<u32>,
         file_path: &str,
+        new_syn_el: &syn::Element,
         dedented: &str,
         font_assets: &[String],
     ) -> Result<Vec<Vec<ElementObjectRow>>, Refused> {
-        let probe_checked = self.check_spliced_insert(snap, comp, parent, file_path, dedented, font_assets)?;
+        let probe_checked = self.check_spliced_insert(snap, comp, parent, file_path, new_syn_el, dedented, font_assets)?;
         let Some((probe_comp, lowered)) = emit::lower_checked_component_elements(&probe_checked, file_path, &comp.name.text, &self.header(snap))? else {
             return Err(refuse(
                 ids::SYNTAX_EXPECTED,
@@ -2076,6 +2086,30 @@ fn validate_builtin_element_tree(element: &syn::Element, file: &str) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Every tag of an inserted element tree ([`validate_builtin_element_tree`]).
+fn element_tree_tags(element: &syn::Element) -> Vec<&str> {
+    let mut tags = Vec::new();
+    let mut pending = vec![element];
+    while let Some(next) = pending.pop() {
+        tags.push(next.tag.text.as_str());
+        pending.extend(next.children.iter().filter_map(|child| match child {
+            Node::Element(child) => Some(child),
+            _ => None,
+        }));
+    }
+    tags
+}
+
+/// The `use` lines `element` needs that `uses` does not hold: one for each
+/// tag it writes that a shipped library declares.
+fn library_tag_uses(element: &syn::Element, uses: &[syn::Use]) -> String {
+    let brought = |tag: &str| uses.iter().any(|used| used.names.iter().any(|name| name.local().text == tag));
+    let tags: BTreeSet<&str> = element_tree_tags(element).into_iter().filter(|tag| !brought(tag)).collect();
+    tags.into_iter()
+        .filter_map(|tag| crate::library::tag_library(tag).map(|path| format!("{} {tag} {} \"{path}\"\n", words::USE, words::FROM)))
+        .collect()
 }
 
 fn is_literal_element_tree(element: &syn::Element) -> bool {
@@ -3684,6 +3718,17 @@ component Card
                 Some(layer.element),
                 "box id=\"badge\" width=12 height=12 background-color=\"ink\"",
                 1,
+            ),
+            // A shipped library's tags, which the file does not bring in.
+            (
+                Some(body.element),
+                "model3d \"\" width=260 height=160",
+                1,
+            ),
+            (
+                Some(body.element),
+                "box id=\"held\"\n  model3d \"\" width=20 height=20\n  model3d \"\" width=20 height=20",
+                3,
             ),
         ];
 
