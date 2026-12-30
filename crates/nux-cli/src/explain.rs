@@ -121,7 +121,7 @@ pub struct Recipe {
 }
 
 /// Every recipe linked across the Primer Skill family (`primer`,
-/// `interaction`, `animation-graphics`, `character`, `media`, `recording`).
+/// `experiences`, `media`, `recording`).
 pub const RECIPES: &[Recipe] = &[
     Recipe { name: "purchase", file: "docs/primer/purchase.md" },
     Recipe { name: "ask-as-you-type", file: "docs/primer/ask-as-you-type.md" },
@@ -147,7 +147,7 @@ pub const RECIPES: &[Recipe] = &[
     Recipe { name: "model3d", file: "docs/primer/model3d.md" },
     Recipe { name: "scene3d", file: "docs/primer/scene3d.md" },
     Recipe { name: "canvas", file: "docs/primer/canvas.md" },
-    Recipe { name: "text-motion", file: "skills/animation-graphics/references/text-motion.md" },
+    Recipe { name: "text-motion", file: "docs/primer/text-motion.md" },
     Recipe { name: "ask-for-a-permission", file: "docs/primer/ask-for-a-permission.md" },
     Recipe { name: "health-access", file: "docs/primer/health-access.md" },
     Recipe { name: "sign-in-and-auth", file: "docs/primer/sign-in-and-auth.md" },
