@@ -7223,3 +7223,155 @@ component Page
     assert_eq!(r.of_type("LinearAnimationBase").len(), 2, "expected 2 LinearAnimationBase timelines (tint + fade)");
     assert_eq!(r.of_type("StateMachineLayerBase").len(), 2, "expected 2 StateMachineLayerBase layers (tint + fade)");
 }
+
+/// `-primer-enter-animation` is included in `ElementDecl::keying()`, so
+/// elements that only scale, rotate, or animate background/shadow/filter/border/
+/// corners via `-primer-enter-animation` receive their required `ComponentOriginBase`
+/// and look records, and keyframes blocks played only by `-primer-enter-animation`
+/// evaluate worked frame expressions cleanly.
+#[test]
+fn enter_animation_emits_center_origin_look_records_and_worked_frame_values() {
+    let page = r##"keyframes pop
+  0% opacity=0 scale=0.2
+  100% opacity=1 scale=1
+
+keyframes spin
+  0% rotate="-35deg"
+  100% rotate="0deg"
+
+keyframes slide_only
+  0% translate="0 20" opacity=0
+  100% translate="0 0" opacity=1
+
+keyframes look_in
+  0% background-color=#111111 box-shadow="0 2 8 #00000040" filter="blur(4)" border-width=1 border-top-left-radius=12
+  100% background-color=#ffffff box-shadow="0 0 0 #00000000" filter="none" border-width=3 border-top-left-radius=4
+
+keyframes expr_only
+  0% scale=(1 / 2)
+  100% scale=1
+
+component Page
+  props
+    close: action
+  view
+    column
+      box id="scaled" width=100 height=60 -primer-enter-animation="pop 350ms ease-out"
+      box id="rotated" width=100 height=60 -primer-enter-animation="spin 350ms ease-out"
+      box id="slid" width=100 height=60 -primer-enter-animation="slide_only 350ms ease-out"
+      box id="styled" width=100 height=60 -primer-enter-animation="look_in 350ms ease-out"
+      box id="worked" width=100 height=60 -primer-enter-animation="expr_only 350ms ease-out"
+      button press=close
+        text "Close"
+"##;
+    let r = Board::of(&scene(page));
+    let named = |id: &str| {
+        (0..r.objects.len())
+            .find(|&at| matches!(r.get(at, "name"), Some(D::String(name)) if name == id))
+            .unwrap_or_else(|| panic!("missing element `{id}`"))
+    };
+    let children_of = |parent: usize, ty: &str| -> Vec<usize> {
+        r.of_type(ty)
+            .into_iter()
+            .filter(|&at| r.number(at, "parentId").map(|p| p as usize) == Some(parent))
+            .collect()
+    };
+    let origin = |id: &str| {
+        let origins = children_of(named(id), "ComponentOriginBase");
+        origins.first().map(|at| (r.number(*at, "originX"), r.number(*at, "originY"), origins.len()))
+    };
+    assert_eq!(origin("scaled"), Some((Some(0.5), Some(0.5), 1)), "scale-only enter-animation emits center origin");
+    assert_eq!(origin("rotated"), Some((Some(0.5), Some(0.5), 1)), "rotate-only enter-animation emits center origin");
+    assert_eq!(origin("worked"), Some((Some(0.5), Some(0.5), 1)), "worked-expr scale enter-animation emits center origin");
+    assert_eq!(origin("slid"), None, "translate/opacity-only enter-animation needs no origin");
+
+    let styled = named("styled");
+    assert!(!children_of(styled, "FillBase").is_empty(), "background-color/box-shadow enter-animation emits FillBase");
+    assert!(!children_of(styled, "BoxFilterBase").is_empty(), "filter enter-animation emits BoxFilterBase");
+    assert!(!children_of(styled, "StrokeBase").is_empty(), "border-width enter-animation emits StrokeBase");
+    let style = r.number(styled, "styleId").expect("styled box styleId") as usize;
+    assert_eq!(r.get(style, "linkCornerRadius"), Some(&D::Bool(false)), "unlinked corner radius enter-animation unlinks corners");
+}
+
+/// Because `ElementDecl::keying()` includes `enter_animation`, `-primer-enter-animation`
+/// participates in the same emit and check refusals as `animation=` (text-only properties
+/// on non-text boxes, runtime-bound resting values, `border-width` on `border-style="none"`,
+/// and conflicting `visibility` clocks) with zero compiler faults.
+#[test]
+fn enter_animation_participates_in_motion_and_heading_refusals() {
+    let text_only = r##"keyframes grow_text
+  0% font-size=12
+  100% font-size=20
+
+component Page
+  props
+    close: action
+  view
+    column
+      box width=100 height=40 -primer-enter-animation="grow_text 200ms"
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(text_only);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "style.text_only");
+
+    let bound_rest = r##"keyframes fade_in
+  0% opacity=0
+  100% opacity=1
+
+component Page
+  props
+    close: action
+  state dim = false
+  view
+    column
+      box width=100 height=40 opacity=(dim ? 0.5 : 1) -primer-enter-animation="fade_in 200ms"
+      button press=close
+        text "Close"
+"##;
+    let files = [("main.pr", MAIN), ("page.pr", bound_rest)];
+    let checked = primer_compile::check(&files, "main").expect("bound rest checks");
+    let err = primer_compile::emit(&checked, &HEADER).expect_err("bound rest enter-animation must refuse cleanly");
+    assert!(err.faults.is_empty(), "must not emit a compiler fault: {:?}", err.faults);
+    assert_eq!(err.refusals.len(), 1, "{:?}", err.refusals);
+    assert_eq!(err.refusals[0].id, "animation.ends_bound");
+
+    let border_none = r##"keyframes widen
+  0% border-width=1
+  100% border-width=4
+
+component Page
+  props
+    close: action
+  view
+    column
+      box width=100 height=40 border-style="none" -primer-enter-animation="widen 200ms"
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(border_none);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "keyframes.property");
+
+    let veil_conflict = r##"keyframes show_a
+  0% visibility="hidden"
+  100% visibility="visible"
+
+keyframes show_b
+  0% visibility="hidden"
+  100% visibility="visible"
+
+component Page
+  props
+    close: action
+  view
+    column animation="show_a 200ms"
+      box width=100 height=40 -primer-enter-animation="show_b 300ms"
+      button press=close
+        text "Close"
+"##;
+    let found = refusals(veil_conflict);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "keyframes.heading_overlap");
+}

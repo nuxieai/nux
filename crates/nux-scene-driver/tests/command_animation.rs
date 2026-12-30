@@ -1902,3 +1902,157 @@ component Page
     c.settle(30);
     assert!(c.last_settled && !c.last_keep_going, "exit animation settles cleanly");
 }
+
+/// Elements whose only scale or rotate comes from `-primer-enter-animation=`
+/// must still emit `ComponentOriginBase(0.5, 0.5)` so `nux-engine` pivots
+/// around the laid-out center across frame 0, mid-animation, and completion
+/// rather than scaling/rotating diagonally out of the top-left corner.
+#[test]
+fn enter_animation_scale_and_rotate_stay_centered_from_frame_zero() {
+    let page = r##"keyframes pop
+  0% scale=0.2 opacity=0
+  100% scale=1 opacity=1
+
+keyframes spin_in
+  0% rotate="-45deg" opacity=0
+  100% rotate="0deg" opacity=1
+
+component Page
+  state shown = false
+
+  action reveal
+    shown = true
+
+  view
+    column width="100%" height="100%" align-items="center" gap=16 padding-top=60
+      column id="col_pop" width="100%" align-items="center" justify-content="center" gap=8 -primer-enter-animation="pop 350ms ease-out"
+        text "Card" font-size=16
+      column id="spring_pop" width=200 height=60 align-items="center" justify-content="center" background-color=#38bdf8 -primer-enter-animation="pop 500ms -primer-spring(0.23)"
+        text "Spring" font-size=16
+      box id="delayed_pop" width=120 height=44 background-color=#a855f7 -primer-enter-animation="pop 350ms 100ms ease-out"
+      text "Hello" id="txt_pop" font-size=28 -primer-enter-animation="pop 350ms ease-out"
+      image "" id="img_pop" width=120 height=80 -primer-enter-animation="pop 350ms ease-out"
+      button id="btn_pop" width=160 height=48 align-items="center" justify-content="center" press=reveal -primer-enter-animation="pop 350ms ease-out"
+        text "Reveal" font-size=14
+      box id="rot_in" width=100 height=60 background-color=#f97316 -primer-enter-animation="spin_in 350ms ease-out"
+      if shown
+        column id="dyn_pop" width=180 height=70 align-items="center" justify-content="center" background-color=#22c55e -primer-enter-animation="pop 350ms ease-out"
+          text "Dynamic" font-size=14
+"##;
+    let files = [("main.pr", ROOT), ("page.pr", page)];
+    let (plan, names, scene) = compile_command(&files);
+    // Start at mount_only to check frame 0 immediately after driver mount + settle.
+    let mut c = Played::mounted(plan, names, scene);
+
+    let center_of = |played: &Played, id: &str| -> (f32, f32) {
+        let [x, y, w, h] = played.layout_bounds(id);
+        (x + w * 0.5, y + h * 0.5)
+    };
+    let origin_of = |played: &Played, id: &str| -> (f32, f32) {
+        let slot = played.find_layout(id) as usize;
+        (played.player.scene.transforms.origin_x[slot], played.player.scene.transforms.origin_y[slot])
+    };
+    let layout_center_of = |played: &Played, id: &str| -> (f32, f32) {
+        let slot = played.find_layout(id);
+        let [_, _, lw, lh] = common::layout_rect(&played.player.scene, slot).expect("layout rect");
+        // Compute unscaled layout top-left in world space by accumulating layout_x/layout_y up the tree.
+        let mut wx = 0.0f32;
+        let mut wy = 0.0f32;
+        let mut cur = nux::engine::NodeIdx(slot);
+        while cur.is_some() {
+            let i = cur.as_usize();
+            wx += played.player.scene.transforms.layout_x[i];
+            wy += played.player.scene.transforms.layout_y[i];
+            cur = played.player.scene.tree.parent(cur);
+        }
+        (wx + lw * 0.5, wy + lh * 0.5)
+    };
+
+    let initial_ids = ["col_pop", "spring_pop", "delayed_pop", "txt_pop", "img_pop", "btn_pop", "rot_in"];
+    for id in initial_ids {
+        assert_eq!(origin_of(&c, id), (0.5, 0.5), "{id} must have center origin (0.5, 0.5)");
+    }
+
+    // Check t=0ms (mount frame), t=50ms, t=175ms, t=350ms.
+    let expected: Vec<(&str, (f32, f32))> = initial_ids.iter().map(|&id| (id, layout_center_of(&c, id))).collect();
+    let sample_dts = [0.0f32, 0.050, 0.125, 0.175];
+    let mut elapsed_ms = 0.0f32;
+    for dt in sample_dts {
+        if dt > 0.0 {
+            c.step_dt(dt);
+            elapsed_ms += dt * 1000.0;
+        }
+        for &(id, (ex, ey)) in &expected {
+            let (cx, cy) = center_of(&c, id);
+            assert!(
+                (cx - ex).abs() < 0.5 && (cy - ey).abs() < 0.5,
+                "{id} drifted off laid-out center at t={elapsed_ms:.0}ms: got ({cx:.2}, {cy:.2}), expected ({ex:.2}, {ey:.2}), scale_x={:.3}",
+                c.scale_x(id)
+            );
+        }
+    }
+
+    // Now mount a dynamic `if` branch with `-primer-enter-animation="pop 350ms ease-out"` and verify frame 0..350ms.
+    c.tap_id("btn_pop");
+    assert_eq!(origin_of(&c, "dyn_pop"), (0.5, 0.5), "dynamic if-mounted element must have center origin (0.5, 0.5)");
+    let (dex, dey) = layout_center_of(&c, "dyn_pop");
+    let mut dyn_ms = 0.0f32;
+    for dt in [0.0f32, 0.050, 0.125, 0.175] {
+        if dt > 0.0 {
+            c.step_dt(dt);
+            dyn_ms += dt * 1000.0;
+        }
+        let (cx, cy) = center_of(&c, "dyn_pop");
+        assert!(
+            (cx - dex).abs() < 0.5 && (cy - dey).abs() < 0.5,
+            "dyn_pop drifted off laid-out center at t={dyn_ms:.0}ms: got ({cx:.2}, {cy:.2}), expected ({dex:.2}, {dey:.2}), scale_x={:.3}",
+            c.scale_x("dyn_pop")
+        );
+    }
+}
+
+/// Regression check modeled on `her-75` Splash (`text "75" ... animation="shrink 540ms ease-out"`):
+/// a centered `text` scaling from 4.8x -> 0.92x -> 1.0x must stay locked to its laid-out
+/// center from frame 0 (`mount_only`) through mid-animation and settle.
+#[test]
+fn centered_text_shrink_animation_stays_centered_from_frame_zero() {
+    let page = r##"keyframes shrink
+  0% scale=4.8 opacity=1
+  65% scale=0.92 opacity=1
+  100% scale=1 opacity=1
+
+component Page
+  view
+    column width="100%" height="100%" align-items="center" justify-content="center"
+      text "75" id="brand" font-size=39 line-height=50 text-align="center" animation="shrink 540ms ease-out"
+"##;
+    let files = [("main.pr", ROOT), ("page.pr", page)];
+    let (plan, names, scene) = compile_command(&files);
+    let mut c = Played::mounted(plan, names, scene);
+
+    let slot = c.find_layout("brand") as usize;
+    assert_eq!(
+        (c.player.scene.transforms.origin_x[slot], c.player.scene.transforms.origin_y[slot]),
+        (0.5, 0.5),
+        "brand text must have center origin (0.5, 0.5)"
+    );
+    let [_, _, lw, lh] = common::layout_rect(&c.player.scene, slot as u32).expect("layout rect");
+    let expected_cx = c.player.scene.transforms.layout_x[slot] + lw * 0.5;
+    let expected_cy = c.player.scene.transforms.layout_y[slot] + lh * 0.5;
+    assert!((expected_cx - 195.0).abs() < 1.0 && (expected_cy - 422.0).abs() < 1.0, "expected centered in 390x844, got ({expected_cx}, {expected_cy})");
+
+    let mut elapsed_ms = 0.0f32;
+    for dt in [0.0f32, 0.050, 0.125, 0.175, 0.190] {
+        if dt > 0.0 {
+            c.step_dt(dt);
+            elapsed_ms += dt * 1000.0;
+        }
+        let [x, y, w, h] = c.layout_bounds("brand");
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+        assert!(
+            (cx - expected_cx).abs() < 0.5 && (cy - expected_cy).abs() < 0.5,
+            "brand drifted at t={elapsed_ms:.0}ms: got ({cx:.2}, {cy:.2}), expected ({expected_cx:.2}, {expected_cy:.2}), scale_x={:.3}",
+            c.scale_x("brand")
+        );
+    }
+}

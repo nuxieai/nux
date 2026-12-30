@@ -801,18 +801,7 @@ impl<'a> Checker<'a> {
                                 && let Some(svg) = &el.svg
                                 && let Some(item) = items.get_mut(idx)
                             {
-                                let mut svg_anims = Vec::new();
-                                if let Some(a) = &el.animation {
-                                    svg_anims.push(a.clone());
-                                }
-                                if let Some(a) = &el.enter_animation {
-                                    svg_anims.push(a.clone());
-                                }
-                                svg_anims.extend(self.meter.each(&el.joins).cloned());
-                                if let Some(a) = &el.exit_animation {
-                                    svg_anims.push(a.clone());
-                                }
-                                svg_anims.extend(self.meter.each(&el.exit_joins).cloned());
+                                let svg_anims: Vec<Animation> = self.meter.each(el.keying()).cloned().collect();
                                 if let Some(slot) = svg_anims_all.get_mut(idx) {
                                     *slot = svg_anims;
                                 }
