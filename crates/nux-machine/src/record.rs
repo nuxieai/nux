@@ -1483,9 +1483,10 @@ impl Record {
     /// canvas previews can launch any route component directly in place.
     ///
     /// Recomputes derives, stamps any newly-true fact derives, and reconciles
-    /// task arming/disarming against the new route so route-dependent tasks
-    /// (such as an `after` task guarded by the active route) settle cleanly.
-    pub fn with_preview_route(&self, plan: &Plan, shown: Shown) -> Result<Self, Fault> {
+    /// task arming/disarming at `now` (never earlier than the record's clock)
+    /// so route-dependent tasks settle cleanly without backdating newly armed
+    /// timers.
+    pub fn with_preview_route(&self, plan: &Plan, shown: Shown, now: Moment) -> Result<Self, Fault> {
         let entry = self.entry.ok_or_else(Fault::mismatch)?;
         if self.ended.is_some() {
             return Err(Fault::mismatch());
@@ -1549,12 +1550,11 @@ impl Record {
             }
             _ => return Err(Fault::mismatch()),
         }
+        let effective_now = record.now.map_or(now, |prev| prev.max(now));
         if record.first_shown.is_none() {
-            record.first_shown = record.now.or(Some(Moment(0)));
+            record.first_shown = Some(effective_now);
         }
-        if record.now.is_none() {
-            record.now = record.first_shown;
-        }
+        record.now = Some(effective_now);
         record.unsaid = false;
         record.web_wait = None;
         record.ended = None;
@@ -1562,7 +1562,7 @@ impl Record {
         record.given = false;
         record.state.settled_presentations.clear();
         let env = Env {
-            now: Record::clock_of(record.now),
+            now: effective_now,
             known: &record.known,
         };
         let mut budget = Budget::for_limits(limits);
