@@ -690,25 +690,25 @@ fn init_nuxie_scaffolds_cloud_experience_and_check_accepts_targets_and_strict_me
     let (code, _) = call(&["init", exp_s, "--nuxie", "--platform", "standalone", "--force"]);
     assert_eq!(code, WRONG);
 
-    // 2. `nux check` passes with omitted targets and with explicit `[experience].targets`.
+    // 2. `nux check` passes with omitted targets and with explicit `[app].targets`.
     let (code, out) = call(&["check", exp_s]);
     assert_eq!(code, CLEAN, "{out}");
     fs::write(
         exp_dir.join("nux.toml"),
-        "[app]\nroot = \"main\"\nplatform = \"nuxie\"\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n",
+        "[app]\nroot = \"main\"\nplatform = \"nuxie\"\ntargets = [\"ios\", \"web\"]\n",
     )
     .unwrap();
     let (code, out) = call(&["check", exp_s]);
     assert_eq!(code, CLEAN, "nux check with valid targets failed:\n{out}");
 
-    // Invalid target pair in `nux.toml` fails `nux check` cleanly.
+    // Legacy store-pair target in `nux.toml` fails `nux check` cleanly.
     fs::write(
         exp_dir.join("nux.toml"),
-        "[app]\nroot = \"main\"\nplatform = \"nuxie\"\ntargets = [\"ios:google_play\"]\n",
+        "[app]\nroot = \"main\"\nplatform = \"nuxie\"\ntargets = [\"ios:apple_app_store\"]\n",
     )
     .unwrap();
     let (code, out) = call(&["check", exp_s]);
-    assert_eq!(code, WRONG, "invalid target pair must fail nux check:\n{out}");
+    assert_eq!(code, WRONG, "legacy store-pair target must fail nux check:\n{out}");
 
     // 3. `nux check` passes by default with unresolved `nuxie/media`, while
     //    `nux check --strict-media` fails with exit 1 and reports `missing_media`.
@@ -1260,7 +1260,7 @@ fn check_warns_on_web_only_constructs_for_native_only_targets() {
     let dir = TempDir::new("native-target-warnings");
     dir.write(
         "nux.toml",
-        "[app]\ntargets = [\"ios:apple_app_store\"]\n",
+        "[app]\ntargets = [\"ios\"]\n",
     );
     dir.write(
         "main.pr",
@@ -1304,10 +1304,10 @@ component Home
         .collect();
     assert_eq!(web_only_ids.len(), 2, "expected 2 target.web_only warnings: {out_native}");
 
-    // Adding web:web silences target.web_only warnings.
+    // Adding "web" silences target.web_only warnings.
     dir.write(
         "nux.toml",
-        "[app]\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n",
+        "[app]\ntargets = [\"ios\", \"web\"]\n",
     );
     let (code, out_mixed) = call(&["check", folder, "--json"]);
     assert_eq!(code, CLEAN, "{out_mixed}");
@@ -1315,7 +1315,7 @@ component Home
     let mixed_warnings = parsed_mixed["warnings"].as_array().expect("warnings array");
     assert!(
         mixed_warnings.iter().all(|w| w["id"].as_str() != Some("target.web_only")),
-        "web:web target must silence target.web_only: {out_mixed}"
+        "web target must silence target.web_only: {out_mixed}"
     );
 
     // `nux explain target.web_only --json` includes example targets on both warned & quiet.
@@ -1324,8 +1324,8 @@ component Home
     let explained: serde_json::Value = serde_json::from_str(&explain_json).unwrap();
     let answer = &explained["answers"][0];
     assert_eq!(answer["id"].as_str(), Some("target.web_only"), "{explain_json}");
-    assert_eq!(answer["warned"]["targets"], serde_json::json!(["ios:apple_app_store"]), "{explain_json}");
-    assert_eq!(answer["quiet"]["targets"], serde_json::json!(["ios:apple_app_store"]), "{explain_json}");
+    assert_eq!(answer["warned"]["targets"], serde_json::json!(["ios"]), "{explain_json}");
+    assert_eq!(answer["quiet"]["targets"], serde_json::json!(["ios"]), "{explain_json}");
 }
 
 #[test]
