@@ -1481,15 +1481,26 @@ impl Record {
     /// Replaces the record's active stack with a single entry presenting `shown`,
     /// keeping root slots, known resources, and derives intact so interactive
     /// canvas previews can launch any route component directly in place.
+    ///
+    /// Recomputes derives, stamps any newly-true fact derives, and reconciles
+    /// task arming/disarming against the new route so route-dependent tasks
+    /// (such as an `after` task guarded by the active route) settle cleanly.
     pub fn with_preview_route(&self, plan: &Plan, shown: Shown) -> Result<Self, Fault> {
-        let mut saved = self.save();
+        let entry = self.entry.ok_or_else(Fault::mismatch)?;
+        if self.ended.is_some() {
+            return Err(Fault::mismatch());
+        }
         let t = plan.tables();
-        match (self.router, shown) {
+        let limits = plan.limits();
+        let max_val = limits.max_value_size;
+        let mut record = self.clone();
+        match (record.router, shown) {
             (Some(slot), Shown::Entry(route)) => {
                 let row = t.stack_routes.get(route.index()).ok_or_else(Fault::mismatch)?;
                 let params = vec![Value::Text(String::new()); row.params.len as usize];
-                let next_id = saved
-                    .slots
+                let next_id = record
+                    .state
+                    .slots()
                     .get(slot.index())
                     .and_then(|value| crate::router::parts(value).map(|(_, next)| next))
                     .unwrap_or(1);
@@ -1501,38 +1512,97 @@ impl Record {
                 let next_router =
                     crate::router::change(primer_plan::RouterOp::Push, empty, Some(&place))
                         .map_err(|_| Fault::mismatch())?;
-                if let Some(target) = saved.slots.get_mut(slot.index()) {
-                    *target = next_router;
-                } else {
+                if !crate::router::holds(&next_router) {
                     return Err(Fault::mismatch());
                 }
-                saved.counter = saved.counter.max(2);
+                let measure = next_router
+                    .measure_with(max_val)
+                    .ok_or_else(Fault::mismatch)?;
+                record.state.set_slot(slot, next_router, measure);
+                let mut total: u32 = 0;
+                for value in record.state.slots() {
+                    let m = value.measure_with(max_val).ok_or_else(Fault::mismatch)?;
+                    total = total.saturating_add(m.size);
+                    if total > MAX_STATE_SIZE {
+                        return Err(Fault::mismatch());
+                    }
+                }
+                record.counter = record.counter.max(2);
+                if record.counter > MAX_OPEN_COUNTER {
+                    return Err(Fault::mismatch());
+                }
             }
             (None, Shown::Route(route)) => {
                 if !plan.goes_to(route) {
                     return Err(Fault::mismatch());
                 }
-                let id = saved.counter.max(1);
-                saved.counter = id.saturating_add(2);
-                saved.presented = vec![Presented {
+                let id = record.counter.max(1);
+                let next_counter = id.saturating_add(2);
+                if next_counter > MAX_OPEN_COUNTER {
+                    return Err(Fault::mismatch());
+                }
+                record.counter = next_counter;
+                record.presented = vec![Presented {
                     route,
                     instance: Instance(id),
                 }];
             }
             _ => return Err(Fault::mismatch()),
         }
-        if saved.first_shown.is_none() {
-            saved.first_shown = saved.now.or(Some(Moment(0)));
+        if record.first_shown.is_none() {
+            record.first_shown = record.now.or(Some(Moment(0)));
         }
-        if saved.now.is_none() {
-            saved.now = saved.first_shown;
+        if record.now.is_none() {
+            record.now = record.first_shown;
         }
-        saved.unsaid = false;
-        saved.web_wait = None;
-        saved.ended = None;
-        saved.open = true;
-        saved.given = false;
-        Self::load(plan, saved)
+        record.unsaid = false;
+        record.web_wait = None;
+        record.ended = None;
+        record.open = true;
+        record.given = false;
+        record.state.settled_presentations.clear();
+        let env = Env {
+            now: Record::clock_of(record.now),
+            known: &record.known,
+        };
+        let mut budget = Budget::for_limits(limits);
+        let res = record.state.rework(t, Some(env), true, &mut budget);
+        budget.finish(res)?;
+        let reads = record.state.reads(Some(env), &[], &[]);
+        let tasks_fired = vec![false; record.tasks.len()];
+        let own = tasks::Own { entry: Some(entry) };
+        let never_fire = |_: TaskId, _: ActionId| false;
+        let no_owed_ready = |_: TaskId| false;
+        let mut gate_blocked = false;
+        let pass = tasks::pass(
+            t,
+            &reads,
+            env.now,
+            &tasks_fired,
+            &never_fire,
+            false,
+            &no_owed_ready,
+            tasks::Phone::Either,
+            own,
+            None,
+            &mut gate_blocked,
+            &[],
+            &mut record.tasks,
+            &mut budget,
+        );
+        let _ = budget.finish(pass)?;
+        let worked = schedule(
+            t,
+            &record.state,
+            entry,
+            env,
+            &record.tasks,
+            &record.owed,
+            record.open,
+            &mut Budget::for_limits(limits),
+        );
+        record.wake = budget.finish(worked)?.wake;
+        Ok(record)
     }
 
     /// How many sends the record holds, for a transaction's limits.

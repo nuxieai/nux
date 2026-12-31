@@ -9379,25 +9379,68 @@ impl Session {
         };
         let env = self.device.alive.view.environment.clone();
         let shared_surface = self.device.alive.view.shared_surface;
-        self.device.alive.copy = Some(replaced);
-        self.device.alive.view = View {
+        let fresh_view = View {
             instances: Vec::new(),
             left: Vec::new(),
             environment: env,
             shared_surface,
         };
+        let mut items = self.world.items(&self.plan, now_moment);
+        self.merge_host_resource_items(&mut items, now_moment);
+
+        // Stage the restore against a clone first so a standalone server-extern
+        // refusal or a scheduled navigation/exit that removes `component` leaves
+        // the live session's mounted view, journey state, and rows untouched.
+        let probe_now = self.standalone_now(now_moment);
+        let probe = step_local_restore(
+            &self.plan,
+            replaced.clone(),
+            fresh_view.clone(),
+            Event {
+                now: probe_now,
+                side: Side::Client,
+                plan: self.plan.name(),
+                generation: replaced.generation(),
+                kind: EventKind::Arrive {
+                    items: items.clone(),
+                    given: Vec::new(),
+                },
+            },
+        );
+        if self.standalone && step_invokes_server_extern(&self.plan, &probe.effects, &probe.record) {
+            return Err(Status::ServerUnavailable);
+        }
+        let top_component_of = |plan: &Plan, record: Option<&Record>| -> Option<ComponentId> {
+            let tables = plan.tables();
+            let top = on_stack(record).last().copied()?;
+            match top.shown {
+                nux_machine::Shown::Entry(id) => tables.stack_routes.get(id.index()).map(|row| row.component),
+                nux_machine::Shown::Route(id) => tables.routes.get(id.index()).map(|row| row.component),
+            }
+        };
+        if probe.record.ended().is_some() || top_component_of(&self.plan, Some(&probe.record)) != Some(component) {
+            return Ok(false);
+        }
+
+        self.device.alive.copy = Some(replaced);
+        self.device.alive.view = fresh_view;
         self.journey = self.journey.saturating_add(1);
         self.forget_journey();
         self.rows.clear();
-        let mut items = self.world.items(&self.plan, now_moment);
-        self.merge_host_resource_items(&mut items, now_moment);
         self.deliver_on_side_inner(
             EventKind::Arrive { items, given: Vec::new() },
             Side::Client,
             now_moment,
             true,
         )?;
-        Ok(true)
+        let mounted = self.ended.is_none()
+            && self
+                .device
+                .alive
+                .copy
+                .as_ref()
+                .is_some_and(|copy| copy.ended().is_none() && top_component_of(&self.plan, Some(copy)) == Some(component));
+        Ok(mounted)
     }
 
     /// The plan route or stack-route id on top of the stack, or `(None, None)`
@@ -29116,5 +29159,194 @@ component Details
         assert_eq!(s.jump_to_component_for_preview(badge_id, 100), Ok(false));
         let (_, after_nested) = s.top_route_ids();
         assert_eq!(after_nested, jumped_route);
+    }
+
+    #[test]
+    fn jump_to_component_for_preview_handles_route_tasks_auto_pop_and_standalone_refusal() {
+        let component_id = |session: &Session, name: &str| -> ComponentId {
+            let t = session.plan.tables();
+            t.components
+                .iter()
+                .enumerate()
+                .find_map(|(i, row)| (t.string(row.name) == Some(name)).then(|| ComponentId(u32::try_from(i).unwrap())))
+                .unwrap_or_else(|| panic!("component `{name}` not found"))
+        };
+
+        // 1. Route-dependent `after` task (armed when `details` becomes top of `nav`)
+        //    must settle cleanly instead of failing `with_preview_route`.
+        {
+            let (mut s, _) = opened_with_names(&[(
+                "main.pr",
+                r#"
+routes nav
+  home "/"
+  details "/details"
+
+event client launch()
+
+component App
+  state pinged = false
+  derive on_details = match top(nav) { case some(e) => e.name == "details", case none => false }
+
+  on launch
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  action mark
+    pinged = true
+
+  task on_details_timer  when on_details
+    after(5s, mark)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home  presentation="cover"
+      if e.name == "details"
+        Details  presentation="push" swipe=none
+
+component Home
+  view
+    text "home"
+
+component Details
+  view
+    text "details"
+"#,
+            )]);
+            s.delivery().unwrap().start("launch", 100).unwrap();
+            let details_id = component_id(&s, "Details");
+            assert_eq!(s.jump_to_component_for_preview(details_id, 100), Ok(true));
+            let (_, jumped_route) = s.top_route_ids();
+            let jumped_comp = s.plan.tables().stack_routes[jumped_route.unwrap().index()].component;
+            assert_eq!(jumped_comp, details_id);
+        }
+
+        // 2. If an armed timer pops the previewed route during restore at `now`,
+        //    `jump_to_component_for_preview` must report `Ok(false)` and preserve
+        //    the previously mounted route rather than reporting false success.
+        {
+            let (mut s, _) = opened_with_names(&[(
+                "main.pr",
+                r#"
+routes nav
+  home "/"
+  details "/details"
+
+event client launch()
+
+component App
+  state armed = false
+
+  on launch
+    begin
+
+  action begin
+    armed = true
+    nav = push(nav, path("home"))
+
+  action auto_exit
+    nav = empty(nav)
+
+  task close_soon  when armed
+    after(1s, auto_exit)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home  presentation="cover"
+      if e.name == "details"
+        Details  presentation="push" swipe=none
+
+component Home
+  view
+    text "home"
+
+component Details
+  view
+    text "details"
+"#,
+            )]);
+            s.delivery().unwrap().start("launch", 100).unwrap();
+            let home_id = component_id(&s, "Home");
+            let details_id = component_id(&s, "Details");
+            // At t = 5_000 (> 100 + 1_000), `close_soon` fires and clears `nav`.
+            assert_eq!(s.jump_to_component_for_preview(details_id, 5_000), Ok(false));
+            let (_, still_route) = s.top_route_ids();
+            let still_comp = s.plan.tables().stack_routes[still_route.unwrap().index()].component;
+            assert_eq!(still_comp, home_id, "failed preview jump must preserve prior mounted route");
+        }
+
+        // 3. In standalone mode, if restoring the previewed route invokes a server
+        //    extern, `jump_to_component_for_preview` must return `Err(Status::ServerUnavailable)`
+        //    and preserve the prior live session untouched.
+        {
+            let (plan, _, _) = primer_compile::compile_with_scene(
+                &[(
+                    "main.pr",
+                    r#"
+routes nav
+  home "/"
+  details "/details"
+
+event client launch()
+
+shape Receipt
+  id: string
+
+send make_receipt(plan: string): Receipt  needs server
+
+component App
+  mutation saved: Receipt
+  derive on_details = match top(nav) { case some(e) => e.name == "details", case none => false }
+
+  on launch
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  action send_it
+    send saved = make_receipt(plan="yearly")
+
+  task ping_server  when on_details
+    change(send_it)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home  presentation="cover"
+      if e.name == "details"
+        Details  presentation="push" swipe=none
+
+component Home
+  view
+    text "home"
+
+component Details
+  view
+    text "details"
+"#,
+                )],
+                "main",
+                &HEADER,
+            )
+            .expect("compile");
+            let plan_bytes = primer_plan::encode_plan(plan.tables()).expect("encode");
+            let (mut s, _) = Session::open_standalone(&plan_bytes).expect("standalone open");
+            s.delivery().unwrap().start("launch", 100).unwrap();
+            let home_id = component_id(&s, "Home");
+            let details_id = component_id(&s, "Details");
+            assert_eq!(
+                s.jump_to_component_for_preview(details_id, 100),
+                Err(Status::ServerUnavailable)
+            );
+            let (_, still_route) = s.top_route_ids();
+            let still_comp = s.plan.tables().stack_routes[still_route.unwrap().index()].component;
+            assert_eq!(still_comp, home_id, "standalone refusal must preserve original mounted route");
+            assert_eq!(s.presented_count(), 1, "original mounted view must remain intact");
+        }
     }
 }
