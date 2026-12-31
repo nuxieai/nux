@@ -9328,6 +9328,78 @@ impl Session {
         Some((name, top.instance.0))
     }
 
+    /// Replaces the live stack with a single route rendering `component`,
+    /// rebuilding the client view and emitting fresh `Present` + initial `Scene`
+    /// writes so an interactive canvas board can start directly on any route.
+    /// Returns `Ok(true)` if the session now presents `component`, or `Ok(false)`
+    /// if no route in the plan renders `component` (e.g. a nested component).
+    pub fn jump_to_component_for_preview(
+        &mut self,
+        component: primer_plan::ComponentId,
+        now: i64,
+    ) -> Result<bool, Status> {
+        if self.ended.is_some() {
+            return Ok(false);
+        }
+        let t = self.plan.tables();
+        let stack = on_stack(self.device.alive.copy.as_ref());
+        if stack.len() == 1
+            && let Some(top) = stack.last().copied()
+        {
+            let top_component = match top.shown {
+                nux_machine::Shown::Entry(id) => t.stack_routes.get(id.index()).map(|row| row.component),
+                nux_machine::Shown::Route(id) => t.routes.get(id.index()).map(|row| row.component),
+            };
+            if top_component == Some(component) {
+                return Ok(true);
+            }
+        }
+        let target_shown = if self.plan.router_slot().is_some() {
+            t.stack_routes
+                .iter()
+                .position(|row| row.component == component)
+                .and_then(|idx| u32::try_from(idx).ok())
+                .map(|i| nux_machine::Shown::Entry(primer_plan::StackRouteId(i)))
+        } else {
+            t.routes.iter().enumerate().find_map(|(idx, row)| {
+                let route = primer_plan::RouteId(u32::try_from(idx).ok()?);
+                (row.component == component && self.plan.goes_to(route))
+                    .then_some(nux_machine::Shown::Route(route))
+            })
+        };
+        let Some(shown) = target_shown else {
+            return Ok(false);
+        };
+        let Some(current) = self.device.alive.copy.as_ref() else {
+            return Ok(false);
+        };
+        let now_moment = current.now().map_or(Moment(now), |prev| prev.max(Moment(now)));
+        let Ok(replaced) = current.with_preview_route(&self.plan, shown) else {
+            return Ok(false);
+        };
+        let env = self.device.alive.view.environment.clone();
+        let shared_surface = self.device.alive.view.shared_surface;
+        self.device.alive.copy = Some(replaced);
+        self.device.alive.view = View {
+            instances: Vec::new(),
+            left: Vec::new(),
+            environment: env,
+            shared_surface,
+        };
+        self.journey = self.journey.saturating_add(1);
+        self.forget_journey();
+        self.rows.clear();
+        let mut items = self.world.items(&self.plan, now_moment);
+        self.merge_host_resource_items(&mut items, now_moment);
+        self.deliver_on_side_inner(
+            EventKind::Arrive { items, given: Vec::new() },
+            Side::Client,
+            now_moment,
+            true,
+        )?;
+        Ok(true)
+    }
+
     /// The plan route or stack-route id on top of the stack, or `(None, None)`
     /// when nothing is presented or the session ended.
     pub fn top_route_ids(&self) -> (Option<primer_plan::RouteId>, Option<primer_plan::StackRouteId>) {
@@ -28964,5 +29036,85 @@ component Leaf
             s.delivery().unwrap().presentation_settled(push_child, 250).unwrap();
             assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,fade_parent,push_child,")));
         }
+    }
+
+    #[test]
+    fn jump_to_component_for_preview_switches_stack_routes_and_rejects_nested() {
+        let (mut s, _) = opened_with_names(&[(
+            "main.pr",
+            r#"
+routes nav
+  home "/"
+  details "/details"
+
+event client launch()
+
+component App
+  state count = 42
+
+  on launch
+    begin
+
+  action begin
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home  presentation="cover"
+      if e.name == "details"
+        Details  presentation="push" swipe=none
+
+component Badge
+  view
+    text "badge"
+
+component Home
+  view
+    column
+      Badge
+
+component Details
+  view
+    text "details"
+"#,
+        )]);
+        s.delivery().unwrap().start("launch", 100).unwrap();
+
+        let component_id = |session: &Session, name: &str| -> ComponentId {
+            let t = session.plan.tables();
+            t.components
+                .iter()
+                .enumerate()
+                .find_map(|(i, row)| (t.string(row.name) == Some(name)).then(|| ComponentId(u32::try_from(i).unwrap())))
+                .unwrap_or_else(|| panic!("component `{name}` not found"))
+        };
+        let home_id = component_id(&s, "Home");
+        let details_id = component_id(&s, "Details");
+        let badge_id = component_id(&s, "Badge");
+
+        // Starts on Home.
+        let (_, initial_route) = s.top_route_ids();
+        let initial_comp = s.plan.tables().stack_routes[initial_route.unwrap().index()].component;
+        assert_eq!(initial_comp, home_id);
+
+        // Jumping directly to Details replaces the stack, emits fresh Present rows, and keeps root slots.
+        assert_eq!(s.jump_to_component_for_preview(details_id, 100), Ok(true));
+        let (_, jumped_route) = s.top_route_ids();
+        let jumped_comp = s.plan.tables().stack_routes[jumped_route.unwrap().index()].component;
+        assert_eq!(jumped_comp, details_id);
+        assert_eq!(s.slot("count"), Ok(SlotValue::Number(42.0)));
+        assert!(
+            s.rows().iter().any(|row| matches!(row, Row::Present { .. })),
+            "jumping to a preview route must emit a fresh Present row"
+        );
+
+        // Already single-entry on Details: no-op returning Ok(true).
+        assert_eq!(s.jump_to_component_for_preview(details_id, 100), Ok(true));
+
+        // Nested non-route component returns Ok(false) and preserves Details.
+        assert_eq!(s.jump_to_component_for_preview(badge_id, 100), Ok(false));
+        let (_, after_nested) = s.top_route_ids();
+        assert_eq!(after_nested, jumped_route);
     }
 }
