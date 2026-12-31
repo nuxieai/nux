@@ -1737,7 +1737,7 @@ component Home
     // 2. Native + web targets: zero target.web_only warnings.
     let prog_mixed = check_with_options(
         &files,
-        CheckOptions { targets: &["ios:apple_app_store", "web:web"], ..CheckOptions::default() },
+        CheckOptions { targets: &["ios", "web"], ..CheckOptions::default() },
         "main",
     )
     .unwrap();
@@ -1745,7 +1745,7 @@ component Home
     res.unwrap();
     assert!(
         w_mixed.warnings.iter().all(|w| w.id != "target.web_only"),
-        "targets including web:web must not emit target.web_only: {w_mixed:#?}"
+        "targets including web must not emit target.web_only: {w_mixed:#?}"
     );
 
     // 3. Native-only targets: warns on popover, popovertarget, commandfor,
@@ -1753,7 +1753,7 @@ component Home
     //    (inline + keyframes), dblclick, and key — never on native-supported hover.
     let prog_native = check_with_options(
         &files,
-        CheckOptions { targets: &["ios:apple_app_store", "android:google_play"], ..CheckOptions::default() },
+        CheckOptions { targets: &["ios", "android"], ..CheckOptions::default() },
         "main",
     )
     .unwrap();
@@ -1811,7 +1811,7 @@ component Home
 "
         )
     };
-    let native = CheckOptions { targets: &["ios:apple_app_store"], ..CheckOptions::default() };
+    let native = CheckOptions { targets: &["ios"], ..CheckOptions::default() };
 
     let off_src = make_disabled_src("0 2 6 #00000030", "false");
     let off_files = [("main.pr", off_src.as_str())];

@@ -11,7 +11,7 @@
 //! host = "nuxie/workspace@1"
 //! bundle_id = "com.acme.onboarding"
 //! platform = "standalone" # or "nuxie"
-//! targets = ["ios:apple_app_store", "android:google_play"]
+//! targets = ["ios", "android"]
 //!
 //! [dependencies]
 //! "acme/kit" = { path = "./libs/kit", version = "^1.0.0" }
@@ -45,17 +45,13 @@ use primer_compile::library::{
 };
 use primer_plan::AdmissionBudget;
 
-/// Canonical supported `<runtime>:<distribution>` target pairs in registry order
-/// (mirroring `APP_PLATFORM_PAIR_REGISTRY` in `packages/models`).
-pub const SUPPORTED_TARGET_PAIRS: &[(&str, &str)] = &[
-    ("ios:apple_app_store", "iOS from the App Store"),
-    ("ios:direct", "iOS distributed directly"),
-    ("android:google_play", "Android from Google Play"),
-    ("android:amazon_appstore", "Android from the Amazon Appstore"),
-    ("android:direct", "Android distributed directly"),
-    ("macos:apple_app_store", "macOS from the App Store"),
-    ("macos:direct", "macOS distributed directly"),
-    ("web:web", "Web"),
+/// Canonical supported runtime targets in registry order
+/// (mirroring `APP_RUNTIME_REGISTRY` in `packages/models`).
+pub const SUPPORTED_TARGETS: &[(&str, &str)] = &[
+    ("ios", "iOS"),
+    ("android", "Android"),
+    ("macos", "macOS"),
+    ("web", "Web"),
 ];
 
 /// Supported top-level `nux.toml` table names.
@@ -421,32 +417,32 @@ fn normalize_export_target(subpath: &str, raw: &str, line_no: usize) -> Result<S
     Ok(joined)
 }
 
-/// Returns `true` when `pair` is a supported canonical `<runtime>:<distribution>` target.
-pub fn is_supported_target_pair(pair: &str) -> bool {
-    SUPPORTED_TARGET_PAIRS.iter().any(|(key, _)| *key == pair)
+/// Returns `true` when `target` is a supported canonical runtime target.
+pub fn is_supported_target(target: &str) -> bool {
+    SUPPORTED_TARGETS.iter().any(|(key, _)| *key == target)
 }
 
-/// Validates target pairs against [`SUPPORTED_TARGET_PAIRS`], rejecting unknown
-/// pairs and duplicates, and returns them ordered in canonical registry order.
-pub fn validate_and_order_targets(pairs: &[String]) -> Result<Vec<&'static str>, String> {
+/// Validates targets against [`SUPPORTED_TARGETS`], rejecting unknown
+/// targets and duplicates, and returns them ordered in canonical registry order.
+pub fn validate_and_order_targets(targets: &[String]) -> Result<Vec<&'static str>, String> {
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for pair in pairs {
-        let Some((_, label)) = SUPPORTED_TARGET_PAIRS
+    for target in targets {
+        let Some((_, label)) = SUPPORTED_TARGETS
             .iter()
-            .find(|(key, _)| *key == pair.as_str())
+            .find(|(key, _)| *key == target.as_str())
         else {
             return Err(format!(
-                "'{pair}' is not a supported platform; use a runtime and store, such as ios:apple_app_store for iOS from the App Store"
+                "'{target}' is not a supported platform; use a runtime target such as ios, android, macos, or web"
             ));
         };
-        if !seen.insert(pair.as_str()) {
+        if !seen.insert(target.as_str()) {
             return Err(format!("{label} is targeted twice; keep it once"));
         }
     }
-    Ok(SUPPORTED_TARGET_PAIRS
+    Ok(SUPPORTED_TARGETS
         .iter()
-        .filter(|(pair, _)| seen.contains(*pair))
-        .map(|(pair, _)| *pair)
+        .filter(|(target, _)| seen.contains(*target))
+        .map(|(target, _)| *target)
         .collect())
 }
 
@@ -455,7 +451,7 @@ pub fn validate_and_order_targets(pairs: &[String]) -> Result<Vec<&'static str>,
 pub enum TargetsEditError {
     /// The file's current `targets` no longer match what the caller read.
     Changed,
-    /// One or more requested target pairs are unknown or duplicated.
+    /// One or more requested targets are unknown or duplicated.
     Invalid(String),
     /// Existing `nux.toml` could not be parsed or safely rewritten.
     Unwritable(String),
@@ -3830,28 +3826,28 @@ catalog = "standalone"
 
     #[test]
     fn parses_app_targets_single_multiline_inline_and_dotted() {
-        let single = "[app]\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n";
+        let single = "[app]\ntargets = [\"ios\", \"web\"]\n";
         let cfg = parse_project_config(single).expect("single-line targets");
         assert_eq!(
             cfg.targets,
-            Some(vec!["ios:apple_app_store".to_owned(), "web:web".to_owned()])
+            Some(vec!["ios".to_owned(), "web".to_owned()])
         );
 
         let multi = r#"
 [app]
 root = "entry"
 targets = [
-  # iOS App Store
-  "ios:apple_app_store",
-  "android:google_play",
+  # iOS
+  "ios",
+  "android",
 ]
 "#;
         let cfg2 = parse_project_config(multi).expect("multiline targets");
         assert_eq!(
             cfg2.targets,
             Some(vec![
-                "ios:apple_app_store".to_owned(),
-                "android:google_play".to_owned(),
+                "ios".to_owned(),
+                "android".to_owned(),
             ])
         );
         assert_eq!(folder_root_source(Some(&cfg2)), "entry.pr");
@@ -3861,52 +3857,52 @@ targets = [
         let cfg3 = parse_project_config(empty).expect("explicit empty targets");
         assert_eq!(cfg3.targets, Some(Vec::new()));
 
-        let inline = "app = { root = \"main\", targets = [\"ios:apple_app_store\", \"web:web\"] }\n";
+        let inline = "app = { root = \"main\", targets = [\"ios\", \"web\"] }\n";
         let cfg4 = parse_project_config(inline).expect("inline targets");
         assert_eq!(
             cfg4.targets,
-            Some(vec!["ios:apple_app_store".to_owned(), "web:web".to_owned()])
+            Some(vec!["ios".to_owned(), "web".to_owned()])
         );
 
-        let dotted = "app.targets = [\"web:web\"]\n";
+        let dotted = "app.targets = [\"web\"]\n";
         let cfg5 = parse_project_config(dotted).expect("dotted targets");
-        assert_eq!(cfg5.targets, Some(vec!["web:web".to_owned()]));
+        assert_eq!(cfg5.targets, Some(vec!["web".to_owned()]));
 
-        let inline_multiline = "app = { targets = [\n  # web only initially\n  \"web:web\",\n] }\n";
+        let inline_multiline = "app = { targets = [\n  # web only initially\n  \"web\",\n] }\n";
         let cfg6 = parse_project_config(inline_multiline).expect("multiline array in inline table");
-        assert_eq!(cfg6.targets, Some(vec!["web:web".to_owned()]));
+        assert_eq!(cfg6.targets, Some(vec!["web".to_owned()]));
     }
 
     #[test]
     fn preserves_embedded_comments_in_multiline_targets_and_edits_inline_multiline() {
-        let pairs = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
-        let ios = "ios:apple_app_store";
-        let android = "android:google_play";
-        let web = "web:web";
+        let targets = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
+        let ios = "ios";
+        let android = "android";
+        let web = "web";
 
-        let with_comments = "[app]\nroot = \"main\"\ntargets = [\n  # Primary mobile store\n  \"ios:apple_app_store\", # App Store release\n  \"web:web\", # temporary web beta\n]\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n";
+        let with_comments = "[app]\nroot = \"main\"\ntargets = [\n  # Primary mobile\n  \"ios\", # iOS release\n  \"web\", # temporary web beta\n]\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n";
         let edited = edit_project_config_targets(
             Some(with_comments),
-            Some(&pairs(&[ios, web])),
-            &pairs(&[ios, android]),
+            Some(&targets(&[ios, web])),
+            &targets(&[ios, android]),
         )
         .unwrap()
         .unwrap();
-        assert!(edited.contains("# Primary mobile store"), "{edited}");
-        assert!(edited.contains("\"ios:apple_app_store\", # App Store release"), "{edited}");
-        assert!(edited.contains("\"android:google_play\","), "{edited}");
-        assert!(!edited.contains("\"web:web\""), "{edited}");
+        assert!(edited.contains("# Primary mobile"), "{edited}");
+        assert!(edited.contains("\"ios\", # iOS release"), "{edited}");
+        assert!(edited.contains("\"android\","), "{edited}");
+        assert!(!edited.contains("\"web\""), "{edited}");
         assert!(edited.contains("[dependencies]\n\"acme\" = \"./libs/acme\"\n"), "{edited}");
         assert_eq!(
             parse_project_config(&edited).unwrap().targets,
-            Some(pairs(&[ios, android]))
+            Some(targets(&[ios, android]))
         );
 
-        let inline_multiline = "app = { targets = [\n  # keep web comment\n  \"web:web\",\n] }\n";
+        let inline_multiline = "app = { targets = [\n  # keep web comment\n  \"web\",\n] }\n";
         let inline_edited = edit_project_config_targets(
             Some(inline_multiline),
-            Some(&pairs(&[web])),
-            &pairs(&[ios, web]),
+            Some(&targets(&[web])),
+            &targets(&[ios, web]),
         )
         .unwrap()
         .unwrap();
@@ -3917,97 +3913,100 @@ targets = [
         assert!(parsed.targets.as_ref().unwrap().contains(&web.to_owned()));
 
         assert_eq!(
-            edit_project_config_targets(Some(&inline_edited), Some(&pairs(&[web])), &pairs(&[ios, web])),
+            edit_project_config_targets(Some(&inline_edited), Some(&targets(&[web])), &targets(&[ios, web])),
             Ok(None)
         );
 
-        let multi_per_line = "[app]\ntargets = [\n  # header note\n  \"ios:apple_app_store\", \"web:web\", # pair note\n]\n";
+        let multi_per_line = "[app]\ntargets = [\n  # header note\n  \"ios\", \"web\", # target note\n]\n";
         let multi_edited = edit_project_config_targets(
             Some(multi_per_line),
-            Some(&pairs(&[ios, web])),
-            &pairs(&[ios, android]),
+            Some(&targets(&[ios, web])),
+            &targets(&[ios, android]),
         )
         .unwrap()
         .unwrap();
         assert!(multi_edited.contains("# header note"), "{multi_edited}");
-        assert!(multi_edited.contains("# pair note"), "{multi_edited}");
-        assert!(multi_edited.contains("\"ios:apple_app_store\","), "{multi_edited}");
-        assert!(multi_edited.contains("\"android:google_play\","), "{multi_edited}");
-        assert!(!multi_edited.contains("\"web:web\""), "{multi_edited}");
+        assert!(multi_edited.contains("# target note"), "{multi_edited}");
+        assert!(multi_edited.contains("\"ios\","), "{multi_edited}");
+        assert!(multi_edited.contains("\"android\","), "{multi_edited}");
+        assert!(!multi_edited.contains("\"web\""), "{multi_edited}");
         assert_eq!(
             parse_project_config(&multi_edited).unwrap().targets,
-            Some(pairs(&[ios, android]))
+            Some(targets(&[ios, android]))
         );
     }
 
     #[test]
-    fn rejects_invalid_or_duplicate_targets() {
+    fn rejects_invalid_legacy_or_duplicate_targets() {
+        assert!(parse_project_config("[app]\ntargets = [\"ios:apple_app_store\"]\n").is_err());
+        assert!(parse_project_config("[app]\ntargets = [\"android:google_play\"]\n").is_err());
+        assert!(parse_project_config("[app]\ntargets = [\"web:web\"]\n").is_err());
         assert!(parse_project_config("[app]\ntargets = [\"ios:google_play\"]\n").is_err());
-        assert!(
-            parse_project_config(
-                "[app]\ntargets = [\"ios:apple_app_store\", \"ios:apple_app_store\"]\n"
-            )
-            .is_err()
-        );
-        assert!(parse_project_config("[app]\ntargets = \"ios:apple_app_store\"\n").is_err());
-        assert!(parse_project_config("[app]\ntargets = [\"ios:apple_app_store\"\n").is_err());
-        assert!(parse_project_config("[app]\ntargets = [, \"web:web\"]\n").is_err());
+        assert!(parse_project_config("[app]\ntargets = [\"ios\", \"ios\"]\n").is_err());
+        assert!(parse_project_config("[app]\ntargets = \"ios\"\n").is_err());
+        assert!(parse_project_config("[app]\ntargets = [\"ios\"\n").is_err());
+        assert!(parse_project_config("[app]\ntargets = [, \"web\"]\n").is_err());
+        assert!(is_supported_target("ios"));
+        assert!(is_supported_target("android"));
+        assert!(is_supported_target("macos"));
+        assert!(is_supported_target("web"));
+        assert!(!is_supported_target("ios:apple_app_store"));
     }
 
     #[test]
     fn surgical_targets_editor_preserves_comments_and_sections_and_enforces_cas() {
-        let pairs = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
-        let ios = "ios:apple_app_store";
-        let android = "android:google_play";
-        let web = "web:web";
+        let targets = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
+        let ios = "ios";
+        let android = "android";
+        let web = "web";
 
-        let created = edit_project_config_targets(None, None, &pairs(&[android, ios]))
+        let created = edit_project_config_targets(None, None, &targets(&[android, ios]))
             .unwrap()
             .unwrap();
         assert_eq!(
             created,
-            "[app]\ntargets = [\"ios:apple_app_store\", \"android:google_play\"]\n"
+            "[app]\ntargets = [\"ios\", \"android\"]\n"
         );
         assert_eq!(
-            edit_project_config_targets(None, Some(&pairs(&[ios])), &pairs(&[ios])),
+            edit_project_config_targets(None, Some(&targets(&[ios])), &targets(&[ios])),
             Err(TargetsEditError::Changed)
         );
 
         let existing = "# Top comment\n[app]\nroot = \"main\" # keep\nplatform = \"nuxie\"\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n";
-        let added = edit_project_config_targets(Some(existing), None, &pairs(&[web, ios]))
+        let added = edit_project_config_targets(Some(existing), None, &targets(&[web, ios]))
             .unwrap()
             .unwrap();
         assert_eq!(
             added,
-            "# Top comment\n[app]\nroot = \"main\" # keep\nplatform = \"nuxie\"\ntargets = [\"ios:apple_app_store\", \"web:web\"]\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n"
+            "# Top comment\n[app]\nroot = \"main\" # keep\nplatform = \"nuxie\"\ntargets = [\"ios\", \"web\"]\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n"
         );
 
         assert_eq!(
-            edit_project_config_targets(Some(&added), None, &pairs(&[ios, web])),
+            edit_project_config_targets(Some(&added), None, &targets(&[ios, web])),
             Ok(None)
         );
 
         assert_eq!(
-            edit_project_config_targets(Some(&added), Some(&pairs(&[ios])), &pairs(&[android])),
+            edit_project_config_targets(Some(&added), Some(&targets(&[ios])), &targets(&[android])),
             Err(TargetsEditError::Changed)
         );
 
-        let multiline = "[app]\nroot = \"main\"\ntargets = [\n  \"ios:apple_app_store\",\n] # pinned\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n";
+        let multiline = "[app]\nroot = \"main\"\ntargets = [\n  \"ios\",\n] # pinned\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n";
         let replaced = edit_project_config_targets(
             Some(multiline),
-            Some(&pairs(&[ios])),
-            &pairs(&[android, ios]),
+            Some(&targets(&[ios])),
+            &targets(&[android, ios]),
         )
         .unwrap()
         .unwrap();
         assert_eq!(
             replaced,
-            "[app]\nroot = \"main\"\ntargets = [\"ios:apple_app_store\", \"android:google_play\"] # pinned\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n"
+            "[app]\nroot = \"main\"\ntargets = [\"ios\", \"android\"] # pinned\n\n[dependencies]\n\"acme\" = \"./libs/acme\"\n"
         );
 
         let emptied = edit_project_config_targets(
             Some(&replaced),
-            Some(&pairs(&[ios, android])),
+            Some(&targets(&[ios, android])),
             &[],
         )
         .unwrap()
@@ -4018,45 +4017,45 @@ targets = [
         );
 
         let inline = "app = { root = \"main\", platform = \"nuxie\" }\n";
-        let inline_out = edit_project_config_targets(Some(inline), None, &pairs(&[ios]))
+        let inline_out = edit_project_config_targets(Some(inline), None, &targets(&[ios]))
             .unwrap()
             .unwrap();
         assert_eq!(
             parse_project_config(&inline_out).unwrap().targets,
-            Some(pairs(&[ios]))
+            Some(targets(&[ios]))
         );
         let inline_updated = edit_project_config_targets(
             Some(&inline_out),
-            Some(&pairs(&[ios])),
-            &pairs(&[web]),
+            Some(&targets(&[ios])),
+            &targets(&[web]),
         )
         .unwrap()
         .unwrap();
         assert_eq!(
             parse_project_config(&inline_updated).unwrap().targets,
-            Some(pairs(&[web]))
+            Some(targets(&[web]))
         );
 
         let dotted = "app.root = \"main\"\n";
-        let dotted_out = edit_project_config_targets(Some(dotted), None, &pairs(&[ios]))
+        let dotted_out = edit_project_config_targets(Some(dotted), None, &targets(&[ios]))
             .unwrap()
             .unwrap();
         assert_eq!(
             dotted_out,
-            "app.root = \"main\"\napp.targets = [\"ios:apple_app_store\"]\n"
+            "app.root = \"main\"\napp.targets = [\"ios\"]\n"
         );
         assert_eq!(
             parse_project_config(&dotted_out).unwrap().targets,
-            Some(pairs(&[ios]))
+            Some(targets(&[ios]))
         );
 
         let deps_only = "[dependencies]\n\"acme\" = \"./libs/acme\"\n";
-        let deps_out = edit_project_config_targets(Some(deps_only), None, &pairs(&[web]))
+        let deps_out = edit_project_config_targets(Some(deps_only), None, &targets(&[web]))
             .unwrap()
             .unwrap();
         assert_eq!(
             deps_out,
-            "[dependencies]\n\"acme\" = \"./libs/acme\"\n\n[app]\ntargets = [\"web:web\"]\n"
+            "[dependencies]\n\"acme\" = \"./libs/acme\"\n\n[app]\ntargets = [\"web\"]\n"
         );
 
         // Editing targets on a `[lib]` manifest is refused.
@@ -4064,13 +4063,13 @@ targets = [
             edit_project_config_targets(
                 Some("[lib]\nname = \"kit\"\nversion = \"1.0.0\"\n"),
                 None,
-                &pairs(&[ios])
+                &targets(&[ios])
             ),
             Err(TargetsEditError::Unwritable(_))
         ));
 
         assert!(matches!(
-            edit_project_config_targets(Some("[invalid"), None, &pairs(&["ios:google_play"])),
+            edit_project_config_targets(Some("[invalid"), None, &targets(&["ios:apple_app_store"])),
             Err(TargetsEditError::Invalid(_))
         ));
     }
@@ -4088,7 +4087,7 @@ bundle_id = "com.acme.panel"
 platform = "standalone"
 catalog = "standalone"
 budget = "desktop"
-targets = ["web:web", "macos:direct"]
+targets = ["web", "macos"]
 
 [capabilities]
 required = ["nux/app.camera"]
@@ -4114,7 +4113,7 @@ key_id = "acme-2026"
                 r#"{"ok":true,"config":{"kind":"app","name":"acme/panel","packageVersion":"1.0.0","#,
                 r#""host":"nuxie/workspace@1","root":"entry","bundleId":"com.acme.panel","#,
                 r#""platform":"standalone","catalog":"standalone","effectiveCatalog":"standalone","#,
-                r#""budget":"desktop","hostHatches":true,"targets":["web:web","macos:direct"],"#,
+                r#""budget":"desktop","hostHatches":true,"targets":["web","macos"],"#,
                 r#""version":42,"requiredCapabilities":["nux/app.camera"],"#,
                 r#""dependencies":{"panelkit":{"path":"../shared","version":"^1.0.0","sha256":null}},"#,
                 r#""exports":null,"modules":{"mini-view":{"web":"./mini.mjs","apple":null},"#,
@@ -4338,13 +4337,13 @@ targets = ["keep-me"]
         let edited = edit_project_config_targets(
             Some(hosted),
             None,
-            &["web:web".to_owned()],
+            &["web".to_owned()],
         )
         .unwrap()
         .unwrap();
         assert!(edited.contains("[metadata.nuxie.functions.list_queue]\nentry = \"api/list_queue.ts\"\ntargets = [\"keep-me\"]\n"), "{edited}");
         let reparsed = parse_project_config(&edited).unwrap();
-        assert_eq!(reparsed.targets, Some(vec!["web:web".to_owned()]));
+        assert_eq!(reparsed.targets, Some(vec!["web".to_owned()]));
         assert_eq!(reparsed.metadata, hosted_cfg.metadata);
     }
 
@@ -4525,16 +4524,16 @@ targets = ["keep-me"]
         let with_targets = edit_project_config_targets(
             Some(meta_only),
             None,
-            &["web:web".to_owned()],
+            &["web".to_owned()],
         )
         .unwrap()
         .unwrap();
         assert_eq!(
             with_targets,
-            "[metadata.host.tool]\nentry = \"api/run.ts\"\n\n[app]\ntargets = [\"web:web\"]\n"
+            "[metadata.host.tool]\nentry = \"api/run.ts\"\n\n[app]\ntargets = [\"web\"]\n"
         );
         let reparsed_meta_only = parse_project_config(&with_targets).unwrap();
-        assert_eq!(reparsed_meta_only.targets, Some(vec!["web:web".to_owned()]));
+        assert_eq!(reparsed_meta_only.targets, Some(vec!["web".to_owned()]));
         assert!(reparsed_meta_only.metadata.is_some());
     }
 }

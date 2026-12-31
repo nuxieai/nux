@@ -213,7 +213,7 @@ pub struct CheckOptions<'a> {
     /// custom tags). Ignored unless `catalog.allows_host_features()` is `true`.
     pub host_features: crate::HostFeatures<'a>,
     /// Declared deployment targets from `nux.toml` `[app].targets`
-    /// (e.g. `["ios:apple_app_store"]`). Empty when omitted/unspecified.
+    /// (e.g. `["ios"]`). Empty when omitted/unspecified.
     pub targets: &'a [&'a str],
     /// Explicitly declared capability allowlist from `[capabilities].required`
     /// in `nux.toml`. When `Some`, or when `catalog.require_declared_capabilities`

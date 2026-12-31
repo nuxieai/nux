@@ -1098,7 +1098,7 @@ pub struct Router {
 #[repr(u8)]
 pub enum RouteSurface {
     /// Runs on the Experience's target platform(s) (native on iOS/Android, or
-    /// the customer's web app on `web:web`).
+    /// the customer's web app on `web`).
     #[default]
     Default = 0,
     /// Runs on Nuxie's hosted web runtime (`surface="web"`).

@@ -2,7 +2,7 @@
 //! `commandfor`/`command`, `font-variant-numeric`, `box-shadow` with `inset`,
 //! or desktop keyboard/pointer event handlers `key`/`keyup`/`dblclick`/`contextmenu`)
 //! used in a program whose `nux.toml` `[app].targets` explicitly lists
-//! only native platforms (no `web:*` target).
+//! only native platforms (no `"web"` target).
 
 use std::borrow::Cow;
 
@@ -74,21 +74,21 @@ component Home
 pub(crate) const KIND: Kind = Kind {
     id: "target.web_only",
     rule: "Web-DOM-only features (`popover`, `popovertarget`, `commandfor`, `font-variant-numeric`, `inset` shadows, and `key`/`keyup`/`dblclick`/`contextmenu` events) do nothing on native-only targets.",
-    fix: "Add `\"web:web\"` to `[app].targets` in `nux.toml`, or replace the web-only feature with a cross-platform Primer equivalent.",
+    fix: "Add `\"web\"` to `[app].targets` in `nux.toml`, or replace the web-only feature with a cross-platform Primer equivalent.",
     warned: Example {
         files: &[File { path: "main.pr", text: WARNED }],
         root: "main",
         at: Mark { file: "main", text: "popover=\"auto\"", nth: 0 },
         assets: &[],
-        targets: &["ios:apple_app_store"],
+        targets: &["ios"],
     },
     quiet: &[File { path: "main.pr", text: QUIET }],
 };
 
 /// Returns `true` when `targets` is explicitly declared non-empty and contains
-/// no `web:*` deployment target.
+/// no `"web"` deployment target.
 fn is_native_only_targets(targets: &[String]) -> bool {
-    !targets.is_empty() && !targets.iter().any(|t| t.starts_with("web:")) // unmetered: at most 8 supported target pairs
+    !targets.is_empty() && !targets.iter().any(|t| t == "web") // unmetered: at most 4 supported runtime targets
 }
 
 /// Returns `true` when `shown` (following only reachable `Chosen` arms for
@@ -346,7 +346,7 @@ fn inspect_element(program: &Checked, component_file: usize, element: &ElementDe
 }
 
 /// Finds every Web-DOM-only construct in a program whose declared deployment
-/// targets exclude `web:*`.
+/// targets exclude `"web"`.
 pub(crate) fn find(program: &Checked, _tables: &Tables, meter: &Meter) -> Vec<Warned> {
     if !is_native_only_targets(&program.targets) {
         return Vec::new();
