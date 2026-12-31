@@ -9374,7 +9374,8 @@ impl Session {
             return Ok(false);
         };
         let now_moment = current.now().map_or(Moment(now), |prev| prev.max(Moment(now)));
-        let Ok(replaced) = current.with_preview_route(&self.plan, shown) else {
+        let probe_now = self.standalone_now(now_moment);
+        let Ok(replaced) = current.with_preview_route(&self.plan, shown, probe_now) else {
             return Ok(false);
         };
         let env = self.device.alive.view.environment.clone();
@@ -9391,7 +9392,6 @@ impl Session {
         // Stage the restore against a clone first so a standalone server-extern
         // refusal or a scheduled navigation/exit that removes `component` leaves
         // the live session's mounted view, journey state, and rows untouched.
-        let probe_now = self.standalone_now(now_moment);
         let probe = step_local_restore(
             &self.plan,
             replaced.clone(),
@@ -29218,7 +29218,11 @@ component Details
             )]);
             s.delivery().unwrap().start("launch", 100).unwrap();
             let details_id = component_id(&s, "Details");
-            assert_eq!(s.jump_to_component_for_preview(details_id, 100), Ok(true));
+            // Jump at a later timestamp (10_000ms > 100ms + 5_000ms): the
+            // Details-only 5s timer must arm at 10_000ms rather than firing
+            // immediately from backdating to 100ms.
+            assert_eq!(s.jump_to_component_for_preview(details_id, 10_000), Ok(true));
+            assert_eq!(s.slot("pinged"), Ok(SlotValue::Bool(false)));
             let (_, jumped_route) = s.top_route_ids();
             let jumped_comp = s.plan.tables().stack_routes[jumped_route.unwrap().index()].component;
             assert_eq!(jumped_comp, details_id);
