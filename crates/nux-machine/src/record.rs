@@ -1478,6 +1478,63 @@ impl Record {
         self
     }
 
+    /// Replaces the record's active stack with a single entry presenting `shown`,
+    /// keeping root slots, known resources, and derives intact so interactive
+    /// canvas previews can launch any route component directly in place.
+    pub fn with_preview_route(&self, plan: &Plan, shown: Shown) -> Result<Self, Fault> {
+        let mut saved = self.save();
+        let t = plan.tables();
+        match (self.router, shown) {
+            (Some(slot), Shown::Entry(route)) => {
+                let row = t.stack_routes.get(route.index()).ok_or_else(Fault::mismatch)?;
+                let params = vec![Value::Text(String::new()); row.params.len as usize];
+                let next_id = saved
+                    .slots
+                    .get(slot.index())
+                    .and_then(|value| crate::router::parts(value).map(|(_, next)| next))
+                    .unwrap_or(1);
+                let place = crate::router::location(route, params, String::new());
+                let empty = Value::Record(vec![
+                    Value::List(Vec::new()),
+                    Value::Number(primer_plan::Number::saturate(next_id as f64)),
+                ]);
+                let next_router =
+                    crate::router::change(primer_plan::RouterOp::Push, empty, Some(&place))
+                        .map_err(|_| Fault::mismatch())?;
+                if let Some(target) = saved.slots.get_mut(slot.index()) {
+                    *target = next_router;
+                } else {
+                    return Err(Fault::mismatch());
+                }
+                saved.counter = saved.counter.max(2);
+            }
+            (None, Shown::Route(route)) => {
+                if !plan.goes_to(route) {
+                    return Err(Fault::mismatch());
+                }
+                let id = saved.counter.max(1);
+                saved.counter = id.saturating_add(2);
+                saved.presented = vec![Presented {
+                    route,
+                    instance: Instance(id),
+                }];
+            }
+            _ => return Err(Fault::mismatch()),
+        }
+        if saved.first_shown.is_none() {
+            saved.first_shown = saved.now.or(Some(Moment(0)));
+        }
+        if saved.now.is_none() {
+            saved.now = saved.first_shown;
+        }
+        saved.unsaid = false;
+        saved.web_wait = None;
+        saved.ended = None;
+        saved.open = true;
+        saved.given = false;
+        Self::load(plan, saved)
+    }
+
     /// How many sends the record holds, for a transaction's limits.
     pub(crate) fn room(&self) -> Room {
         Room {
