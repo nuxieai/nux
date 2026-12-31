@@ -183,6 +183,7 @@ pub struct ParsedManifest {
     pub min_engine_api: Option<u32>,
     pub experience_id: Option<String>,
     pub experience_version_id: Option<String>,
+    pub app_id: Option<String>,
     pub app_platform_id: Option<String>,
     pub environment: Option<String>,
     pub build_id: Option<String>,
@@ -447,6 +448,7 @@ fn parse_v1(
                 | "assets"
                 | "experienceId"
                 | "experienceVersionId"
+                | "appId"
                 | "appPlatformId"
                 | "environment"
                 | "buildId"
@@ -468,6 +470,7 @@ fn parse_v1(
 
     let has_any_identity = obj.contains_key("experienceId")
         || obj.contains_key("experienceVersionId")
+        || obj.contains_key("appId")
         || obj.contains_key("appPlatformId")
         || obj.contains_key("environment")
         || obj.contains_key("buildId")
@@ -476,6 +479,7 @@ fn parse_v1(
 
     let experience_id = required_non_empty_string_when_present(obj, "experienceId")?;
     let experience_version_id = required_non_empty_string_when_present(obj, "experienceVersionId")?;
+    let app_id = required_non_empty_string_when_present(obj, "appId")?;
     let app_platform_id = required_non_empty_string_when_present(obj, "appPlatformId")?;
     let environment = required_non_empty_string_when_present(obj, "environment")?;
     let build_id = required_non_empty_string_when_present(obj, "buildId")?;
@@ -506,12 +510,12 @@ fn parse_v1(
     if has_any_identity
         && (experience_id.is_none()
             || experience_version_id.is_none()
-            || app_platform_id.is_none()
+            || (app_id.is_none() && app_platform_id.is_none())
             || environment.is_none()
             || build_id.is_none())
     {
         return Err(VerifyError::InvalidManifest(
-            "identity-bound v1 publication manifest must include `experienceId`, `experienceVersionId`, `appPlatformId`, `environment`, and `buildId`".to_owned(),
+            "identity-bound v1 publication manifest must include `experienceId`, `experienceVersionId`, `appId` or `appPlatformId`, `environment`, and `buildId`".to_owned(),
         ));
     }
 
@@ -532,6 +536,7 @@ fn parse_v1(
         min_engine_api: None,
         experience_id,
         experience_version_id,
+        app_id,
         app_platform_id,
         environment,
         build_id,
@@ -839,6 +844,7 @@ fn parse_v2(
         min_engine_api,
         experience_id: None,
         experience_version_id: None,
+        app_id: None,
         app_platform_id: None,
         environment: None,
         build_id: None,

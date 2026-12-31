@@ -710,6 +710,9 @@ fn serialize_manifest(manifest: &ParsedManifest) -> OutValue {
             OutValue::String(experience_version_id.clone()),
         );
     }
+    if let Some(app_id) = &manifest.app_id {
+        obj.insert("appId".to_owned(), OutValue::String(app_id.clone()));
+    }
     if let Some(app_platform_id) = &manifest.app_platform_id {
         obj.insert(
             "appPlatformId".to_owned(),

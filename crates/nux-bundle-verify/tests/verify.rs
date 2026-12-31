@@ -1277,11 +1277,61 @@ fn parses_and_verifies_identity_bound_cloud_delivery_v1_manifests() {
     .unwrap();
     assert_eq!(verified.manifest.experience_id.as_deref(), Some("exp_1"));
     assert_eq!(verified.manifest.experience_version_id.as_deref(), Some("ver_2"));
+    assert_eq!(verified.manifest.app_id, None);
     assert_eq!(verified.manifest.app_platform_id.as_deref(), Some("plat_web"));
     assert_eq!(verified.manifest.environment.as_deref(), Some("live"));
     assert_eq!(verified.manifest.build_id.as_deref(), Some("bld_3"));
     assert_eq!(verified.manifest.version_number, Some(4));
     assert_eq!(verified.manifest.web_dom_files.len(), 3);
+
+    // App-scoped hosted web v1 manifests bind `appId` without requiring `appPlatformId`.
+    let app_scoped_manifest = format!(
+        "{{\"schema\":\"{LEGACY_PUBLICATION_SCHEMA_V1}\",\"experienceId\":\"exp_1\",\"experienceVersionId\":\"ver_2\",\"appId\":\"app_hosted_1\",\"environment\":\"live\",\"buildId\":\"bld_3\",\"plan\":{{\"key\":\"nux/p/{plan_sha}.bin\",\"sha256\":\"{plan_sha}\",\"sizeBytes\":10}},\"assets\":[],\"webBundle\":{{\"schema\":\"nuxie.nux-web-bundle.v1\",\"moduleJs\":{{\"key\":\"nux/w/{js_sha}.mjs\",\"sha256\":\"{js_sha}\",\"sizeBytes\":26}},\"stylesCss\":{{\"key\":\"nux/w/{css_sha}.css\",\"sha256\":\"{css_sha}\",\"sizeBytes\":7}},\"manifestJson\":{{\"key\":\"nux/w/{man_sha}.json\",\"sha256\":\"{man_sha}\",\"sizeBytes\":2}},\"needsWasmIslands\":false}}}}"
+    );
+    let app_scoped_sig = SignatureEnvelope::sign_manifest(
+        app_scoped_manifest.as_bytes(),
+        &kp,
+        Some("nuxie-prod"),
+        "2026-12-17T00:00:00Z",
+    )
+    .unwrap()
+    .to_canonical_json();
+    let app_scoped_verified = verify_signed_manifest(
+        app_scoped_manifest.as_bytes(),
+        app_scoped_sig.as_bytes(),
+        &[PinnedKey::with_id("nuxie-prod", kp.public_key())],
+        &VerifyPolicy {
+            size_policy: Some(ManifestSizePolicy::cloud_delivery()),
+            ..VerifyPolicy::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(app_scoped_verified.manifest.app_id.as_deref(), Some("app_hosted_1"));
+    assert_eq!(app_scoped_verified.manifest.app_platform_id, None);
+
+    // Dual `appId` + `appPlatformId` manifests parse both scope identifiers.
+    let dual_scoped_manifest = format!(
+        "{{\"schema\":\"{LEGACY_PUBLICATION_SCHEMA_V1}\",\"experienceId\":\"exp_1\",\"experienceVersionId\":\"ver_2\",\"appId\":\"app_hosted_1\",\"appPlatformId\":\"plat_web\",\"environment\":\"live\",\"buildId\":\"bld_3\",\"plan\":{{\"key\":\"nux/p/{plan_sha}.bin\",\"sha256\":\"{plan_sha}\",\"sizeBytes\":10}},\"assets\":[]}}"
+    );
+    let dual_parsed = parse_manifest(dual_scoped_manifest.as_bytes()).unwrap();
+    assert_eq!(dual_parsed.app_id.as_deref(), Some("app_hosted_1"));
+    assert_eq!(dual_parsed.app_platform_id.as_deref(), Some("plat_web"));
+
+    // Missing both `appId` and `appPlatformId` (or empty `appId`) fails closed.
+    let missing_scope = format!(
+        "{{\"schema\":\"{LEGACY_PUBLICATION_SCHEMA_V1}\",\"experienceId\":\"exp_1\",\"experienceVersionId\":\"ver_2\",\"environment\":\"live\",\"buildId\":\"bld_3\",\"plan\":{{\"key\":\"nux/p/{plan_sha}.bin\",\"sha256\":\"{plan_sha}\",\"sizeBytes\":10}},\"assets\":[]}}"
+    );
+    assert!(matches!(
+        parse_manifest(missing_scope.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
+    let empty_app_id = format!(
+        "{{\"schema\":\"{LEGACY_PUBLICATION_SCHEMA_V1}\",\"experienceId\":\"exp_1\",\"experienceVersionId\":\"ver_2\",\"appId\":\"   \",\"environment\":\"live\",\"buildId\":\"bld_3\",\"plan\":{{\"key\":\"nux/p/{plan_sha}.bin\",\"sha256\":\"{plan_sha}\",\"sizeBytes\":10}},\"assets\":[]}}"
+    );
+    assert!(matches!(
+        parse_manifest(empty_app_id.as_bytes()),
+        Err(VerifyError::InvalidManifest(_))
+    ));
 
     // Slim WASM fallback matches top-level plan & assets, and rejects mismatches.
     let wasm_manifest = format!(
