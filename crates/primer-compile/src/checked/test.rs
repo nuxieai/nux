@@ -241,7 +241,9 @@ pub enum TestDoes {
     /// `scroll "<id>" to <target>`: scrolls a `scroll` element to a 0-based
     /// snap index (when snapped) or offset in points.
     ScrollTo { element: TestElement, target: f64 },
-    /// `drag "<id>" by <x> <y>`: drags an element along its drag timeline.
+    /// `drag "<id>" by <x> <y>`: drags an element that declares
+    /// `-primer-drag-timeline=` or handles pointer drags natively (`scene3d`,
+    /// `canvas`, or `model3d` with `orbit` enabled).
     Drag { element: TestElement, x: f64, y: f64 },
     /// `pull sheet by <x> <y>`: pulls the sheet on top by points.
     PullSheet { x: f64, y: f64 },
@@ -567,6 +569,10 @@ pub struct ElementOn {
     pub has_swipedown: bool,
     /// Whether the element declares `-primer-drag-timeline=`.
     pub has_drag_timeline: bool,
+    /// Whether the element handles pointer drags natively without
+    /// `-primer-drag-timeline=` (`scene3d`, `canvas`, or `model3d` with `orbit`
+    /// enabled or dynamically bound).
+    pub pointer_draggable: bool,
     /// On a `scroll`, its scroll axis and snap mode.
     pub scroll_axis: super::ScrollAxis,
     pub scroll_snap: super::ScrollSnap,

@@ -3639,3 +3639,106 @@ test "app closes and app opens catches up overdue retry"
         failures.join("\n\n")
     );
 }
+
+#[test]
+fn drag_step_on_scene3d_canvas_and_orbit_model3d_passes_standalone_harness_without_drag_source() {
+    const SCENE3D_SCRIPT: &str = r#"
+type Inputs = {}
+type Events = {}
+
+return function(scene: Scene3D<Inputs, Events>)
+    return {}
+end
+"#;
+    const CANVAS_SCRIPT: &str = r#"
+type Inputs = {}
+
+return function(): Node<Inputs>
+    return {}
+end
+"#;
+    let main_pr = r#"use scene3d, canvas, model3d from "nux/graphics"
+
+routes nav
+  stage "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("stage"))
+  view
+    for e in stack(nav) key=e.id
+      Stage()
+
+component Stage
+  view
+    column width=320 height=640
+      scene3d "scripts/arena.luau" id="arena" width=240 height=160
+      canvas "scripts/pad.luau" id="pad" width=240 height=120
+      model3d "assets/trophy.glb" id="trophy" width=120 height=120 orbit="drag"
+
+take showcase
+  event opened
+  drag "arena" by 120 -30 from=0.25 0.5 duration=300ms
+  drag "pad" by 80 20 from=0.5 0.5 duration=250ms
+  drag "trophy" by 90 15 duration=200ms
+"#;
+    let test_pr = r#"test "drag steps on pointer-interactive graphics targets run cleanly"
+  event opened
+  expect route stage
+  drag "arena" by 120 -30
+  drag "pad" by 80 20
+  drag "trophy" by 90 15
+"#;
+
+    let files = [
+        ("main.pr", main_pr),
+        ("main.test.pr", test_pr),
+        ("scripts/arena.luau", SCENE3D_SCRIPT),
+        ("scripts/pad.luau", CANVAS_SCRIPT),
+    ];
+    let assets = [Asset {
+        path: "assets/trophy.glb",
+        kind: AssetKind::Model3d,
+        bytes: 1024,
+    }];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &assets,
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("drag targets refused:\n{}", r.text(&files)),
+    };
+
+    let tables = primer_plan::decode_plan(&built.plan).expect("decode plan");
+    let drag_sources = tables
+        .element_objects
+        .iter()
+        .filter(|obj| primer_compile::engine_keys::type_symbol_for_key(obj.kind) == Some("DragSourceBase"))
+        .count();
+    assert_eq!(drag_sources, 0, "no DragSourceBase should be emitted");
+
+    let tested = test_folder(&built, &files, "drag-pointer-targets");
+    assert_eq!(tested.len(), 2, "expected 1 test + 1 take: {tested:?}");
+    let failures: Vec<String> = tested
+        .iter()
+        .filter_map(|t| t.failure.as_ref().map(ToString::to_string))
+        .collect();
+    assert!(passed(&tested), "failures:\n{}", failures.join("\n\n"));
+    for item in &tested {
+        assert_eq!(
+            item.needs_screen.len(),
+            3,
+            "{} should report 3 drag needs_screen entries: {:?}",
+            item.name,
+            item.needs_screen
+        );
+        assert!(item.needs_screen.iter().all(|s| s.step == "drag"));
+    }
+}

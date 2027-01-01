@@ -1464,3 +1464,199 @@ fn gesture_target_refusals_cover_swipe_drag_scroll_pull_sheet_and_inputs() {
         refused_at(&[("main.pr", take_of(step).as_str())], "test.unknown_id", "main", "\"nope\"", 0);
     }
 }
+
+#[test]
+fn drag_targets_allow_scene3d_canvas_and_orbit_model3d_without_drag_timeline() {
+    const SCENE3D_SCRIPT: &str = "\
+type Inputs = {}
+type Events = {}
+
+return function(scene: Scene3D<Inputs, Events>)
+    return {}
+end
+";
+    const CANVAS_SCRIPT: &str = "\
+type Inputs = {}
+
+return function(): Node<Inputs>
+    return {}
+end
+";
+    const SHADER_WGSL: &str = "\
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+";
+
+    let assets = [Asset { path: "assets/trophy.glb", kind: AssetKind::Model3d, bytes: 1024 }];
+
+    let main_ok = r#"use scene3d, canvas, model3d from "nux/graphics"
+use scene3d as World3D from "nux/graphics"
+
+routes nav
+  stage "/"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path("stage"))
+  view
+    for e in stack(nav) key=e.id
+      Stage()
+
+component WrappedScene
+  view
+    box width=160 height=120
+      scene3d "scripts/arena.luau" id="wrapped_arena" width=160 height=120
+
+component NestedPad
+  view
+    canvas "scripts/pad.luau" id="nested_pad" width=160 height=120
+
+component Stage
+  state interactive = true
+  state show_nested = true
+  view
+    column width=320 height=640
+      scene3d "scripts/arena.luau" id="arena" width=240 height=160
+      World3D "scripts/arena.luau" id="aliased_world" width=160 height=120
+      WrappedScene() id="wrapped_panel"
+      canvas "scripts/pad.luau" id="pad" width=240 height=120
+      if show_nested
+        NestedPad()
+      model3d "assets/trophy.glb" id="trophy_drag" width=120 height=120 orbit="drag"
+      model3d "assets/trophy.glb" id="trophy_true" width=120 height=120 orbit=true
+      model3d "assets/trophy.glb" id="trophy_bound" width=120 height=120 orbit=interactive
+      model3d "assets/trophy.glb" id="trophy_const_true" width=120 height=120 orbit=(not false)
+
+take drag_all
+  event started
+  drag "arena" by 120 -40 from=0.25 0.5 duration=400ms
+  drag "aliased_world" by 40 20
+  drag "wrapped_arena" by 50 -10
+  drag "pad" by 80 30 from=0.2 0.8 duration=300ms
+  drag "nested_pad" by 60 0
+  drag "trophy_drag" by 90 15 from=0.5 0.5 duration=250ms
+  drag "trophy_true" by -60 0
+  drag "trophy_bound" by 45 10
+  drag "trophy_const_true" by 30 -15
+"#;
+
+    let test_ok = r#"test "drag works on scene3d, canvas, and orbiting model3d without drag timeline"
+  event started
+  drag "arena" by 120 -40
+  drag "aliased_world" by 40 20
+  drag "wrapped_arena" in "wrapped_panel" by 50 -10
+  drag "pad" by 80 30
+  drag "nested_pad" by 60 0
+  drag "trophy_drag" by 90 15
+  drag "trophy_true" by -60 0
+  drag "trophy_bound" by 45 10
+  drag "trophy_const_true" by 30 -15
+"#;
+
+    let files = [
+        ("main.pr", main_ok),
+        ("main.test.pr", test_ok),
+        ("scripts/arena.luau", SCENE3D_SCRIPT),
+        ("scripts/pad.luau", CANVAS_SCRIPT),
+    ];
+    let (plan, tests) = primer_compile::compile_with_tests_in(&files, &assets, &[], "main", &Header { app: "app", experience: "drag-targets", version: 1 })
+        .unwrap_or_else(|r| panic!("expected clean compile:\n{}", r.text(&files)));
+
+    // No DragSourceBase object should be emitted anywhere in the plan.
+    let drag_sources = plan
+        .tables()
+        .element_objects
+        .iter()
+        .filter(|obj| primer_compile::engine_keys::type_symbol_for_key(obj.kind) == Some("DragSourceBase"))
+        .count();
+    assert_eq!(drag_sources, 0, "native pointer-drag targets must not require or emit DragSourceBase");
+
+    // Take lowers directly to TakeAction::Drag with preserved from= and duration=.
+    let take_test = tests.iter().find(|t| t.kind == primer_compile::TestKind::Take && t.name == "drag_all").expect("drag_all take");
+    let take_program = primer_compile::lower_take(take_test).expect("lower_take");
+    let arena_step = take_program
+        .steps
+        .iter()
+        .find(|s| matches!(&s.action, primer_plan::take::TakeAction::Drag { id, .. } if id == "arena"))
+        .expect("arena drag step");
+    assert!(
+        matches!(&arena_step.action, primer_plan::take::TakeAction::Drag { id, x, y } if id == "arena" && (*x - 120.0).abs() < 1e-6 && (*y + 40.0).abs() < 1e-6),
+        "{arena_step:?}"
+    );
+    assert_eq!(arena_step.timing.from, Some((0.25, 0.5)));
+    assert_eq!(arena_step.timing.active_ms, 400);
+
+    // Non-draggable targets MUST still be refused with `step.drag_target`.
+    let main_refused_base = r#"use model3d, shader from "nux/graphics"
+
+routes nav
+  stage "/"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path("stage"))
+  action bump
+    nav = nav
+  view
+    for e in stack(nav) key=e.id
+      Stage(bump=bump)
+
+component Stage
+  props
+    bump: action
+  state interactive = true
+  view
+    column width=320 height=640
+      box id="plain"
+        text "Plain"
+      box id="swipe_only" swiperight=bump
+        text "Swipe Only"
+      model3d "assets/trophy.glb" id="trophy_no_orbit" width=120 height=120
+      model3d "assets/trophy.glb" id="trophy_orbit_false" width=120 height=120 orbit=false
+      model3d "assets/trophy.glb" id="trophy_orbit_none" width=120 height=120 orbit="none"
+      model3d "assets/trophy.glb" id="trophy_const_false" width=120 height=120 orbit=(not true)
+      model3d "assets/trophy.glb" id="trophy_and_false" width=120 height=120 orbit=(interactive and false)
+      model3d "assets/trophy.glb" id="trophy_cmp_false" width=120 height=120 orbit=(1 == 2)
+      model3d "assets/trophy.glb" id="trophy_if_false" width=120 height=120 orbit=(interactive ? false : false)
+      shader "shaders/fx.wgsl" id="fx" width=120 height=120
+"#;
+
+    for (target_id, expect_orbit_hint) in [
+        ("plain", false),
+        ("swipe_only", false),
+        ("trophy_no_orbit", true),
+        ("trophy_orbit_false", true),
+        ("trophy_orbit_none", true),
+        ("trophy_const_false", true),
+        ("trophy_and_false", true),
+        ("trophy_cmp_false", true),
+        ("trophy_if_false", true),
+        ("fx", false),
+    ] {
+        let src = format!("{main_refused_base}\ntake demo\n  event started\n  drag \"{target_id}\" by 80 0\n");
+        let check_files = [
+            ("main.pr", src.as_str()),
+            ("shaders/fx.wgsl", SHADER_WGSL),
+        ];
+        let refused = check_in(&check_files, &assets, &[], "main").expect_err(&format!("{target_id} must be refused"));
+        assert_eq!(refused.refusals.len(), 1, "{target_id}: {refused:#?}");
+        assert_eq!(refused.refusals[0].id, "step.drag_target", "{target_id}: {refused:#?}");
+        if expect_orbit_hint {
+            assert!(
+                refused.refusals[0].message.contains("model3d") && refused.refusals[0].message.contains("orbit"),
+                "{target_id}: {}",
+                refused.refusals[0].message
+            );
+        }
+    }
+}

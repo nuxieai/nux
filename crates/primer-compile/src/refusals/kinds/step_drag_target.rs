@@ -5,13 +5,14 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 425;
 
-/// `drag "<id>" by <x> <y>` targeting an element that has no
-/// `-primer-drag-timeline=`.
+/// `drag "<id>" by <x> <y>` targeting an element that neither declares
+/// `-primer-drag-timeline=` nor accepts pointer drags natively (`scene3d`,
+/// `canvas`, or `model3d` with `orbit` enabled).
 pub const STEP_DRAG_TARGET: Kind = Kind {
     id: "step.drag_target",
     unit: Unit::Place,
-    rule: "`drag \"<id>\" by <x> <y>` drags an element that declares `-primer-drag-timeline=`.",
-    fix: "Add `swiperight=` or `swipeleft=` and `-primer-drag-timeline=\"--name x\"` to the element, or remove the `drag` step.",
+    rule: "`drag \"<id>\" by <x> <y>` drags an element with `-primer-drag-timeline=`, a `scene3d`, a `canvas`, or a `model3d` with `orbit=\"drag\"` (or `orbit=true`).",
+    fix: "Add swipe handlers and `-primer-drag-timeline=\"--name x\"` to the element, enable `orbit=\"drag\"` on a `model3d`, target a `scene3d` or `canvas`, or remove the `drag` step.",
     wrong: wrong(main!("\
 routes nav
   home \"/\"

@@ -109,7 +109,8 @@ pub(crate) const WAIT: &str = "wait";
 /// `flick "feed" up`: a ballistic flick whose motion carries on.
 pub(crate) const FLICK: &str = "flick";
 
-/// `drag "card" by 120 0`: drags an element along its drag timeline.
+/// `drag "card" by 120 0`: drags an element with `-primer-drag-timeline=`,
+/// a `scene3d`, a `canvas`, or a `model3d` with `orbit` enabled.
 pub(crate) const DRAG: &str = "drag";
 
 /// `pull sheet by 0 180`: pulls the sheet on top by x and y points.
@@ -303,7 +304,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(RIGHT, Place::Step, "Direction after `swipe \"<id>\"` or `flick \"<id>\"`.", TAKE_PACING),
     word(FLICK, Place::Step, "The person flicks the element with this quoted `id` in a direction (`up`, `down`, `left`, `right`) so motion carries on.", TAKE_PACING),
     word(SCROLL, Place::Step, "The person scrolls the `scroll` element with this quoted `id` by x and y points: `scroll \"feed\" by 0 -240`.", TAKE_PACING),
-    word(DRAG, Place::Step, "The person drags the element with this quoted `id` by x and y points along its drag timeline: `drag \"card\" by 120 0`.", TAKE_PACING),
+    word(DRAG, Place::Step, "The person drags a `-primer-drag-timeline=`, `scene3d`, `canvas`, or orbiting `model3d` element by x and y points: `drag \"card\" by 120 0`.", TAKE_PACING),
     word(PULL, Place::Step, "With `sheet by <x> <y>`, pulls the sheet on top by x and y points: `pull sheet by 0 180`.", TAKE_PACING),
     word(SHEET, Place::Step, "After `pull`, names the sheet on top: `pull sheet by 0 180`.", TAKE_PACING),
     word(BY, Place::Step, "After `scroll \"<id>\"`, `drag \"<id>\"` or `pull sheet`, before the x and y point offsets.", TAKE_PACING),

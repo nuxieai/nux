@@ -2125,3 +2125,320 @@ component Home
         "Frame N draw of newly mounted if-branch canvas must contain populated 75x30 geometry: {frame_n}"
     );
 }
+
+#[test]
+fn drag_step_on_canvas_without_drag_timeline_delivers_pointer_drag_and_emits_without_sliding_box() {
+    use nux::engine::{EnginePointerEvent, NodeIdx, NodeKind, ObjectRef as EngineObjectRef, ScriptEventPayload};
+    use nux_scene_driver::surface_script_event_heard;
+    use primer_plan::Number;
+
+    const PAD_SCRIPT: &str = r#"
+type Inputs = {}
+type Events = {
+    stroked: Event<number>,
+    phases: Event<string>,
+}
+
+return function(): Node<Inputs, Events>
+    return {
+        ctx = nil,
+        startX = 0,
+        dx = 0,
+        downs = 0,
+        moves = 0,
+        ups = 0,
+        init = function(self, context)
+            self.ctx = context
+            return true
+        end,
+        pointerDown = function(self, ev)
+            ev:hit()
+            self.downs = self.downs + 1
+            self.startX = ev.position.x
+        end,
+        pointerMove = function(self, ev)
+            self.moves = self.moves + 1
+            self.dx = ev.position.x - self.startX
+        end,
+        pointerUp = function(self, ev)
+            self.ups = self.ups + 1
+            self.dx = ev.position.x - self.startX
+            if self.ctx ~= nil then
+                self.ctx:emit("stroked", math.floor(self.dx + 0.5))
+                self.ctx:emit("phases", string.format("d=%d,m=%d,u=%d", self.downs, self.moves, self.ups))
+            end
+        end,
+        draw = function(self, renderer)
+            local w = 10 + math.max(0, math.floor(self.dx + 0.5))
+            local p = Path.new()
+            p:moveTo(Vector.xy(0, 0))
+            p:lineTo(Vector.xy(w, 0))
+            p:lineTo(Vector.xy(w, 20))
+            p:lineTo(Vector.xy(0, 20))
+            p:close()
+            renderer:drawPath(p, Paint.with({ style = "fill", color = 0xff22cc88 }))
+        end,
+    }
+end
+"#;
+
+    const PAD_PR: &str = r#"use canvas from "nux/graphics"
+
+routes nav
+  pad "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("pad"))
+  view
+    for e in stack(nav) key=e.id
+      Pad()
+
+component Pad
+  state stroke_dx = 0
+  state phase_summary = "idle"
+  action on_stroked(dx: number)
+    stroke_dx = dx
+  action on_phases(summary: string)
+    phase_summary = summary
+  view
+    column width=300 height=300
+      text `Stroke: ${stroke_dx} (${phase_summary})` id="stroke_hud"
+      canvas "scripts/pad.luau" id="pad" width=240 height=180 stroked=on_stroked phases=on_phases
+
+take drag_canvas
+  event started
+  drag "pad" by 100 30 from=0.25 0.5 duration=300ms
+"#;
+
+    const PAD_TEST_PR: &str = r#"test "drag canvas compiles without drag timeline"
+  event started
+  expect route pad
+  drag "pad" by 100 30
+"#;
+
+    let files = [
+        ("main.pr", PAD_PR),
+        ("main.test.pr", PAD_TEST_PR),
+        ("scripts/pad.luau", PAD_SCRIPT),
+    ];
+
+    let (test_plan, tests) =
+        primer_compile::compile_with_tests_in(&files, &[], &[], "main", &HEADER)
+            .unwrap_or_else(|r| panic!("compile_with_tests_in failed:\n{}", r.text(&files)));
+    let drag_sources = test_plan
+        .tables()
+        .element_objects
+        .iter()
+        .filter(|obj| primer_compile::engine_keys::type_symbol_for_key(obj.kind) == Some("DragSourceBase"))
+        .count();
+    assert_eq!(drag_sources, 0, "canvas must emit zero DragSourceBase records");
+
+    let take_test = tests
+        .iter()
+        .find(|t| t.kind == primer_compile::TestKind::Take && t.name == "drag_canvas")
+        .expect("drag_canvas take");
+    let take_program = primer_compile::lower_take(take_test).expect("lower_take");
+    let (drag_id, dx, dy, from, active_ms) = take_program
+        .steps
+        .iter()
+        .find_map(|step| match &step.action {
+            primer_plan::take::TakeAction::Drag { id, x, y } if id == "pad" => {
+                Some((id.clone(), *x as f32, *y as f32, step.timing.from, step.timing.active_ms))
+            }
+            _ => None,
+        })
+        .expect("lowered TakeAction::Drag step for pad");
+    assert!((dx - 100.0).abs() < 1e-4 && (dy - 30.0).abs() < 1e-4);
+    assert_eq!(from, Some((0.25, 0.5)));
+    assert_eq!(active_ms, 300);
+
+    let (plan, names, scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("compile_with_scene_in failed:\n{}", r.text(&files)));
+
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let script_host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    let file = common::open_empty_file(
+        300.0,
+        300.0,
+        &scene.assets,
+        &mut factory,
+        Some(&script_host),
+        |asset| match asset {
+            SceneAsset::PlatformFont { .. } | SceneAsset::Font { .. } => {
+                common::AssetBytes::Bytes(FONT)
+            }
+            SceneAsset::Script { path, .. } => {
+                let src = files.iter().find(|(p, _)| *p == path).expect("script").1;
+                common::AssetBytes::Owned(compile_script_payload(src))
+            }
+            _ => common::AssetBytes::Skip,
+        },
+    );
+    let script_factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(
+        factory
+            .persistent_context()
+            .expect("PersistentFactory provides persistent_context"),
+    )));
+    let mut player = common::instantiate_player(&file, Some(&script_host), Some(&script_factory));
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    let rebuilds = Rc::new(RefCell::new(0usize));
+    player.set_driver(Some(Box::new(Driver {
+        state: Rc::clone(&state),
+        command_rebuilds: Rc::clone(&rebuilds),
+    })));
+
+    let _ = player.step(&EngineStepInput::default()).expect("init step");
+
+    let script_node = (0..player.scene.tree.slot_count())
+        .find_map(|raw| {
+            let idx = NodeIdx(raw as u32);
+            (player.scene.tree.is_idx_alive(idx)
+                && player.scene.tree.kind(idx) == NodeKind::ScriptedDrawable)
+                .then_some(idx)
+        })
+        .expect("live ScriptedDrawable node");
+    let pad_box = player.scene.tree.parent(script_node);
+    assert!(player.scene.scrolls.drag_for_node(pad_box).is_none());
+    let bounds_before = player
+        .scene
+        .node_world_bounds(pad_box.0)
+        .expect("pad bounds before drag");
+    let named_bounds = common::bounds_by_name(&player.scene, &drag_id).expect("bounds by authored id");
+    assert!(
+        (named_bounds[0] - bounds_before.min_x).abs() < 1e-4
+            && (named_bounds[1] - bounds_before.min_y).abs() < 1e-4
+            && (named_bounds[2] - bounds_before.width()).abs() < 1e-4
+            && (named_bounds[3] - bounds_before.height()).abs() < 1e-4,
+        "authored id bounds must match pad box"
+    );
+
+    let (fx, fy) = from.map_or((0.5f32, 0.5f32), |(a, b)| (a as f32, b as f32));
+    let start_x = named_bounds[0] + named_bounds[2] * fx;
+    let start_y = named_bounds[1] + named_bounds[3] * fy;
+    let end_x = start_x + dx;
+    let end_y = start_y + dy;
+
+    let down_out = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![EnginePointerEvent::Down {
+                x: start_x,
+                y: start_y,
+                pointer_id: 1,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("pointerDown");
+    assert!(down_out.pointer_hit, "pointerDown must hit canvas");
+    assert!(down_out.taken_pointer, "canvas ev:hit() must capture pointer");
+
+    let move_steps = ((active_ms as f32) / (1000.0 / 60.0)).round().max(1.0) as usize;
+    let step_dt = (active_ms as f32 / 1000.0) / move_steps as f32;
+    for i in 1..=move_steps {
+        let t = i as f32 / move_steps as f32;
+        let _ = player
+            .step(&EngineStepInput {
+                dt: step_dt,
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: start_x + dx * t,
+                    y: start_y + dy * t,
+                    dt: step_dt,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("pointerMove");
+        assert_eq!(player.scene.transforms.drag_offset(pad_box), (0.0, 0.0));
+        let bounds_mid = player.scene.node_world_bounds(pad_box.0).expect("bounds mid");
+        assert!(
+            (bounds_mid.min_x - bounds_before.min_x).abs() < 1e-4
+                && (bounds_mid.min_y - bounds_before.min_y).abs() < 1e-4,
+            "canvas box must not slide mid-drag: before={bounds_before:?}, mid={bounds_mid:?}"
+        );
+    }
+
+    let up_out = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![EnginePointerEvent::Up {
+                x: end_x,
+                y: end_y,
+                pointer_id: 1,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("pointerUp");
+    assert_eq!(
+        up_out.script_events.len(),
+        2,
+        "expected stroked + phases events from canvas pointerUp: {:?}",
+        up_out.script_events
+    );
+
+    for ev in &up_out.script_events {
+        let Some(EngineObjectRef::Id(created_id)) = ev.object else {
+            panic!("expected ScriptedDrawable ObjectRef::Id, got {:?}", ev.object);
+        };
+        let (instance, comp) = state.borrow().top();
+        let value = match &ev.payload {
+            ScriptEventPayload::None => None,
+            ScriptEventPayload::Bool(b) => Some(Value::Bool(*b)),
+            ScriptEventPayload::Number(n) => Number::new(*n).map(Value::Number),
+            ScriptEventPayload::String(s) => Some(Value::text(s.as_str())),
+        };
+        let kind = {
+            let s = state.borrow();
+            surface_script_event_heard(&s.plan, &s.view, comp, instance, created_id, &ev.name, value)
+                .unwrap_or_else(|e| panic!("surface_script_event_heard({}) failed: {e:?}", ev.name))
+        };
+        state.borrow_mut().deliver(kind);
+    }
+    let _ = player
+        .step(&EngineStepInput { dt: 1.0 / 60.0, ..EngineStepInput::default() })
+        .expect("apply HUD update");
+
+    // Verify Primer state updated from canvas outbound events AND canvas redrew with updated stroke width (10 + 100 = 110).
+    let hud_text = {
+        let s = state.borrow();
+        let (instance, comp) = s.top();
+        let t = s.plan.tables();
+        let obj = s.names.object(comp, "stroke_hud").expect("stroke_hud");
+        let inst_view = s
+            .view
+            .instances
+            .iter()
+            .find(|one| one.instance == instance)
+            .and_then(|one| one.state.as_ref())
+            .expect("instance state");
+        let binding_idx = t
+            .bindings_of(comp)
+            .unwrap()
+            .iter()
+            .position(|b| b.object == obj && t.string(b.key) == Some("text"))
+            .expect("text binding");
+        match inst_view.written.get(binding_idx).and_then(Option::as_ref) {
+            Some(Value::Text(text)) => text.as_str().to_owned(),
+            other => panic!("expected text binding, got {other:?}"),
+        }
+    };
+    assert_eq!(hud_text, format!("Stroke: 100 (d=1,m={move_steps},u=1)"));
+
+    let frame = common::draw_canonical_stream_with_factory(&mut player, &mut factory);
+    assert!(
+        frame.contains("ff22cc88") && frame.contains("(110,20)"),
+        "canvas must draw updated 110px stroke width after drag: {frame}"
+    );
+
+    assert_eq!(player.scene.transforms.drag_offset(pad_box), (0.0, 0.0));
+    let bounds_after = player.scene.node_world_bounds(pad_box.0).expect("bounds after");
+    assert!(
+        (bounds_after.min_x - bounds_before.min_x).abs() < 1e-4
+            && (bounds_after.min_y - bounds_before.min_y).abs() < 1e-4,
+        "canvas box must stay stationary after lift: before={bounds_before:?}, after={bounds_after:?}"
+    );
+}

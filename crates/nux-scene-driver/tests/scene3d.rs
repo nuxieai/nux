@@ -2059,3 +2059,439 @@ component CrateTuner
         .borrow();
     assert!((tw.local_pos[0][0] - 2.0).abs() < 1e-4);
 }
+
+#[test]
+fn drag_step_on_scene3d_without_drag_timeline_delivers_pointer_drag_without_sliding_box() {
+    const DRAG_PR: &str = r#"use scene3d from "nux/graphics"
+
+routes nav
+  arena "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("arena"))
+  view
+    for e in stack(nav) key=e.id
+      Arena()
+
+component Arena
+  state drag_dx = 0
+  state phase_summary = "idle"
+  action on_dragged(dx: number)
+    drag_dx = dx
+  action on_phases(summary: string)
+    phase_summary = summary
+  view
+    column width=320 height=480
+      text `Dragged: ${drag_dx} (${phase_summary})` id="drag_hud"
+      scene3d "scripts/drag_arena.luau" id="arena" width=320 height=320 dragged=on_dragged phases=on_phases
+
+take drag_scene3d
+  event started
+  drag "arena" by 120 -40 from=0.25 0.5 duration=300ms
+"#;
+
+    const DRAG_TEST_PR: &str = r#"test "drag scene3d compiles without drag timeline"
+  event started
+  expect route arena
+  drag "arena" by 120 -40
+"#;
+
+    const DRAG_LUAU: &str = r#"
+type Inputs = {}
+
+type Events = {
+    dragged: Event<number>,
+    phases: Event<string>,
+}
+
+return function(scene: Scene3D<Inputs, Events>)
+    local cube = scene:spawn(Mesh3D.box(1, 1, 1), { tag = "hero" })
+    scene.camera:setPosition(vector.create(0, 0, 5))
+    scene.camera:lookAt(vector.create(0, 0, 0))
+
+    local start_x = 0
+    local start_y = 0
+    local down_count = 0
+    local move_count = 0
+    local up_count = 0
+    local total_dx = 0
+
+    return {
+        pointerDown = function(self: Inputs, ev: PointerEvent)
+            down_count += 1
+            start_x = ev.x
+            start_y = ev.y
+            ev:consume()
+        end,
+        pointerMove = function(self: Inputs, ev: PointerEvent)
+            move_count += 1
+            total_dx = ev.x - start_x
+            cube:setPosition(vector.create(total_dx * 0.01, (ev.y - start_y) * -0.01, 0))
+        end,
+        pointerUp = function(self: Inputs, ev: PointerEvent)
+            up_count += 1
+            total_dx = ev.x - start_x
+            scene:emit("dragged", math.floor(total_dx + 0.5))
+            scene:emit("phases", string.format("d=%d,m=%d,u=%d", down_count, move_count, up_count))
+        end,
+    }
+end
+"#;
+
+    let files = [
+        ("main.pr", DRAG_PR),
+        ("main.test.pr", DRAG_TEST_PR),
+        ("scripts/drag_arena.luau", DRAG_LUAU),
+    ];
+
+    // Compile both tests/takes and scene assets without any `swipe*` or `-primer-drag-timeline=`.
+    let (test_plan, tests) =
+        primer_compile::compile_with_tests_in(&files, &[], &[], "main", &HEADER)
+            .unwrap_or_else(|r| panic!("compile_with_tests_in failed:\n{}", r.text(&files)));
+    let drag_sources = test_plan
+        .tables()
+        .element_objects
+        .iter()
+        .filter(|obj| primer_compile::engine_keys::type_symbol_for_key(obj.kind) == Some("DragSourceBase"))
+        .count();
+    assert_eq!(drag_sources, 0, "scene3d must emit zero DragSourceBase records");
+
+    let take_test = tests
+        .iter()
+        .find(|t| t.kind == primer_compile::TestKind::Take && t.name == "drag_scene3d")
+        .expect("drag_scene3d take");
+    let take_program = primer_compile::lower_take(take_test).expect("lower_take");
+    let (drag_id, dx, dy, from, active_ms) = take_program
+        .steps
+        .iter()
+        .find_map(|step| match &step.action {
+            primer_plan::take::TakeAction::Drag { id, x, y } => {
+                Some((id.clone(), *x as f32, *y as f32, step.timing.from, step.timing.active_ms))
+            }
+            _ => None,
+        })
+        .expect("lowered TakeAction::Drag step");
+    assert_eq!(drag_id, "arena");
+    assert!((dx - 120.0).abs() < 1e-4 && (dy + 40.0).abs() < 1e-4);
+    assert_eq!(from, Some((0.25, 0.5)));
+    assert_eq!(active_ms, 300);
+
+    let (plan, names, compiled_scene) =
+        compile_with_scene_in(&files, &[], &[], "main", &HEADER)
+            .unwrap_or_else(|r| panic!("compile_with_scene_in failed:\n{}", r.text(&files)));
+
+    let mut file = EngineFile::new_empty(320.0, 480.0).expect("new_empty");
+    for asset in &compiled_scene.assets {
+        if let SceneAsset::Script { path } = asset {
+            let src = files.iter().find(|(p, _)| *p == path).expect("script").1;
+            let bc = compile_script_asset(src).expect("compile luau");
+            file.register_script(path.as_str(), bc);
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    let mut player = file.instantiate(0).expect("instantiate");
+    player.set_driver(Some(Box::new(TestDriver { state: Rc::clone(&state) })));
+
+    player
+        .step(&EngineStepInput { dt: 1.0 / 60.0, ..EngineStepInput::default() })
+        .expect("init step");
+
+    let (s3_node, s3_id) = find_first_scene3d(&player.scene);
+    let arena_box = player.scene.tree.parent(s3_node);
+    assert!(
+        player.scene.scrolls.drag_for_node(arena_box).is_none(),
+        "scene3d box must have no DragSource registered in ScrollTable"
+    );
+    let bounds_before = player
+        .scene
+        .node_world_bounds(arena_box.0)
+        .expect("arena bounds before drag");
+    let named_bounds = common::bounds_by_name(&player.scene, &drag_id).expect("arena bounds by authored id");
+    assert!(
+        (named_bounds[0] - bounds_before.min_x).abs() < 1e-4
+            && (named_bounds[1] - bounds_before.min_y).abs() < 1e-4
+            && (named_bounds[2] - bounds_before.width()).abs() < 1e-4
+            && (named_bounds[3] - bounds_before.height()).abs() < 1e-4,
+        "authored id bounds must match scene3d box"
+    );
+
+    // Drive the compiled TakeAction::Drag pointer path (matching NuxTakePlayer):
+    // pointerDown at from=(0.25, 0.5) -> interpolated pointerMove steps over active_ms -> pointerUp at start + (dx, dy).
+    let (fx, fy) = from.map_or((0.5f32, 0.5f32), |(a, b)| (a as f32, b as f32));
+    let start_x = named_bounds[0] + named_bounds[2] * fx;
+    let start_y = named_bounds[1] + named_bounds[3] * fy;
+    let end_x = start_x + dx;
+    let end_y = start_y + dy;
+
+    let down_out = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![EnginePointerEvent::Down {
+                x: start_x,
+                y: start_y,
+                pointer_id: 1,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("pointerDown step");
+    assert!(down_out.pointer_hit, "pointerDown must hit scene3d");
+    assert!(down_out.taken_pointer, "scene3d ev:consume() must capture pointer");
+
+    let move_steps = ((active_ms as f32) / (1000.0 / 60.0)).round().max(1.0) as usize;
+    let step_dt = (active_ms as f32 / 1000.0) / move_steps as f32;
+    for i in 1..=move_steps {
+        let t = i as f32 / move_steps as f32;
+        let mx = start_x + (end_x - start_x) * t;
+        let my = start_y + (end_y - start_y) * t;
+        let _ = player
+            .step(&EngineStepInput {
+                dt: step_dt,
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: mx,
+                    y: my,
+                    dt: step_dt,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("pointerMove step");
+
+        // Box must NEVER translate sideways during drag.
+        assert_eq!(
+            player.scene.transforms.drag_offset(arena_box),
+            (0.0, 0.0),
+            "scene3d box must not accumulate DragSource translation mid-drag"
+        );
+        let bounds_mid = player.scene.node_world_bounds(arena_box.0).expect("bounds mid");
+        assert!(
+            (bounds_mid.min_x - bounds_before.min_x).abs() < 1e-4
+                && (bounds_mid.min_y - bounds_before.min_y).abs() < 1e-4,
+            "scene3d box must not slide mid-drag: before={bounds_before:?}, mid={bounds_mid:?}"
+        );
+    }
+
+    let up_out = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![EnginePointerEvent::Up {
+                x: end_x,
+                y: end_y,
+                pointer_id: 1,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("pointerUp step");
+    assert!(
+        player.scene.scene3d.entry(s3_id).expect("scene3d").last_error.is_none(),
+        "unexpected Luau error: {:?}",
+        player.scene.scene3d.entry(s3_id).expect("scene3d").last_error
+    );
+    assert_eq!(up_out.script_events.len(), 2, "expected dragged + phases events: {:?}", up_out.script_events);
+
+    for ev in &up_out.script_events {
+        let Some(EngineObjectRef::Id(created_id)) = ev.object else {
+            panic!("expected Scene3d ObjectRef::Id, got {:?}", ev.object);
+        };
+        state.borrow_mut().forward_script_event(created_id, &ev.name, &ev.payload);
+    }
+    player
+        .step(&EngineStepInput { dt: 1.0 / 60.0, ..EngineStepInput::default() })
+        .expect("apply HUD update");
+
+    assert_eq!(
+        state.borrow().bound_text("drag_hud"),
+        format!("Dragged: 120 (d=1,m={move_steps},u=1)"),
+        "Primer HUD must reflect Luau pointerDown -> {move_steps}x pointerMove -> pointerUp"
+    );
+    // Box position stays locked after lift too (zero spring-back).
+    assert_eq!(player.scene.transforms.drag_offset(arena_box), (0.0, 0.0));
+    let bounds_after = player.scene.node_world_bounds(arena_box.0).expect("bounds after");
+    assert!(
+        (bounds_after.min_x - bounds_before.min_x).abs() < 1e-4
+            && (bounds_after.min_y - bounds_before.min_y).abs() < 1e-4,
+        "scene3d box must stay stationary after lift: before={bounds_before:?}, after={bounds_after:?}"
+    );
+}
+
+#[test]
+fn drag_step_on_model3d_orbit_without_drag_timeline_rotates_model_without_sliding_box() {
+    const MODEL_PR: &str = r#"use model3d from "nux/graphics"
+
+routes nav
+  stage "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("stage"))
+  view
+    for e in stack(nav) key=e.id
+      Stage()
+
+component Stage
+  view
+    column width=320 height=480
+      model3d "assets/trophy.glb" id="trophy" width=200 height=200 yaw=0 pitch=0 orbit="drag"
+
+take orbit_drag
+  event started
+  drag "trophy" by 90 20 from=0.5 0.5 duration=240ms
+"#;
+
+    let glb = minimal_valid_glb();
+    let assets = [Asset {
+        path: "assets/trophy.glb",
+        kind: AssetKind::Model3d,
+        bytes: glb.len() as u64,
+    }];
+    let files = [("main.pr", MODEL_PR)];
+
+    let (test_plan, tests) =
+        primer_compile::compile_with_tests_in(&files, &assets, &[], "main", &HEADER)
+            .unwrap_or_else(|r| panic!("compile_with_tests_in failed:\n{}", r.text(&files)));
+    let drag_sources = test_plan
+        .tables()
+        .element_objects
+        .iter()
+        .filter(|obj| primer_compile::engine_keys::type_symbol_for_key(obj.kind) == Some("DragSourceBase"))
+        .count();
+    assert_eq!(drag_sources, 0, "orbiting model3d must emit zero DragSourceBase records");
+
+    let take_test = tests
+        .iter()
+        .find(|t| t.kind == primer_compile::TestKind::Take && t.name == "orbit_drag")
+        .expect("orbit_drag take");
+    let take_program = primer_compile::lower_take(take_test).expect("lower_take");
+    let (drag_id, dx, dy, from, active_ms) = take_program
+        .steps
+        .iter()
+        .find_map(|step| match &step.action {
+            primer_plan::take::TakeAction::Drag { id, x, y } if id == "trophy" => {
+                Some((id.clone(), *x as f32, *y as f32, step.timing.from, step.timing.active_ms))
+            }
+            _ => None,
+        })
+        .expect("lowered TakeAction::Drag step for trophy");
+    assert_eq!(active_ms, 240);
+
+    let (plan, names, _compiled_scene) =
+        compile_with_scene_in(&files, &assets, &[], "main", &HEADER)
+            .unwrap_or_else(|r| panic!("compile_with_scene_in failed:\n{}", r.text(&files)));
+    let mut file = EngineFile::new_empty(320.0, 480.0).expect("new_empty");
+    file.register_model3d("assets/trophy.glb", glb);
+
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    let mut player = file.instantiate(0).expect("instantiate");
+    player.set_driver(Some(Box::new(TestDriver { state: Rc::clone(&state) })));
+
+    player
+        .step(&EngineStepInput { dt: 1.0 / 60.0, ..EngineStepInput::default() })
+        .expect("init step");
+
+    let (model_node, model_id) = (0..player.scene.tree.slot_count())
+        .find_map(|raw| {
+            let idx = NodeIdx(raw as u32);
+            (player.scene.tree.is_idx_alive(idx) && player.scene.tree.kind(idx) == NodeKind::Model3d)
+                .then(|| (idx, nux::engine::Model3dId(player.scene.tree.payload(idx))))
+        })
+        .expect("live Model3d node");
+    let trophy_box = player.scene.tree.parent(model_node);
+    assert!(player.scene.scrolls.drag_for_node(trophy_box).is_none());
+
+    let bounds_before = player
+        .scene
+        .node_world_bounds(trophy_box.0)
+        .expect("trophy bounds before");
+    let named_bounds = common::bounds_by_name(&player.scene, &drag_id).expect("trophy bounds by authored id");
+    assert!(
+        (named_bounds[0] - bounds_before.min_x).abs() < 1e-4
+            && (named_bounds[1] - bounds_before.min_y).abs() < 1e-4
+            && (named_bounds[2] - bounds_before.width()).abs() < 1e-4
+            && (named_bounds[3] - bounds_before.height()).abs() < 1e-4,
+        "authored id bounds must match model3d box"
+    );
+    let (yaw0, pitch0) = {
+        let m = player.scene.models.model(model_id).expect("model3d entry");
+        assert!(m.orbit_enabled, "model3d must have orbit_enabled=true");
+        (m.yaw, m.pitch)
+    };
+
+    let (fx, fy) = from.map_or((0.5f32, 0.5f32), |(a, b)| (a as f32, b as f32));
+    let start_x = named_bounds[0] + named_bounds[2] * fx;
+    let start_y = named_bounds[1] + named_bounds[3] * fy;
+    let end_x = start_x + dx;
+    let end_y = start_y + dy;
+
+    let down_out = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![EnginePointerEvent::Down {
+                x: start_x,
+                y: start_y,
+                pointer_id: 1,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("pointerDown");
+    assert!(down_out.pointer_hit, "pointerDown must hit model3d");
+    assert!(down_out.taken_pointer, "orbit model3d must claim pointer");
+
+    let move_steps = ((active_ms as f32) / (1000.0 / 60.0)).round().max(1.0) as usize;
+    let step_dt = (active_ms as f32 / 1000.0) / move_steps as f32;
+    for i in 1..=move_steps {
+        let t = i as f32 / move_steps as f32;
+        let _ = player
+            .step(&EngineStepInput {
+                dt: step_dt,
+                pointer_events: vec![EnginePointerEvent::Move {
+                    x: start_x + dx * t,
+                    y: start_y + dy * t,
+                    dt: step_dt,
+                    pointer_id: 1,
+                }],
+                ..EngineStepInput::default()
+            })
+            .expect("pointerMove");
+        assert_eq!(player.scene.transforms.drag_offset(trophy_box), (0.0, 0.0));
+    }
+
+    let _ = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![EnginePointerEvent::Up {
+                x: end_x,
+                y: end_y,
+                pointer_id: 1,
+            }],
+            ..EngineStepInput::default()
+        })
+        .expect("pointerUp");
+
+    let (yaw1, pitch1) = {
+        let m = player.scene.models.model(model_id).expect("model3d entry");
+        (m.yaw, m.pitch)
+    };
+    // 200px tall model3d: 90px dx -> ~162 deg yaw, 20px dy -> ~36 deg pitch.
+    assert!(
+        (yaw1 - yaw0).abs() > 100.0 && (pitch1 - pitch0).abs() > 20.0,
+        "orbit drag must rotate model3d: before=({yaw0}, {pitch0}), after=({yaw1}, {pitch1})"
+    );
+    let bounds_after = player
+        .scene
+        .node_world_bounds(trophy_box.0)
+        .expect("trophy bounds after");
+    assert!(
+        (bounds_after.min_x - bounds_before.min_x).abs() < 1e-4
+            && (bounds_after.min_y - bounds_before.min_y).abs() < 1e-4,
+        "model3d box must stay stationary during orbit drag: before={bounds_before:?}, after={bounds_after:?}"
+    );
+}
