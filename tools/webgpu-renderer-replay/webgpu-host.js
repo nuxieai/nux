@@ -124,6 +124,8 @@ export async function prepareWebGpu(canvas) {
     surfaceTexture: undefined,
     holdNextFrame: false,
     heldFrame: undefined,
+    framesBegun: 0,
+    frameShown: 0,
     surfaceWidth: 0,
     surfaceHeight: 0,
     lostError: null,
@@ -159,6 +161,8 @@ export async function prepareWebGpuShared(canvas, poolKey = "default") {
     surfaceTexture: undefined,
     holdNextFrame: false,
     heldFrame: undefined,
+    framesBegun: 0,
+    frameShown: 0,
     surfaceWidth: 0,
     surfaceHeight: 0,
     lostError: pool.lostError,
@@ -233,46 +237,69 @@ export function showWebGpuFrame(sessionId) {
   if (!held) return undefined;
   session.heldFrame = undefined;
   const pipelines = pipelinesOf(session.device);
-  if (pipelines.settled === pipelines.built) {
-    putOnCanvas(session, held);
-    return undefined;
-  }
-  const { built } = pipelines;
-  return waitForWebGpu(sessionId)
-    .then(() => {
-      pipelines.settled = Math.max(pipelines.settled, built);
-      // Unless it was released while it waited.
-      if (session.surfaceContext) putOnCanvas(session, held);
-      else held.destroy();
-    });
+  if (pipelines.settled !== pipelines.built) return showOnceSettled(sessionId, held, pipelines);
+  putOnCanvas(session, held);
+  held.texture.destroy();
+  return undefined;
 }
 
-function putOnCanvas(session, held) {
-  const { device, surfaceWidth: width, surfaceHeight: height } = session;
-  const texture = session.surfaceContext.getCurrentTexture();
-  const encoder = device.createCommandEncoder();
-  encoder.copyTextureToTexture({ texture: held }, { texture }, { width, height });
-  device.queue.submit([encoder.finish()]);
-  held.destroy();
-  session.surfaceTexture = texture;
+async function showOnceSettled(sessionId, held, pipelines) {
+  const session = preparedSession(sessionId);
+  try {
+    // Another canvas may have the device build more while this one waits.
+    while (pipelines.settled !== pipelines.built) {
+      const { built } = pipelines;
+      await waitForWebGpu(sessionId);
+      pipelines.settled = Math.max(pipelines.settled, built);
+      if (!session.surfaceContext) break;
+    }
+    putOnCanvas(session, held);
+  } finally {
+    held.texture.destroy();
+  }
+}
+
+function putOnCanvas(session, { texture: held, frame, width, height }) {
+  const { device, canvas, surfaceContext: context } = session;
+  // While it waited the canvas may have been released, taken over by another
+  // session, resized, or given a later frame.
+  if (
+    context &&
+    surfaceContextOwners.get(context) === session.id &&
+    canvas.width === width &&
+    canvas.height === height &&
+    frame > session.frameShown
+  ) {
+    const texture = context.getCurrentTexture();
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToTexture({ texture: held }, { texture }, { width, height });
+    device.queue.submit([encoder.finish()]);
+    session.surfaceTexture = texture;
+    session.frameShown = frame;
+  }
 }
 
 // What the next frame draws into: the canvas, or a held frame's own texture.
 function nextFrameTexture({ value: context, canvas, session }) {
+  // One that was never shown was given up on.
+  session.heldFrame?.texture.destroy();
+  session.heldFrame = undefined;
+  const frame = (session.framesBegun += 1);
   const pipelines = pipelinesOf(session.device);
   if (!session.holdNextFrame && pipelines.settled === pipelines.built) {
+    session.frameShown = frame;
     return context.getCurrentTexture();
   }
   session.holdNextFrame = false;
   const { format, usage } = session.surfaceConfiguration;
+  const { width, height } = canvas;
   const texture = session.device.createTexture({
     label: "nuxie-held-frame",
-    size: { width: canvas.width, height: canvas.height },
+    size: { width, height },
     format,
     usage,
   });
-  session.heldFrame?.destroy();
-  session.heldFrame = texture;
+  session.heldFrame = { texture, frame, width, height };
   return texture;
 }
 
@@ -332,7 +359,7 @@ export function releaseWebGpu(sessionId) {
   const pendingIndex = pendingPreparedSessionIds.indexOf(sessionId);
   if (pendingIndex >= 0) pendingPreparedSessionIds.splice(pendingIndex, 1);
   session.surfaceTexture = undefined;
-  session.heldFrame?.destroy();
+  session.heldFrame?.texture.destroy();
   session.heldFrame = undefined;
   if (
     session.surfaceContext &&
