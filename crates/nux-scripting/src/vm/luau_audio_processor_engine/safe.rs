@@ -24,6 +24,14 @@ const BUDGET_TEXT: &str = "audio processor execution budget exceeded";
 /// times per second of sound, while the deadline is milliseconds away.
 const INTERRUPTS_PER_CLOCK_READ: u32 = 64;
 
+/// What a late block adds to a voice's lateness. A block in time takes one off,
+/// so a voice that is late now and then plays on.
+const LATE_BLOCK: u32 = 8;
+/// The lateness that stops a voice for good: eight late blocks in a row. The
+/// deadline is elapsed time, so one late block says only that the thread
+/// stalled; a script that never finishes is late every time.
+const STOPPING_LATENESS: u32 = 64;
+
 /// The host functions, by their entries in the VM's table.
 #[derive(Clone, Copy)]
 struct Entries {
@@ -54,6 +62,10 @@ struct AudioHost {
     clock_countdown: u32,
     #[cfg(test)]
     clock_reads: u64,
+    /// A stall that is not the script's doing: the thread sleeps this long at
+    /// the next interrupt, as if it had lost the processor.
+    #[cfg(test)]
+    stall: Option<Duration>,
     max_interrupts: Option<u64>,
     interrupts: u64,
     expired: bool,
@@ -81,6 +93,10 @@ impl nux_luau_vm::Host for AudioHost {
     fn interrupt(&mut self) -> Result<(), HostError> {
         if self.initializing && self.shared.cancelled.load(Ordering::Acquire) {
             return Err(rooted_error(self.stop_error, STOPPED_TEXT));
+        }
+        #[cfg(test)]
+        if let Some(stall) = self.stall.take() {
+            std::thread::sleep(stall);
         }
         if let Some(limit) = self.max_interrupts {
             self.interrupts = self.interrupts.saturating_add(1);
@@ -230,6 +246,8 @@ pub(super) struct SafeProcessor {
     pub(super) max_frames: u32,
     pub(super) hard_blocks: u32,
     pub(super) warm: bool,
+    /// How late the recent blocks were ([`LATE_BLOCK`]).
+    lateness: u32,
 }
 
 // The whole processor moves to the audio thread (no `unsafe impl Send`; the
@@ -273,6 +291,8 @@ pub(crate) fn probe_module_bytecode(
         clock_countdown: INTERRUPTS_PER_CLOCK_READ,
         #[cfg(test)]
         clock_reads: 0,
+        #[cfg(test)]
+        stall: None,
         max_interrupts: Some(max_interrupts.clamp(1, 250_000)),
         interrupts: 0,
         expired: false,
@@ -389,6 +409,8 @@ impl SafeProcessor {
             clock_countdown: INTERRUPTS_PER_CLOCK_READ,
             #[cfg(test)]
             clock_reads: 0,
+            #[cfg(test)]
+            stall: None,
             max_interrupts: None,
             interrupts: 0,
             expired: false,
@@ -444,9 +466,13 @@ impl SafeProcessor {
             max_frames,
             hard_blocks,
             warm: false,
+            lateness: 0,
         })
     }
 
+    /// Renders one block into `out`, which is silent on entry. A block that
+    /// runs past its deadline is cut off and stays silent, and the script
+    /// carries on with its state in the next one. An error is the voice's end.
     fn process_block(&mut self, out: &mut [f32], frames: u32, start: u64) -> Result<(), String> {
         if frames > self.max_frames
             || Some(out.len()) != (frames as usize).checked_mul(self.channels as usize)
@@ -484,7 +510,10 @@ impl SafeProcessor {
             stack.push_number(frames as f64)?;
             stack.push_number(start as f64)?;
             call(ctx, 4, 0)?;
-            ctx.host().interrupt_now()?;
+            // A script that caught the interruption did not finish its block.
+            if ctx.host().expired {
+                return Ok(());
+            }
             // The buffer is rooted and the collector does not move it. Copy
             // only the active frames; an author may retain the buffer safely.
             let mut stack = ctx.stack();
@@ -493,10 +522,13 @@ impl SafeProcessor {
                 copy_samples(out, bytes);
             }
             ctx.collect_step(0);
-            ctx.host().interrupt_now()?;
             Ok(())
         });
         let host = self.vm.host_mut();
+        let interrupted = host.expired;
+        // A finished block is heard even if it ended late, but counts as late.
+        host.read_clock();
+        let late = host.expired;
         host.deadline = None;
         if let Some(error) = host.failure.as_ref() {
             return Err(error.clone());
@@ -504,10 +536,18 @@ impl SafeProcessor {
         if self.vm.memory_exhausted() {
             return Err("audio processor memory limit exceeded".into());
         }
-        if self.vm.host().expired {
+        if !interrupted {
+            result.map_err(|e| lua_message(&e, "audio processor processing failed"))?;
+        }
+        if !late {
+            self.lateness = self.lateness.saturating_sub(1);
+            return Ok(());
+        }
+        self.lateness = self.lateness.saturating_add(LATE_BLOCK);
+        if self.lateness >= STOPPING_LATENESS {
             return Err(BUDGET_TEXT.into());
         }
-        result.map_err(|e| lua_message(&e, "audio processor processing failed"))
+        Ok(())
     }
 
     #[cfg(panic = "unwind")]
@@ -579,6 +619,11 @@ impl SafeProcessor {
     #[cfg(test)]
     pub(super) fn clock_reads(&self) -> u64 {
         self.vm.host().clock_reads
+    }
+
+    #[cfg(test)]
+    pub(super) fn stall_next_block(&mut self, stall: Duration) {
+        self.vm.host_mut().stall = Some(stall);
     }
 
     #[cfg(test)]
@@ -774,12 +819,15 @@ fn load_module(ctx: &mut HostedCtx<'_, AudioHost>, name: &str) -> Result<(), Hos
     if !ctx.host().loading.insert(name.into()) {
         return Err(error("cyclic audio processor module dependency"));
     }
-    ctx.push_loaded(name.as_bytes(), &bytes)?;
-    call(ctx, 0, 1)?;
-    let root = ctx.stack().root(-1)?;
+    let loaded = ctx
+        .push_loaded(name.as_bytes(), &bytes)
+        .map_err(HostError::from)
+        .and_then(|()| call(ctx, 0, 1))
+        .and_then(|()| ctx.stack().root(-1));
+    // A load cut off by the deadline is not a cycle when it is tried again.
     let host = ctx.host();
-    host.loaded.insert(name.into(), root);
     host.loading.remove(name);
+    host.loaded.insert(name.into(), loaded?);
     Ok(())
 }
 
