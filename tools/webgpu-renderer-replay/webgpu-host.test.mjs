@@ -415,7 +415,7 @@ test("a held frame that builds a pipeline reaches the canvas once the GPU is don
   // From then on frames draw straight to the canvas.
   log.length = 0;
   draw();
-  assert.equal(host.showWebGpuFrame(id), undefined);
+  assert.equal(host.showWebGpuFrame(id), true);
   assert.deepEqual(log, []);
   host.releaseWebGpu(id);
 });
@@ -424,7 +424,7 @@ test("a held frame with nothing to compile reaches the canvas in the same task",
   const { host, id, log, draw } = await heldFrameHost();
   host.holdWebGpuFrame(id);
   draw();
-  assert.equal(host.showWebGpuFrame(id), undefined);
+  assert.equal(host.showWebGpuFrame(id), true);
   assert.deepEqual(log.slice(1), ["copy held to canvas 1 32x24", "submit", "destroy held"]);
   host.releaseWebGpu(id);
 });
@@ -477,7 +477,7 @@ test("a held frame that was never shown is not put over the next one", async () 
   host.holdWebGpuFrame(id);
   draw();
   draw();
-  assert.equal(host.showWebGpuFrame(id), undefined);
+  assert.equal(host.showWebGpuFrame(id), true);
   assert.deepEqual(log.slice(1), ["destroy held"]);
   host.releaseWebGpu(id);
 });
@@ -492,7 +492,7 @@ test("a held frame stays off a canvas that changed while it waited", async () =>
     if (change === "resized") canvas.width = 64;
     else await takeOver();
     finishGpu();
-    await shown;
+    assert.equal(await shown, false, change);
     assert.deepEqual(log.slice(1), ["destroy held"], change);
     host.releaseWebGpu(id);
   }

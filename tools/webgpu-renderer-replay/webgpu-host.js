@@ -229,18 +229,18 @@ export function holdWebGpuFrame(sessionId) {
   preparedSession(sessionId).holdNextFrame = true;
 }
 
-// Puts a held frame on its canvas: in this same task, or, with pipelines still
-// to compile, once the promise this returns resolves.
+// Puts a held frame on its canvas and returns whether it got there: in this same
+// task, or, with pipelines still to compile, as a promise.
 export function showWebGpuFrame(sessionId) {
   const session = preparedSession(sessionId);
   const held = session.heldFrame;
-  if (!held) return undefined;
+  if (!held) return true;
   session.heldFrame = undefined;
   const pipelines = pipelinesOf(session.device);
   if (pipelines.settled !== pipelines.built) return showOnceSettled(sessionId, held, pipelines);
-  putOnCanvas(session, held);
+  const shown = putOnCanvas(session, held);
   held.texture.destroy();
-  return undefined;
+  return shown;
 }
 
 async function showOnceSettled(sessionId, held, pipelines) {
@@ -253,7 +253,7 @@ async function showOnceSettled(sessionId, held, pipelines) {
       pipelines.settled = Math.max(pipelines.settled, built);
       if (!session.surfaceContext) break;
     }
-    putOnCanvas(session, held);
+    return putOnCanvas(session, held);
   } finally {
     held.texture.destroy();
   }
@@ -264,19 +264,21 @@ function putOnCanvas(session, { texture: held, frame, width, height }) {
   // While it waited the canvas may have been released, taken over by another
   // session, resized, or given a later frame.
   if (
-    context &&
-    surfaceContextOwners.get(context) === session.id &&
-    canvas.width === width &&
-    canvas.height === height &&
-    frame > session.frameShown
+    !context ||
+    surfaceContextOwners.get(context) !== session.id ||
+    canvas.width !== width ||
+    canvas.height !== height ||
+    frame <= session.frameShown
   ) {
-    const texture = context.getCurrentTexture();
-    const encoder = device.createCommandEncoder();
-    encoder.copyTextureToTexture({ texture: held }, { texture }, { width, height });
-    device.queue.submit([encoder.finish()]);
-    session.surfaceTexture = texture;
-    session.frameShown = frame;
+    return false;
   }
+  const texture = context.getCurrentTexture();
+  const encoder = device.createCommandEncoder();
+  encoder.copyTextureToTexture({ texture: held }, { texture }, { width, height });
+  device.queue.submit([encoder.finish()]);
+  session.surfaceTexture = texture;
+  session.frameShown = frame;
+  return true;
 }
 
 // What the next frame draws into: the canvas, or a held frame's own texture.
