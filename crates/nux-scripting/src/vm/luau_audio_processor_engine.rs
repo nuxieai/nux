@@ -1514,6 +1514,45 @@ mod tests {
         ));
     }
 
+    /// Renders 64-frame blocks until the processor stops; returns how many.
+    fn blocks_until_stopped(vm: &mut Processor) -> u64 {
+        let mut out = [1.0; 128];
+        for block in 0..100 {
+            vm.render(&mut out, 64, block * 64);
+            assert!(out.iter().all(|v| *v == 0.0));
+            if vm.finished() {
+                return block + 1;
+            }
+        }
+        panic!("the processor was not stopped");
+    }
+
+    #[test]
+    fn a_script_that_never_finishes_is_stopped_for_good() {
+        let mut vm = processor(
+            "return {process=function() while true do end end}",
+            SharedValue::Nil,
+        );
+        let started = Instant::now();
+        assert_eq!(blocks_until_stopped(&mut vm), 8);
+        // Eight 3 ms deadlines, with room for a busy machine.
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(vm.shared().error.get().unwrap().contains("budget"));
+        let mut out = [1.0; 128];
+        vm.render(&mut out, 64, 0);
+        assert!(out.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn a_script_late_in_every_other_block_is_stopped() {
+        let mut vm = processor(
+            "return {process=function(self,out,n,start) if start%128==0 then while true do end end end}",
+            SharedValue::Nil,
+        );
+        assert!(blocks_until_stopped(&mut vm) < 20);
+        assert!(vm.shared().error.get().unwrap().contains("budget"));
+    }
+
     #[test]
     fn caught_execution_deadline_still_fails_only_its_processor() {
         let mut broken = processor(
@@ -1525,13 +1564,145 @@ mod tests {
             SharedValue::Nil,
         );
         let mut out = [1.0; 128];
-        broken.render(&mut out, 64, 0);
-        assert!(out.iter().all(|v| *v == 0.0));
-        assert!(broken.finished());
+        assert_eq!(blocks_until_stopped(&mut broken), 8);
         assert!(broken.shared().error.get().unwrap().contains("budget"));
         good.render(&mut out, 64, 0);
         assert!(out.iter().all(|v| *v == 0.25));
         assert!(!good.finished());
+    }
+
+    /// Plays its last control message as a level, counts the blocks it
+    /// finished and publishes both.
+    const VOICE: &str = "return {init=function(self,_,_,_,input) self.controls=input.controls;self.meter=input.meter;self.msg={};self.level=0;self.blocks=0 end,process=function(self,out,n,start) while self.controls:receiveInto(self.msg) do self.level=self.msg.level end;for i=0,n*2-1 do buffer.writef32(out,i*4,self.level) end;self.blocks+=1;self.meter:publish({blocks=self.blocks,start=start}) end}";
+
+    fn level(value: f64) -> SharedValue {
+        SharedValue::Object(BTreeMap::from([(
+            "level".into(),
+            SharedValue::Number(value),
+        )]))
+    }
+
+    fn voice() -> (Processor, Arc<SharedRing>, Arc<SharedSnapshot>) {
+        let controls = Arc::new(SharedRing::new(2048).unwrap());
+        let meter = Arc::new(SharedSnapshot::new(1024).unwrap());
+        // A wide deadline, so only the stalls in these tests miss it.
+        let vm = processor_with_hard_blocks(
+            VOICE,
+            SharedValue::Object(BTreeMap::from([
+                ("controls".into(), SharedValue::Ring(controls.clone())),
+                ("meter".into(), SharedValue::Snapshot(meter.clone())),
+            ])),
+            5,
+        );
+        (vm, controls, meter)
+    }
+
+    fn metered(meter: &SharedSnapshot, field: &str) -> f64 {
+        let (_, value) = meter.latest_for_processor().unwrap().unwrap();
+        let SharedValue::Object(fields) = value else {
+            panic!("the meter is not a record")
+        };
+        let Some(SharedValue::Number(value)) = fields.get(field) else {
+            panic!("the meter has no {field}")
+        };
+        *value
+    }
+
+    #[test]
+    fn a_stalled_voice_carries_on_where_it_was() {
+        let (mut vm, controls, meter) = voice();
+        let mut out = [0.0; 1024];
+        assert!(controls.send(level(0.25)).unwrap());
+        vm.render(&mut out, 512, 0);
+        assert!(out.iter().all(|v| *v == 0.25));
+
+        vm.stall_next_block(Duration::from_millis(120));
+        vm.render(&mut out, 512, 512);
+        assert!(!vm.finished(), "{:?}", vm.shared().error.get());
+        assert!(out.iter().all(|v| *v == 0.0));
+        assert_eq!(metered(&meter, "blocks"), 1.0);
+
+        // The level set before the stall, without being sent again.
+        vm.render(&mut out, 512, 1024);
+        assert!(out.iter().all(|v| *v == 0.25));
+        assert_eq!(metered(&meter, "blocks"), 2.0);
+        assert_eq!(metered(&meter, "start"), 1024.0);
+
+        assert!(controls.send(level(0.5)).unwrap());
+        vm.render(&mut out, 512, 1536);
+        assert!(out.iter().all(|v| *v == 0.5));
+    }
+
+    #[test]
+    fn a_voice_that_stalls_now_and_then_is_never_stopped() {
+        let (mut vm, controls, _) = voice();
+        assert!(controls.send(level(0.25)).unwrap());
+        let mut out = [0.0; 1024];
+        for block in 0..120 {
+            let stalls = block % 10 == 9;
+            if stalls {
+                vm.stall_next_block(Duration::from_millis(60));
+            }
+            vm.render(&mut out, 512, block * 512);
+            assert!(!vm.finished(), "{:?}", vm.shared().error.get());
+            let heard = if stalls { 0.0 } else { 0.25 };
+            assert!(out.iter().all(|v| *v == heard), "block {block}");
+        }
+    }
+
+    #[test]
+    fn a_block_that_finishes_late_is_heard() {
+        // Few enough interrupts that none of them reads the clock.
+        let mut vm = processor(
+            "return {process=function(self,out) buffer.writef32(out,0,0.25) end}",
+            SharedValue::Nil,
+        );
+        let mut out = [0.0; 128];
+        vm.stall_next_block(Duration::from_millis(25));
+        vm.render(&mut out, 64, 0);
+        assert_eq!(out[0], 0.25);
+        assert!(!vm.finished());
+        // Late every time, it is still stopped.
+        let mut blocks = 1;
+        while !vm.finished() {
+            vm.stall_next_block(Duration::from_millis(25));
+            vm.render(&mut out, 64, 0);
+            blocks += 1;
+        }
+        assert_eq!(blocks, 8);
+    }
+
+    #[test]
+    fn a_module_load_cut_off_by_a_stall_is_tried_again() {
+        let mut vm = Processor::new(
+            shared(),
+            "processor".into(),
+            BTreeMap::from([
+                (
+                    "processor".into(),
+                    compile("local level;return {process=function(self,out,n) level=level or require('level');for i=0,n*2-1 do buffer.writef32(out,i*4,level) end end}"),
+                ),
+                (
+                    "level".into(),
+                    compile("local sum=0;for i=1,256 do sum+=i end;return 0.25"),
+                ),
+            ]),
+            SharedValue::Nil,
+            48_000,
+            2,
+            1024,
+            20,
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        vm.warm = true;
+        let mut out = [0.0; 128];
+        vm.stall_next_block(Duration::from_millis(60));
+        vm.render(&mut out, 64, 0);
+        assert!(out.iter().all(|v| *v == 0.0));
+        vm.render(&mut out, 64, 64);
+        assert!(!vm.finished(), "{:?}", vm.shared().error.get());
+        assert!(out.iter().all(|v| *v == 0.25));
     }
 
     #[test]

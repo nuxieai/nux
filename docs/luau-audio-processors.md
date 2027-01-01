@@ -138,9 +138,17 @@ stack; channel capacities bound encoded messages.
 Execution policy belongs to the host, not the author. The default `hardBlocks`
 policy is two blocks; hosts configure it with `ScriptVm::set_audio_processor_hard_blocks`.
 Zero disables the block-time budget for intentional host-controlled use such as
-offline rendering. Initialization uses upstream's separate time budget. Processor
-memory inherits the host ScriptVm memory limit. A failed processor emits silence
-and reports its failure without stopping other processors. Time budgets use VM
+offline rendering. Initialization uses upstream's separate time budget.
+
+The block budget is elapsed time, so a stall that has nothing to do with the script
+spends it too. A block that runs out is cut off and silent, and the processor
+carries on with the next one: its state, meter and queued messages are kept. Eight
+late blocks in a row stop it for good. Each block in time takes back an eighth of a
+late one, so a processor that is late now and then plays on, and one that is late
+every other block is still stopped.
+
+Processor memory inherits the host ScriptVm memory limit. A failed processor emits
+silence and reports its failure without stopping other processors. Time budgets use VM
 interrupt points and elapsed-time checks; they are not an operating-system hard
 realtime guarantee, and native library calls or GC may exceed a deadline before
 control returns. These limitations must be measured rather than hidden.
