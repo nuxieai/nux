@@ -2415,7 +2415,8 @@ pub enum Does {
     /// `scroll "pages" to 2`: scrolls a `scroll` element to a 0-based snap index
     /// (for snapped scrolls) or offset in points (for non-snapped scrolls).
     ScrollTo { element: ElementTarget, target: f64 },
-    /// `drag "card" by 120 0`: drags an element along its drag timeline.
+    /// `drag "card" by 120 0`: drags an element with `-primer-drag-timeline=`,
+    /// a `scene3d`, a `canvas`, or a `model3d` with `orbit` enabled.
     Drag { target: ElementTarget, x: f64, y: f64 },
     /// `pull sheet by 0 180`: pulls the sheet on top by x and y points.
     PullSheet { x: f64, y: f64 },

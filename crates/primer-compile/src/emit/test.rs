@@ -283,8 +283,8 @@ pub enum Act {
     /// Scrolls a `scroll` element to a 0-based snap index (when snapped) or
     /// offset in points.
     ScrollTo { element: Element, target: f64 },
-    /// Drags an element with `-primer-drag-timeline=` by `(x, y)` points
-    /// (needs a screen).
+    /// Drags an element with `-primer-drag-timeline=`, a `scene3d`, a `canvas`,
+    /// or a `model3d` with `orbit` enabled by `(x, y)` points (needs a screen).
     Drag { element: Element, x: f64, y: f64 },
     /// Pulls the sheet on top by `(x, y)` points (needs a screen).
     PullSheet { x: f64, y: f64 },

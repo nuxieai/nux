@@ -185,6 +185,7 @@ struct Candidate {
     has_swipeup: bool,
     has_swipedown: bool,
     has_drag_timeline: bool,
+    pointer_draggable: bool,
     scroll_axis: crate::checked::ScrollAxis,
     scroll_snap: crate::checked::ScrollSnap,
     focusable: bool,
@@ -2462,6 +2463,7 @@ impl<'a> Checker<'a> {
                 has_swipeup: cand.has_swipeup,
                 has_swipedown: cand.has_swipedown,
                 has_drag_timeline: cand.has_drag_timeline,
+                pointer_draggable: cand.pointer_draggable,
                 scroll_axis: cand.scroll_axis,
                 scroll_snap: cand.scroll_snap,
                 focusable: cand.focusable,
@@ -2796,15 +2798,35 @@ impl<'a> Checker<'a> {
         Some(TestDoes::ScrollTo { element, target })
     }
 
-    /// `drag "<id>" by <x> <y>`: resolves the element and checks it has
-    /// `-primer-drag-timeline=` (`step.drag_target`).
+    /// `drag "<id>" by <x> <y>`: resolves the element and checks it either
+    /// declares `-primer-drag-timeline=` or handles pointer drags natively
+    /// (`scene3d`, `canvas`, or `model3d` with `orbit` enabled)
+    /// (`step.drag_target`).
     fn dragged(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, x: f64, y: f64, is_take: bool) -> Option<TestDoes> {
         let element = self.test_element(file, presented, target, is_take)?;
         let id = &target.id;
-        let any_drag = self.meter.each(&element.on).any(|on| on.has_drag_timeline || self.incomplete_component(on.view.0));
+        let any_drag = self
+            .meter
+            .each(&element.on)
+            .any(|on| on.has_drag_timeline || on.pointer_draggable || self.incomplete_component(on.view.0));
         if !any_drag {
             if let Some(first) = element.on.first() {
-                let message = format!("`{}` has no `{}=`, so it has no drag timeline", id.text, words::DRAG_TIMELINE);
+                let message = if first.tag.text == crate::library::MODEL3D {
+                    format!(
+                        "`{}` is a `{}` without `{}=\"drag\"` (or `{}=true`), so dragging it runs nothing",
+                        id.text,
+                        crate::library::MODEL3D,
+                        words::MODEL3D_ORBIT,
+                        words::MODEL3D_ORBIT,
+                    )
+                } else {
+                    format!(
+                        "`{}` is a `{}` with no `{}=`, so it cannot be dragged",
+                        id.text,
+                        first.tag.text,
+                        words::DRAG_TIMELINE,
+                    )
+                };
                 self.on_element(file, id, first, ids::STEP_DRAG_TARGET, message);
             }
             return None;
@@ -2900,6 +2922,88 @@ impl<'a> Checker<'a> {
         Seen { file, at: on.tag.span, note: format!("`{}` is written here", id.text) }
     }
 
+    /// Evaluates a compile-time constant boolean expression (`true`, `false`,
+    /// `not`, `and`, `or`, `if`, and literal comparisons), returning `None`
+    /// when the outcome genuinely depends on runtime state.
+    fn eval_const_bool(&self, expr: &Expr, depth: usize) -> Option<bool> {
+        const MAX_DEPTH: usize = 16;
+        if depth >= MAX_DEPTH || self.meter.out() {
+            return None;
+        }
+        self.meter.charge(1);
+        let next = depth.saturating_add(1);
+        match &expr.kind {
+            ExprKind::Boolean(flag) => Some(*flag),
+            ExprKind::As(inner) => self.eval_const_bool(inner, next),
+            ExprKind::Not(inner) => self.eval_const_bool(inner, next).map(|b| !b),
+            ExprKind::Binary { operator: syn::Operator::And, left, right } => {
+                match (self.eval_const_bool(left, next), self.eval_const_bool(right, next)) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                }
+            }
+            ExprKind::Binary { operator: syn::Operator::Or, left, right } => {
+                match (self.eval_const_bool(left, next), self.eval_const_bool(right, next)) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                }
+            }
+            ExprKind::Binary { operator, left, right } => {
+                self.eval_const_cmp(*operator, left, right, next)
+            }
+            ExprKind::If { condition, then, otherwise } => match self.eval_const_bool(condition, next) {
+                Some(true) => self.eval_const_bool(then, next),
+                Some(false) => self.eval_const_bool(otherwise, next),
+                None => match (self.eval_const_bool(then, next), self.eval_const_bool(otherwise, next)) {
+                    (Some(a), Some(b)) if a == b => Some(a),
+                    _ => None,
+                },
+            },
+            _ => None,
+        }
+    }
+
+    fn eval_const_cmp(&self, op: syn::Operator, left: &Expr, right: &Expr, depth: usize) -> Option<bool> {
+        let num = |e: &Expr| -> Option<f64> {
+            match &e.kind {
+                ExprKind::Number(n) if n.is_finite() => Some(*n),
+                ExprKind::Negative(inner) => match &inner.kind {
+                    ExprKind::Number(n) if n.is_finite() => Some(-*n),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        if let (Some(a), Some(b)) = (num(left), num(right)) {
+            return match op {
+                syn::Operator::Equal => Some(a == b),
+                syn::Operator::NotEqual => Some(a != b),
+                syn::Operator::Less => Some(a < b),
+                syn::Operator::AtMost => Some(a <= b),
+                syn::Operator::Greater => Some(a > b),
+                syn::Operator::AtLeast => Some(a >= b),
+                _ => None,
+            };
+        }
+        if let (Some(a), Some(b)) = (self.eval_const_bool(left, depth), self.eval_const_bool(right, depth)) {
+            return match op {
+                syn::Operator::Equal => Some(a == b),
+                syn::Operator::NotEqual => Some(a != b),
+                _ => None,
+            };
+        }
+        if let (ExprKind::Text(a), ExprKind::Text(b)) = (&left.kind, &right.kind) {
+            return match op {
+                syn::Operator::Equal => Some(a == b),
+                syn::Operator::NotEqual => Some(a != b),
+                _ => None,
+            };
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_candidate(
         &self,
@@ -2920,6 +3024,17 @@ impl<'a> Checker<'a> {
             element.tag.text.as_str(),
             words::INPUT | words::BUTTON | words::TOGGLE | words::SLIDER | words::SELECT
         );
+        let pointer_draggable = matches!(
+            element.tag.text.as_str(),
+            crate::library::SCENE3D | crate::library::CANVAS
+        ) || (element.tag.text == crate::library::MODEL3D
+            && element.model3d.as_ref().is_none_or(|model| match model.orbit.as_ref() {
+                None => false,
+                Some(crate::checked::Shown::Fixed(expr) | crate::checked::Shown::Bound(expr)) => {
+                    self.eval_const_bool(expr, 0).unwrap_or(true)
+                }
+                Some(_) => true,
+            }));
         Candidate {
             screen,
             view,
@@ -2932,6 +3047,7 @@ impl<'a> Checker<'a> {
             has_swipeup: element.swipeup.is_some(),
             has_swipedown: element.swipedown.is_some(),
             has_drag_timeline: element.drag_timeline.is_some(),
+            pointer_draggable,
             scroll_axis: element.scroll_axis,
             scroll_snap: element.scroll.as_ref().map_or(crate::checked::ScrollSnap::None, |s| s.snap),
             focusable,
