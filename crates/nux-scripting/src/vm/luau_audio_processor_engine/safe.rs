@@ -1152,6 +1152,8 @@ fn ring_receive(ctx: &mut PlainCtx<'_, AudioHost>) -> Result<usize, HostError> {
     let SharedValue::Ring(ring) = channel(ctx)? else {
         return Err(error("audio processor channel is not a ring"));
     };
+    // A message taken past the deadline would be lost with the block.
+    ctx.host().interrupt_now()?;
     match ring
         .receive_for_processor()
         .map_err(|e| host_error(ctx.host(), &e))?
@@ -1169,6 +1171,8 @@ fn ring_receive_into(ctx: &mut PlainCtx<'_, AudioHost>) -> Result<usize, HostErr
     let SharedValue::Ring(ring) = channel(ctx)? else {
         return Err(error("audio processor channel is not a ring"));
     };
+    // A message taken past the deadline would be lost with the block.
+    ctx.host().interrupt_now()?;
     let Some(value) = ring
         .receive_for_processor()
         .map_err(|e| host_error(ctx.host(), &e))?
