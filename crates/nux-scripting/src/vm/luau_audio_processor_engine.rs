@@ -1634,6 +1634,32 @@ mod tests {
     }
 
     #[test]
+    fn a_message_waiting_at_a_stall_is_read_by_the_next_block() {
+        // Each script keeps its message only for the block that reads it.
+        for receive in [
+            "local m=self.controls:receive()",
+            "local m={};self.controls:receiveInto(m)",
+        ] {
+            let controls = Arc::new(SharedRing::new(2048).unwrap());
+            let mut vm = processor_with_hard_blocks(
+                &format!("return {{init=function(self,_,_,_,input) self.controls=input.controls end,process=function(self,out,n) {receive};local level=m and m.level or 0;for i=0,n*2-1 do buffer.writef32(out,i*4,level) end end}}"),
+                SharedValue::Object(BTreeMap::from([(
+                    "controls".into(),
+                    SharedValue::Ring(controls.clone()),
+                )])),
+                5,
+            );
+            let mut out = [0.0; 1024];
+            assert!(controls.send(level(0.25)).unwrap());
+            vm.stall_next_block(Duration::from_millis(120));
+            vm.render(&mut out, 512, 0);
+            assert!(out.iter().all(|v| *v == 0.0));
+            vm.render(&mut out, 512, 512);
+            assert!(out.iter().all(|v| *v == 0.25), "{receive}");
+        }
+    }
+
+    #[test]
     fn a_voice_that_stalls_now_and_then_is_never_stopped() {
         let (mut vm, controls, _) = voice();
         assert!(controls.send(level(0.25)).unwrap());
