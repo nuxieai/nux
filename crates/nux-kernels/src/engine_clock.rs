@@ -54,6 +54,17 @@ pub fn set_clock(clock: fn() -> i64) {
     HOST_CLOCK.with(|host_clock| host_clock.set(Some(clock)));
 }
 
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    feature = "js-host-seed"
+))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn performance_now() -> f64;
+}
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn platform_now_micros() -> i64 {
     if let Some(clock) = HOST_CLOCK.with(std::cell::Cell::get) {
@@ -61,25 +72,9 @@ fn platform_now_micros() -> i64 {
     }
     #[cfg(feature = "js-host-seed")]
     {
-        use wasm_bindgen::{JsCast, JsValue};
-
-        // Same browser/worker host boundary used by the existing random seed,
-        // but retain integer microseconds rather than reducing to a seed.
-        let global = js_sys::global();
-        let performance = js_sys::Reflect::get(&global, &JsValue::from_str("performance"))
-            .unwrap_or_else(|error| wasm_bindgen::throw_val(error));
-        let now = js_sys::Reflect::get(&performance, &JsValue::from_str("now"))
-            .unwrap_or_else(|error| wasm_bindgen::throw_val(error))
-            .dyn_into::<js_sys::Function>()
-            .unwrap_or_else(|error| wasm_bindgen::throw_val(error));
-        let milliseconds = now
-            .call0(&performance)
-            .unwrap_or_else(|error| wasm_bindgen::throw_val(error))
-            .as_f64()
-            .unwrap_or_else(|| {
-                wasm_bindgen::throw_str("performance.now() did not return a number")
-            });
-        (milliseconds * 1_000.0) as i64
+        // A direct numeric import: Luau budgets read this clock inside script
+        // loops, so a read must not look anything up or allocate.
+        (performance_now() * 1_000.0) as i64
     }
     #[cfg(not(feature = "js-host-seed"))]
     {

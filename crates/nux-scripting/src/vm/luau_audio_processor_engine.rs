@@ -1535,6 +1535,23 @@ mod tests {
     }
 
     #[test]
+    fn per_sample_loops_do_not_read_the_clock_per_iteration() {
+        // 1024 frames of ten voices: what a small synth costs per block.
+        let mut vm = processor(
+            "return {process=function(self,out,n) for i=0,n-1 do local s=0;for v=1,10 do s+=v*0.01 end;buffer.writef32(out,i*8,s);buffer.writef32(out,i*8+4,s) end end}",
+            SharedValue::Nil,
+        );
+        let before = vm.clock_reads();
+        let mut out = vec![0.0; 2048];
+        vm.render(&mut out, 1024, 0);
+        assert!(!vm.finished(), "{:?}", vm.shared().error.get());
+        assert!(out.iter().all(|v| (*v - 0.55).abs() < 1e-6));
+        let reads = vm.clock_reads() - before;
+        // Over 11,000 loop iterations; two reads belong to the block's end.
+        assert!((2..=300).contains(&reads), "{reads} clock reads");
+    }
+
+    #[test]
     fn failed_chunk_preserves_preceding_successful_chunk() {
         let mut vm = processor(
             "return {process=function(self,out,n,start) if start>=1024 then error('bad block') end for i=0,n*2-1 do buffer.writef32(out,i*4,0.125) end end}",

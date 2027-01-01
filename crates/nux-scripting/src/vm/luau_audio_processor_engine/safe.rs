@@ -19,6 +19,11 @@ use nux_luau_vm::{
 const STOPPED_TEXT: &str = "audio processor stopped";
 const BUDGET_TEXT: &str = "audio processor execution budget exceeded";
 
+/// Interrupts between two reads of the clock. The VM interrupts on every loop
+/// iteration and call, which for per-sample DSP is hundreds of thousands of
+/// times per second of sound, while the deadline is milliseconds away.
+const INTERRUPTS_PER_CLOCK_READ: u32 = 64;
+
 /// The host functions, by their entries in the VM's table.
 #[derive(Clone, Copy)]
 struct Entries {
@@ -45,6 +50,10 @@ struct Entries {
 struct AudioHost {
     shared: Arc<Shared>,
     deadline: Option<AudioInstant>,
+    /// Interrupts left before the next clock read.
+    clock_countdown: u32,
+    #[cfg(test)]
+    clock_reads: u64,
     max_interrupts: Option<u64>,
     interrupts: u64,
     expired: bool,
@@ -79,11 +88,11 @@ impl nux_luau_vm::Host for AudioHost {
                 self.expired = true;
             }
         }
-        if self
-            .deadline
-            .is_some_and(|end| AudioInstant::now() >= end)
-        {
-            self.expired = true;
+        if self.deadline.is_some() {
+            self.clock_countdown = self.clock_countdown.saturating_sub(1);
+            if self.clock_countdown == 0 {
+                self.read_clock();
+            }
         }
         if self.expired {
             return Err(rooted_error(self.budget_error, BUDGET_TEXT));
@@ -120,7 +129,24 @@ impl AudioHost {
             .ok_or_else(|| error("audio processor channel is missing"))
     }
 
+    /// Compares the clock with the deadline.
+    fn read_clock(&mut self) {
+        self.clock_countdown = INTERRUPTS_PER_CLOCK_READ;
+        #[cfg(test)]
+        {
+            self.clock_reads = self.clock_reads.saturating_add(1);
+        }
+        if self
+            .deadline
+            .is_some_and(|end| AudioInstant::now() >= end)
+        {
+            self.expired = true;
+        }
+    }
+
+    /// An interrupt that always reads the clock.
     fn interrupt_now(&mut self) -> Result<(), HostError> {
+        self.read_clock();
         nux_luau_vm::Host::interrupt(self)
     }
 }
@@ -244,6 +270,9 @@ pub(crate) fn probe_module_bytecode(
     let host = AudioHost {
         shared: Arc::new(Shared::new(STOPPED)),
         deadline: None,
+        clock_countdown: INTERRUPTS_PER_CLOCK_READ,
+        #[cfg(test)]
+        clock_reads: 0,
         max_interrupts: Some(max_interrupts.clamp(1, 250_000)),
         interrupts: 0,
         expired: false,
@@ -357,6 +386,9 @@ impl SafeProcessor {
         let host = AudioHost {
             shared,
             deadline: deadline_in(Duration::from_millis(1000)),
+            clock_countdown: INTERRUPTS_PER_CLOCK_READ,
+            #[cfg(test)]
+            clock_reads: 0,
             max_interrupts: None,
             interrupts: 0,
             expired: false,
@@ -542,6 +574,11 @@ impl SafeProcessor {
             remaining = remaining.saturating_sub(count);
             frame = frame.wrapping_add(u64::from(count));
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn clock_reads(&self) -> u64 {
+        self.vm.host().clock_reads
     }
 
     #[cfg(test)]
