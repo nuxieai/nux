@@ -327,6 +327,126 @@ test("copies a lent external image into a texture and reports rejections", async
   host.releaseWebGpu(sessionId);
 });
 
+// A session with a configured surface whose textures, copies and GPU waits are logged in order.
+async function heldFrameHost() {
+  const session = fakeSession("held");
+  const log = [];
+  let frames = 0;
+  const texture = (name) => ({ name, destroy: () => log.push(`destroy ${name}`) });
+  session.context.configure = () => {};
+  session.context.getCurrentTexture = () => texture(`canvas ${(frames += 1)}`);
+  session.device.createTexture = ({ size, format, usage }) => {
+    log.push(`make ${size.width}x${size.height} ${format} ${usage}`);
+    return texture("held");
+  };
+  session.device.createRenderPipeline = () => ({});
+  session.device.createCommandEncoder = () => ({
+    copyTextureToTexture: (from, to, size) =>
+      log.push(`copy ${from.texture.name} to ${to.texture.name} ${size.width}x${size.height}`),
+    finish: () => ({}),
+  });
+  session.device.queue.submit = () => log.push("submit");
+  let finishGpu;
+  session.device.queue.onSubmittedWorkDone = () =>
+    new Promise((resolve) => {
+      finishGpu = resolve;
+    });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { gpu: { requestAdapter: async () => session.adapter } },
+  });
+  const host = await loadFreshHost();
+  const id = await host.prepareWebGpu(session.canvas);
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const callbacks = new Map();
+  const imports = host.createWebGpuImports(() => ({
+    memory,
+    __indirect_function_table: { get: (index) => callbacks.get(index) },
+    __wbindgen_free() {},
+    __wbindgen_malloc: () => 2048,
+  }));
+  const words = new Uint32Array(memory.buffer);
+  const handles = [];
+  for (const [info, index] of [[64, 1], [96, 2]]) {
+    callbacks.set(index, (_status, handle) => handles.push(handle));
+    words[(info + 8) >>> 2] = index;
+  }
+  const instance = imports.wgpuCreateInstance();
+  imports.wgpuInstanceRequestAdapter(instance, 0, 64);
+  imports.wgpuAdapterRequestDevice(handles[0], 0, 96);
+  const surface = imports.wgpuInstanceCreateSurface(instance, 0);
+  const configuration = 256;
+  words[(configuration + 4) >>> 2] = handles[1];
+  words[(configuration + 8) >>> 2] = 22; // rgba8unorm
+  words[(configuration + 16) >>> 2] = 0x17;
+  imports.wgpuSurfaceConfigure(surface, configuration);
+  return {
+    host,
+    id,
+    log,
+    draw: () => imports.wgpuSurfaceGetCurrentTexture(surface, 16),
+    buildPipeline: () => imports.wgpuDeviceCreateRenderPipeline(handles[1], 4096),
+    finishGpu: () => finishGpu(),
+  };
+}
+
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+test("a held frame that builds a pipeline reaches the canvas once the GPU is done", async () => {
+  const { host, id, log, draw, buildPipeline, finishGpu } = await heldFrameHost();
+  host.holdWebGpuFrame(id);
+  draw();
+  buildPipeline();
+  const shown = host.showWebGpuFrame(id);
+  await turn();
+  assert.deepEqual(log, ["make 32x24 rgba8unorm 23"]);
+  finishGpu();
+  await shown;
+  assert.deepEqual(log.slice(1), ["copy held to canvas 1 32x24", "submit", "destroy held"]);
+  // From then on frames draw straight to the canvas.
+  log.length = 0;
+  draw();
+  assert.equal(host.showWebGpuFrame(id), undefined);
+  assert.deepEqual(log, []);
+  host.releaseWebGpu(id);
+});
+
+test("a held frame with nothing to compile reaches the canvas in the same task", async () => {
+  const { host, id, log, draw } = await heldFrameHost();
+  host.holdWebGpuFrame(id);
+  draw();
+  assert.equal(host.showWebGpuFrame(id), undefined);
+  assert.deepEqual(log.slice(1), ["copy held to canvas 1 32x24", "submit", "destroy held"]);
+  host.releaseWebGpu(id);
+});
+
+test("no canvas on a device gets a frame while the device has pipelines to compile", async () => {
+  const { host, id, log, draw, buildPipeline, finishGpu } = await heldFrameHost();
+  // Built for another canvas: this one did not ask to be held.
+  buildPipeline();
+  draw();
+  const shown = host.showWebGpuFrame(id);
+  await turn();
+  assert.deepEqual(log, ["make 32x24 rgba8unorm 23"]);
+  finishGpu();
+  await shown;
+  assert.deepEqual(log.slice(1), ["copy held to canvas 1 32x24", "submit", "destroy held"]);
+  host.releaseWebGpu(id);
+});
+
+test("a canvas released while its held frame waits draws nothing more", async () => {
+  const { host, id, log, draw, buildPipeline, finishGpu } = await heldFrameHost();
+  host.holdWebGpuFrame(id);
+  draw();
+  buildPipeline();
+  const shown = host.showWebGpuFrame(id);
+  await turn();
+  host.releaseWebGpu(id);
+  finishGpu();
+  await shown;
+  assert.deepEqual(log.slice(1), ["destroy held"]);
+});
+
 test("replay schedules explicit capture before yielding the surface texture", () => {
   const captureIndex = replayHtml.indexOf(
     "const capture = captureWebGpuPixels(sessionId)",

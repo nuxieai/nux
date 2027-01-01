@@ -96,6 +96,16 @@ function releaseSharedPool(pool, session) {
   }
 }
 
+// For each device, how many render pipelines it has been asked for, and how
+// many of those the GPU has finished with.
+const devicePipelines = new WeakMap();
+
+function pipelinesOf(device) {
+  let pipelines = devicePipelines.get(device);
+  if (!pipelines) devicePipelines.set(device, (pipelines = { built: 0, settled: 0 }));
+  return pipelines;
+}
+
 export async function prepareWebGpu(canvas) {
   const { adapter, device } = await requestAdapterAndDevice();
   if (nextPreparedSessionId > 0xffffffff) {
@@ -112,6 +122,8 @@ export async function prepareWebGpu(canvas) {
     surfaceContext: undefined,
     consumed: false,
     surfaceTexture: undefined,
+    holdNextFrame: false,
+    heldFrame: undefined,
     surfaceWidth: 0,
     surfaceHeight: 0,
     lostError: null,
@@ -145,6 +157,8 @@ export async function prepareWebGpuShared(canvas, poolKey = "default") {
     surfaceContext: undefined,
     consumed: false,
     surfaceTexture: undefined,
+    holdNextFrame: false,
+    heldFrame: undefined,
     surfaceWidth: 0,
     surfaceHeight: 0,
     lostError: pool.lostError,
@@ -199,6 +213,69 @@ export async function waitForWebGpu(sessionId) {
   }
 }
 
+// WebKit holds the page's whole rendering update until the GPU process has
+// taken in the frames drawn to its canvases, and that includes compiling every
+// pipeline their device was asked for: over a second for a Screen with its own
+// shaders, with nothing on the page moving. So while a device has pipelines to
+// compile, its frames draw into textures of their own, and showWebGpuFrame
+// puts them on their canvases once the GPU is done.
+//
+// This holds the next frame too, for one that may be the first to use something.
+export function holdWebGpuFrame(sessionId) {
+  preparedSession(sessionId).holdNextFrame = true;
+}
+
+// Puts a held frame on its canvas: in this same task, or, with pipelines still
+// to compile, once the promise this returns resolves.
+export function showWebGpuFrame(sessionId) {
+  const session = preparedSession(sessionId);
+  const held = session.heldFrame;
+  if (!held) return undefined;
+  session.heldFrame = undefined;
+  const pipelines = pipelinesOf(session.device);
+  if (pipelines.settled === pipelines.built) {
+    putOnCanvas(session, held);
+    return undefined;
+  }
+  const { built } = pipelines;
+  return waitForWebGpu(sessionId)
+    .then(() => {
+      pipelines.settled = Math.max(pipelines.settled, built);
+      // Unless it was released while it waited.
+      if (session.surfaceContext) putOnCanvas(session, held);
+      else held.destroy();
+    });
+}
+
+function putOnCanvas(session, held) {
+  const { device, surfaceWidth: width, surfaceHeight: height } = session;
+  const texture = session.surfaceContext.getCurrentTexture();
+  const encoder = device.createCommandEncoder();
+  encoder.copyTextureToTexture({ texture: held }, { texture }, { width, height });
+  device.queue.submit([encoder.finish()]);
+  held.destroy();
+  session.surfaceTexture = texture;
+}
+
+// What the next frame draws into: the canvas, or a held frame's own texture.
+function nextFrameTexture({ value: context, canvas, session }) {
+  const pipelines = pipelinesOf(session.device);
+  if (!session.holdNextFrame && pipelines.settled === pipelines.built) {
+    return context.getCurrentTexture();
+  }
+  session.holdNextFrame = false;
+  const { format, usage } = session.surfaceConfiguration;
+  const texture = session.device.createTexture({
+    label: "nuxie-held-frame",
+    size: { width: canvas.width, height: canvas.height },
+    format,
+    usage,
+  });
+  session.heldFrame?.destroy();
+  session.heldFrame = texture;
+  return texture;
+}
+
 export async function captureWebGpuPixels(sessionId) {
   const session = preparedSession(sessionId);
   traceWebGpu("capture-start", sessionId);
@@ -227,6 +304,7 @@ export async function captureWebGpuPixels(sessionId) {
   );
   session.device.queue.submit([encoder.finish()]);
   traceWebGpu("capture-submitted", sessionId);
+  await showWebGpuFrame(sessionId);
   await buffer.mapAsync(GPUMapMode.READ);
   traceWebGpu("capture-mapped", sessionId);
   const mapped = new Uint8Array(buffer.getMappedRange());
@@ -254,6 +332,8 @@ export function releaseWebGpu(sessionId) {
   const pendingIndex = pendingPreparedSessionIds.indexOf(sessionId);
   if (pendingIndex >= 0) pendingPreparedSessionIds.splice(pendingIndex, 1);
   session.surfaceTexture = undefined;
+  session.heldFrame?.destroy();
+  session.heldFrame = undefined;
   if (
     session.surfaceContext &&
     surfaceContextOwners.get(session.surfaceContext) === sessionId
@@ -300,6 +380,8 @@ export const webGpuPlatform = Object.freeze({
   prepare: prepareWebGpu,
   prepareShared: prepareWebGpuShared,
   wait: waitForWebGpu,
+  hold: holdWebGpuFrame,
+  show: showWebGpuFrame,
   capture: captureWebGpuPixels,
   release: releaseWebGpu,
   importExternalImage,
@@ -833,17 +915,20 @@ export function createWebGpuImports(getWasm) {
       const height = u32()[(configuration + 28) >>> 2];
       if (width) value.canvas.width = width;
       if (height) value.canvas.height = height;
+      const format = TextureFormat[i32()[(configuration + 8) >>> 2]];
+      const usage = u32()[(configuration + 16) >>> 2];
+      value.session.surfaceConfiguration = { format, usage };
       value.value.configure({
         device: object(u32()[(configuration + 4) >>> 2]),
-        format: TextureFormat[i32()[(configuration + 8) >>> 2]],
-        usage: u32()[(configuration + 16) >>> 2],
+        format,
+        usage,
         alphaMode: CompositeAlphaMode[i32()[(configuration + 40) >>> 2]],
       });
     },
     wgpuSurfaceGetCurrentTexture: (surface, output) => {
       const value = entry(surface);
       try {
-        const texture = value.value.getCurrentTexture();
+        const texture = nextFrameTexture(value);
         value.session.surfaceTexture = texture;
         value.session.surfaceWidth = value.canvas.width;
         value.session.surfaceHeight = value.canvas.height;
@@ -1040,8 +1125,10 @@ export function createWebGpuImports(getWasm) {
         }),
       );
     },
-    wgpuDeviceCreateRenderPipeline: (device, descriptor) =>
-      addObject(object(device).createRenderPipeline(renderPipelineDescriptor(descriptor))),
+    wgpuDeviceCreateRenderPipeline: (device, descriptor) => {
+      pipelinesOf(object(device)).built += 1;
+      return addObject(object(device).createRenderPipeline(renderPipelineDescriptor(descriptor)));
+    },
     wgpuDeviceCreateCommandEncoder: (device, descriptor) =>
       addObject(
         object(device).createCommandEncoder(
