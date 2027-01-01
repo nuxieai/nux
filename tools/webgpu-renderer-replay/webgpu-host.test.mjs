@@ -330,6 +330,7 @@ test("copies a lent external image into a texture and reports rejections", async
 // A session with a configured surface whose textures, copies and GPU waits are logged in order.
 async function heldFrameHost() {
   const session = fakeSession("held");
+  const other = fakeSession("other");
   const log = [];
   let frames = 0;
   const texture = (name) => ({ name, destroy: () => log.push(`destroy ${name}`) });
@@ -384,6 +385,14 @@ async function heldFrameHost() {
     host,
     id,
     log,
+    canvas: session.canvas,
+    // Another session of the host's, drawing to the same canvas.
+    takeOver: async () => {
+      other.device.queue.onSubmittedWorkDone = async () => {};
+      session.adapter = other.adapter;
+      await host.prepareWebGpu(session.canvas);
+      imports.wgpuInstanceCreateSurface(imports.wgpuCreateInstance(), 0);
+    },
     draw: () => imports.wgpuSurfaceGetCurrentTexture(surface, 16),
     buildPipeline: () => imports.wgpuDeviceCreateRenderPipeline(handles[1], 4096),
     finishGpu: () => finishGpu(),
@@ -445,6 +454,48 @@ test("a canvas released while its held frame waits draws nothing more", async ()
   finishGpu();
   await shown;
   assert.deepEqual(log.slice(1), ["destroy held"]);
+});
+
+test("a held frame waits again for a pipeline built while it waited", async () => {
+  const { host, id, log, draw, buildPipeline, finishGpu } = await heldFrameHost();
+  buildPipeline();
+  draw();
+  const shown = host.showWebGpuFrame(id);
+  await turn();
+  buildPipeline();
+  finishGpu();
+  await turn();
+  assert.equal(log.length, 1);
+  finishGpu();
+  await shown;
+  assert.deepEqual(log.slice(1), ["copy held to canvas 1 32x24", "submit", "destroy held"]);
+  host.releaseWebGpu(id);
+});
+
+test("a held frame that was never shown is not put over the next one", async () => {
+  const { host, id, log, draw } = await heldFrameHost();
+  host.holdWebGpuFrame(id);
+  draw();
+  draw();
+  assert.equal(host.showWebGpuFrame(id), undefined);
+  assert.deepEqual(log.slice(1), ["destroy held"]);
+  host.releaseWebGpu(id);
+});
+
+test("a held frame stays off a canvas that changed while it waited", async () => {
+  for (const change of ["resized", "taken over"]) {
+    const { host, id, log, draw, buildPipeline, finishGpu, canvas, takeOver } = await heldFrameHost();
+    buildPipeline();
+    draw();
+    const shown = host.showWebGpuFrame(id);
+    await turn();
+    if (change === "resized") canvas.width = 64;
+    else await takeOver();
+    finishGpu();
+    await shown;
+    assert.deepEqual(log.slice(1), ["destroy held"], change);
+    host.releaseWebGpu(id);
+  }
 });
 
 test("replay schedules explicit capture before yielding the surface texture", () => {
