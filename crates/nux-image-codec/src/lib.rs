@@ -377,11 +377,14 @@ pub fn peek_png_or_jpeg_dimensions(data: &[u8]) -> Option<DecodedImageDimensions
 /// Decode an encoded PNG, JPEG, or WebP image into tightly-packed **straight-alpha**
 /// RGBA8 pixels while enforcing `max_decoded_bytes` before pixel allocation.
 ///
-/// Unlike [`decode_image_rgba`], RGB channels are never premultiplied by alpha
+/// Unlike [`decode_image_rgba`], RGB channels are returned in straight alpha
 /// and no ICC-to-sRGB transform is applied so glTF PBR material textures
 /// (`baseColorTexture`, `metallicRoughnessTexture`, `normalTexture`,
-/// `occlusionTexture`, `emissiveTexture`) retain exact channel values across
-/// every platform.
+/// `occlusionTexture`, `emissiveTexture`) retain straight channel values across
+/// every platform. When Apple ImageIO exposes premultiplied pixels (such as
+/// iOS PNG decoding with `kCGImageAlphaPremultipliedLast`), RGB channels are
+/// unpremultiplied back to straight RGBA8 (lossless for opaque `alpha == 255`,
+/// rounded for `0 < alpha < 255`, and zeroed when `alpha == 0`).
 #[must_use]
 pub fn decode_straight_rgba_with_limit(
     data: &[u8],
@@ -2717,6 +2720,191 @@ fn validate_png_chunks_and_extract_static(data: &[u8]) -> Option<Option<Vec<u8>>
 }
 
 #[cfg(target_vendor = "apple")]
+const APPLE_ALPHA_NONE: u32 = 0;
+#[cfg(target_vendor = "apple")]
+const APPLE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+#[cfg(target_vendor = "apple")]
+const APPLE_ALPHA_PREMULTIPLIED_FIRST: u32 = 2;
+#[cfg(target_vendor = "apple")]
+const APPLE_ALPHA_LAST: u32 = 3;
+#[cfg(target_vendor = "apple")]
+const APPLE_ALPHA_FIRST: u32 = 4;
+#[cfg(target_vendor = "apple")]
+const APPLE_ALPHA_NONE_SKIP_LAST: u32 = 5;
+#[cfg(target_vendor = "apple")]
+const APPLE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
+
+#[cfg(target_vendor = "apple")]
+#[inline]
+fn unpremultiply_u8(channel: u8, alpha: u8) -> u8 {
+    if alpha == 0 {
+        return 0;
+    }
+    if alpha == u8::MAX {
+        return channel;
+    }
+    if channel >= alpha {
+        return u8::MAX;
+    }
+    let half = u32::from(alpha >> 1);
+    let numerator = u32::from(channel).saturating_mul(255).saturating_add(half);
+    let straight = numerator.checked_div(u32::from(alpha)).unwrap_or(0);
+    u8::try_from(straight.min(u32::from(u8::MAX))).unwrap_or(u8::MAX)
+}
+
+#[cfg(target_vendor = "apple")]
+#[inline]
+fn unpremultiply_u16_to_u8(channel: u16, alpha: u16) -> u8 {
+    if alpha == 0 {
+        return 0;
+    }
+    if alpha == u16::MAX {
+        return u8::try_from(channel >> 8).unwrap_or(u8::MAX);
+    }
+    if channel >= alpha {
+        return u8::MAX;
+    }
+    let half = u64::from(alpha >> 1);
+    let numerator = u64::from(channel)
+        .saturating_mul(u64::from(u16::MAX))
+        .saturating_add(half);
+    let straight16 = numerator
+        .checked_div(u64::from(alpha))
+        .unwrap_or(0)
+        .min(u64::from(u16::MAX));
+    u8::try_from(straight16 >> 8).unwrap_or(u8::MAX)
+}
+
+#[cfg(target_vendor = "apple")]
+#[inline]
+fn unpack_apple_straight_pixel(
+    px: &[u8],
+    bpc: usize,
+    channels: usize,
+    alpha_info: u32,
+    is_cmyk: bool,
+    little_16: bool,
+    little_32: bool,
+) -> Option<[u8; 4]> {
+    let comp_bytes = match bpc {
+        8 => 1usize,
+        16 => 2usize,
+        _ => return None,
+    };
+    if px.len() != channels.checked_mul(comp_bytes)? {
+        return None;
+    }
+    let little_32 = bpc == 8 && channels == 4 && little_32;
+    let msb_offset = usize::from(bpc == 16 && little_16);
+    let c8 = |i: usize| -> Option<u8> {
+        let off = i.checked_mul(comp_bytes)?.checked_add(msb_offset)?;
+        px.get(off).copied()
+    };
+    let c16 = |i: usize| -> Option<u16> {
+        let off = i.checked_mul(2)?;
+        let pair: &[u8; 2] = px.get(off..off.checked_add(2)?)?.try_into().ok()?;
+        Some(if little_16 {
+            u16::from_le_bytes(*pair)
+        } else {
+            u16::from_be_bytes(*pair)
+        })
+    };
+    let unpremul_rgba = |ri: usize, gi: usize, bi: usize, ai: usize| -> Option<[u8; 4]> {
+        if bpc == 16 {
+            let a = c16(ai)?;
+            if a == 0 {
+                return Some([0, 0, 0, 0]);
+            }
+            let a8 = u8::try_from(a >> 8).unwrap_or(u8::MAX);
+            Some([
+                unpremultiply_u16_to_u8(c16(ri)?, a),
+                unpremultiply_u16_to_u8(c16(gi)?, a),
+                unpremultiply_u16_to_u8(c16(bi)?, a),
+                a8,
+            ])
+        } else {
+            let a = c8(ai)?;
+            if a == 0 {
+                return Some([0, 0, 0, 0]);
+            }
+            Some([
+                unpremultiply_u8(c8(ri)?, a),
+                unpremultiply_u8(c8(gi)?, a),
+                unpremultiply_u8(c8(bi)?, a),
+                a,
+            ])
+        }
+    };
+    let unpremul_gray = |gi: usize, ai: usize| -> Option<[u8; 4]> {
+        if bpc == 16 {
+            let a = c16(ai)?;
+            if a == 0 {
+                return Some([0, 0, 0, 0]);
+            }
+            let g = unpremultiply_u16_to_u8(c16(gi)?, a);
+            let a8 = u8::try_from(a >> 8).unwrap_or(u8::MAX);
+            Some([g, g, g, a8])
+        } else {
+            let a = c8(ai)?;
+            if a == 0 {
+                return Some([0, 0, 0, 0]);
+            }
+            let g = unpremultiply_u8(c8(gi)?, a);
+            Some([g, g, g, a])
+        }
+    };
+
+    if is_cmyk {
+        if channels != 4 || alpha_info != APPLE_ALPHA_NONE {
+            return None;
+        }
+        let (cv, mv, yv, kv) = if little_32 {
+            (c8(3)?, c8(2)?, c8(1)?, c8(0)?)
+        } else {
+            (c8(0)?, c8(1)?, c8(2)?, c8(3)?)
+        };
+        return Some([
+            scale_u8_div_255(cv, kv),
+            scale_u8_div_255(mv, kv),
+            scale_u8_div_255(yv, kv),
+            255,
+        ]);
+    }
+
+    match (channels, alpha_info, little_32) {
+        (1, APPLE_ALPHA_NONE, _) => {
+            let g = c8(0)?;
+            Some([g, g, g, 255])
+        }
+        (2, APPLE_ALPHA_LAST, _) => {
+            let g = c8(0)?;
+            Some([g, g, g, c8(1)?])
+        }
+        (2, APPLE_ALPHA_FIRST, _) => {
+            let a = c8(0)?;
+            let g = c8(1)?;
+            Some([g, g, g, a])
+        }
+        (2, APPLE_ALPHA_PREMULTIPLIED_LAST, _) => unpremul_gray(0, 1),
+        (2, APPLE_ALPHA_PREMULTIPLIED_FIRST, _) => unpremul_gray(1, 0),
+        (3, APPLE_ALPHA_NONE, _) => Some([c8(0)?, c8(1)?, c8(2)?, 255]),
+        (4, APPLE_ALPHA_LAST, false) => Some([c8(0)?, c8(1)?, c8(2)?, c8(3)?]),
+        (4, APPLE_ALPHA_LAST, true) => Some([c8(3)?, c8(2)?, c8(1)?, c8(0)?]),
+        (4, APPLE_ALPHA_FIRST, false) => Some([c8(1)?, c8(2)?, c8(3)?, c8(0)?]),
+        (4, APPLE_ALPHA_FIRST, true) => Some([c8(2)?, c8(1)?, c8(0)?, c8(3)?]),
+        (4, APPLE_ALPHA_PREMULTIPLIED_LAST, false) => unpremul_rgba(0, 1, 2, 3),
+        (4, APPLE_ALPHA_PREMULTIPLIED_LAST, true) => unpremul_rgba(3, 2, 1, 0),
+        (4, APPLE_ALPHA_PREMULTIPLIED_FIRST, false) => unpremul_rgba(1, 2, 3, 0),
+        (4, APPLE_ALPHA_PREMULTIPLIED_FIRST, true) => unpremul_rgba(2, 1, 0, 3),
+        (4, APPLE_ALPHA_NONE_SKIP_LAST, false) => Some([c8(0)?, c8(1)?, c8(2)?, 255]),
+        (4, APPLE_ALPHA_NONE_SKIP_LAST, true) => Some([c8(3)?, c8(2)?, c8(1)?, 255]),
+        (4, APPLE_ALPHA_NONE_SKIP_FIRST, false) => Some([c8(1)?, c8(2)?, c8(3)?, 255]),
+        (4, APPLE_ALPHA_NONE_SKIP_FIRST, true) => Some([c8(2)?, c8(1)?, c8(0)?, 255]),
+        _ => None,
+    }
+}
+
+#[cfg(target_vendor = "apple")]
 fn decode_apple_straight_image_rgba(
     data: &[u8],
     expected_w: u32,
@@ -2724,11 +2912,6 @@ fn decode_apple_straight_image_rgba(
     max_decoded_bytes: usize,
 ) -> Option<(u32, u32, Vec<u8>)> {
     const IMAGE_STATUS_COMPLETE: i32 = 0;
-    const ALPHA_NONE: u32 = 0;
-    const ALPHA_LAST: u32 = 3;
-    const ALPHA_FIRST: u32 = 4;
-    const ALPHA_NONE_SKIP_LAST: u32 = 5;
-    const ALPHA_NONE_SKIP_FIRST: u32 = 6;
     const BITMAP_FLOAT_COMPONENTS: u32 = 1 << 8;
     const BITMAP_BYTE_ORDER_MASK: u32 = 7 << 12;
     const BITMAP_BYTE_ORDER_16_LITTLE: u32 = 1 << 12;
@@ -2798,7 +2981,7 @@ fn decode_apple_straight_image_rgba(
             if !matches!(bpc, 8 | 16) || bpp.checked_rem(bpc)? != 0 {
                 return None;
             }
-        } else if bpc != 8 || bpp != 8 {
+        } else if bpc != 8 || bpp != 8 || alpha_info != APPLE_ALPHA_NONE {
             return None;
         }
 
@@ -2858,11 +3041,7 @@ fn decode_apple_straight_image_rgba(
             if row_pixel_bytes > bytes_per_row {
                 return None;
             }
-            let msb_offset = if bpc == 16 && byte_order == BITMAP_BYTE_ORDER_16_LITTLE {
-                1usize
-            } else {
-                0usize
-            };
+            let little_16 = bpc == 16 && byte_order == BITMAP_BYTE_ORDER_16_LITTLE;
             let little_32 = bpc == 8 && channels == 4 && byte_order == BITMAP_BYTE_ORDER_32_LITTLE;
 
             let mut pixels = zeroed_buffer(expected_rgba)?;
@@ -2875,52 +3054,9 @@ fn decode_apple_straight_image_rgba(
                 for x in 0..w_usize {
                     let px_off = x.checked_mul(pixel_bytes)?;
                     let px = row.get(px_off..px_off.checked_add(pixel_bytes)?)?;
-                    let c = |i: usize| -> Option<u8> {
-                        let off = i.checked_mul(comp_bytes)?.checked_add(msb_offset)?;
-                        px.get(off).copied()
-                    };
-                    let rgba = if is_cmyk {
-                        if channels != 4 || alpha_info != ALPHA_NONE {
-                            return None;
-                        }
-                        let (cv, mv, yv, kv) = if little_32 {
-                            (c(3)?, c(2)?, c(1)?, c(0)?)
-                        } else {
-                            (c(0)?, c(1)?, c(2)?, c(3)?)
-                        };
-                        [
-                            scale_u8_div_255(cv, kv),
-                            scale_u8_div_255(mv, kv),
-                            scale_u8_div_255(yv, kv),
-                            255,
-                        ]
-                    } else {
-                        match (channels, alpha_info, little_32) {
-                            (1, ALPHA_NONE, _) => {
-                                let g = c(0)?;
-                                [g, g, g, 255]
-                            }
-                            (2, ALPHA_LAST, _) => {
-                                let g = c(0)?;
-                                [g, g, g, c(1)?]
-                            }
-                            (2, ALPHA_FIRST, _) => {
-                                let a = c(0)?;
-                                let g = c(1)?;
-                                [g, g, g, a]
-                            }
-                            (3, ALPHA_NONE, _) => [c(0)?, c(1)?, c(2)?, 255],
-                            (4, ALPHA_LAST, false) => [c(0)?, c(1)?, c(2)?, c(3)?],
-                            (4, ALPHA_LAST, true) => [c(3)?, c(2)?, c(1)?, c(0)?],
-                            (4, ALPHA_FIRST, false) => [c(1)?, c(2)?, c(3)?, c(0)?],
-                            (4, ALPHA_FIRST, true) => [c(2)?, c(1)?, c(0)?, c(3)?],
-                            (4, ALPHA_NONE_SKIP_LAST, false) => [c(0)?, c(1)?, c(2)?, 255],
-                            (4, ALPHA_NONE_SKIP_LAST, true) => [c(3)?, c(2)?, c(1)?, 255],
-                            (4, ALPHA_NONE_SKIP_FIRST, false) => [c(1)?, c(2)?, c(3)?, 255],
-                            (4, ALPHA_NONE_SKIP_FIRST, true) => [c(2)?, c(1)?, c(0)?, 255],
-                            _ => return None,
-                        }
-                    };
+                    let rgba = unpack_apple_straight_pixel(
+                        px, bpc, channels, alpha_info, is_cmyk, little_16, little_32,
+                    )?;
                     let dst_off = x.checked_mul(4)?;
                     out_row
                         .get_mut(dst_off..dst_off.checked_add(4)?)?
@@ -3329,7 +3465,37 @@ mod preflight_tests {
             assert_eq!(unbounded.pixels, [120, 60, 30, 128]);
             let straight = decode_straight_rgba_with_limit(VALID_1X1_PNG, 4)
                 .expect("Apple ImageIO straight PNG decode");
+            // macOS ImageIO preserves straight alpha (`kCGImageAlphaLast`), whereas
+            // iOS ImageIO premultiplies PNGs (`240 * 128 / 255 = 120`), which
+            // unpremultiplies back to `239` (within 1 LSB of `240`).
+            #[cfg(not(target_os = "ios"))]
             assert_eq!(straight.pixels, [240, 120, 60, 128]);
+            #[cfg(target_os = "ios")]
+            assert_eq!(straight.pixels, [239, 120, 60, 128]);
+
+            // 2x1 RGBA8 PNG with an opaque pixel and a semi-transparent pixel:
+            // opaque RGB must decode losslessly on both macOS and iOS.
+            let rgba_2x1 = make_minimal_png_container(
+                2,
+                1,
+                &[
+                    0x78, 0x01, 0x01, 0x09, 0x00, 0xf6, 0xff, // zlib stored block (len=9)
+                    0x00, // filter=None
+                    200, 100, 50, 255, // opaque pixel
+                    200, 100, 50, 128, // semi-transparent pixel
+                    0x14, 0x5c, 0x04, 0x3c, // Adler-32
+                ],
+                true,
+            );
+            let straight_2x1 = decode_straight_rgba_with_limit(&rgba_2x1, 8)
+                .expect("Apple ImageIO 2x1 RGBA8 straight PNG decode");
+            assert_eq!((straight_2x1.width, straight_2x1.height), (2, 1));
+            assert_eq!(&straight_2x1.pixels[..4], &[200, 100, 50, 255]);
+            assert_eq!(straight_2x1.pixels[7], 128);
+            #[cfg(not(target_os = "ios"))]
+            assert_eq!(&straight_2x1.pixels[4..8], &[200, 100, 50, 128]);
+            #[cfg(target_os = "ios")]
+            assert_eq!(&straight_2x1.pixels[4..8], &[199, 100, 50, 128]);
             let straight_webp = decode_straight_rgba_with_limit(VALID_2X2_LOSSY_WEBP, 16)
                 .expect("Apple ImageIO straight WebP decode");
             assert_eq!((straight_webp.width, straight_webp.height), (2, 2));
@@ -3347,6 +3513,441 @@ mod preflight_tests {
             assert_eq!(decode_straight_rgba_with_limit(VALID_2X2_LOSSY_WEBP, 16), None);
             assert_eq!(decode_image_rgba(VALID_2X2_LOSSY_WEBP), None);
         }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_straight_pixel_unpack_handles_premultiplied_layouts() {
+        use super::{
+            APPLE_ALPHA_FIRST, APPLE_ALPHA_LAST, APPLE_ALPHA_NONE, APPLE_ALPHA_NONE_SKIP_FIRST,
+            APPLE_ALPHA_NONE_SKIP_LAST, APPLE_ALPHA_PREMULTIPLIED_FIRST,
+            APPLE_ALPHA_PREMULTIPLIED_LAST, unpack_apple_straight_pixel, unpremultiply_u8,
+            unpremultiply_u16_to_u8,
+        };
+
+        // Direct 8-bit unpremultiplication edge cases.
+        assert_eq!(unpremultiply_u8(0, 0), 0);
+        assert_eq!(unpremultiply_u8(200, 0), 0);
+        for c in 0..=255u8 {
+            assert_eq!(unpremultiply_u8(c, 255), c);
+        }
+        assert_eq!(unpremultiply_u8(100, 128), 199);
+        assert_eq!(unpremultiply_u8(50, 128), 100);
+        assert_eq!(unpremultiply_u8(25, 128), 50);
+        assert_eq!(unpremultiply_u8(120, 128), 239);
+        assert_eq!(unpremultiply_u8(128, 128), 255);
+        assert_eq!(unpremultiply_u8(250, 128), 255); // clamped over-range c > a
+        assert_eq!(unpremultiply_u8(1, 1), 255);
+        assert_eq!(unpremultiply_u8(255, 1), 255);
+
+        // Direct 16-bit unpremultiplication edge cases.
+        assert_eq!(unpremultiply_u16_to_u8(0, 0), 0);
+        assert_eq!(unpremultiply_u16_to_u8(0xabcd, 0), 0);
+        assert_eq!(unpremultiply_u16_to_u8(0xab12, u16::MAX), 0xab);
+        assert_eq!(unpremultiply_u16_to_u8(0x00ff, u16::MAX), 0x00);
+        assert_eq!(unpremultiply_u16_to_u8(u16::MAX, u16::MAX), 0xff);
+        assert_eq!(unpremultiply_u16_to_u8(21897, 0x8000), 0xab);
+        assert_eq!(unpremultiply_u16_to_u8(26266, 0x8000), 0xcd);
+        assert_eq!(unpremultiply_u16_to_u8(30635, 0x8000), 0xef);
+        assert_eq!(unpremultiply_u16_to_u8(0x8000, 0x8000), 255);
+        assert_eq!(unpremultiply_u16_to_u8(0xf000, 0x8000), 255); // clamped over-range
+        assert_eq!(unpremultiply_u16_to_u8(64, 128), 128); // small non-zero 16-bit alpha
+
+        // 2-channel 8-bit grayscale + premultiplied alpha (last & first).
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[90, 128],
+                8,
+                2,
+                APPLE_ALPHA_PREMULTIPLIED_LAST,
+                false,
+                false,
+                false,
+            ),
+            Some([179, 179, 179, 128])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[200, 255],
+                8,
+                2,
+                APPLE_ALPHA_PREMULTIPLIED_LAST,
+                false,
+                false,
+                false,
+            ),
+            Some([200, 200, 200, 255])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[50, 0],
+                8,
+                2,
+                APPLE_ALPHA_PREMULTIPLIED_LAST,
+                false,
+                false,
+                false,
+            ),
+            Some([0, 0, 0, 0])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[200, 128],
+                8,
+                2,
+                APPLE_ALPHA_PREMULTIPLIED_LAST,
+                false,
+                false,
+                false,
+            ),
+            Some([255, 255, 255, 128])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[128, 90],
+                8,
+                2,
+                APPLE_ALPHA_PREMULTIPLIED_FIRST,
+                false,
+                false,
+                false,
+            ),
+            Some([179, 179, 179, 128])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[255, 200],
+                8,
+                2,
+                APPLE_ALPHA_PREMULTIPLIED_FIRST,
+                false,
+                false,
+                false,
+            ),
+            Some([200, 200, 200, 255])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[0, 50],
+                8,
+                2,
+                APPLE_ALPHA_PREMULTIPLIED_FIRST,
+                false,
+                false,
+                false,
+            ),
+            Some([0, 0, 0, 0])
+        );
+
+        // 4-channel 8-bit premultiplied alpha across all 4 (first/last x big/little32) layouts.
+        // Logical straight ~(199, 100, 50, 128) from premul (100, 50, 25, 128).
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[100, 50, 25, 128],
+                8,
+                4,
+                APPLE_ALPHA_PREMULTIPLIED_LAST,
+                false,
+                false,
+                false,
+            ),
+            Some([199, 100, 50, 128])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[128, 25, 50, 100],
+                8,
+                4,
+                APPLE_ALPHA_PREMULTIPLIED_LAST,
+                false,
+                false,
+                true,
+            ),
+            Some([199, 100, 50, 128])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[128, 100, 50, 25],
+                8,
+                4,
+                APPLE_ALPHA_PREMULTIPLIED_FIRST,
+                false,
+                false,
+                false,
+            ),
+            Some([199, 100, 50, 128])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[25, 50, 100, 128],
+                8,
+                4,
+                APPLE_ALPHA_PREMULTIPLIED_FIRST,
+                false,
+                false,
+                true,
+            ),
+            Some([199, 100, 50, 128])
+        );
+        // Opaque (a=255), transparent (a=0), and clamped over-range (c > a) on 4-channel premul.
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[200, 100, 50, 255],
+                8,
+                4,
+                APPLE_ALPHA_PREMULTIPLIED_LAST,
+                false,
+                false,
+                false,
+            ),
+            Some([200, 100, 50, 255])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[50, 25, 10, 0],
+                8,
+                4,
+                APPLE_ALPHA_PREMULTIPLIED_LAST,
+                false,
+                false,
+                false,
+            ),
+            Some([0, 0, 0, 0])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[250, 150, 128, 128],
+                8,
+                4,
+                APPLE_ALPHA_PREMULTIPLIED_LAST,
+                false,
+                false,
+                false,
+            ),
+            Some([255, 255, 255, 128])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[0, 200, 100, 50],
+                8,
+                4,
+                APPLE_ALPHA_PREMULTIPLIED_FIRST,
+                false,
+                false,
+                false,
+            ),
+            Some([0, 0, 0, 0])
+        );
+
+        // 16-bit big-endian & little-endian premultiplied layouts (2-channel and 4-channel).
+        let pack16 = |vals: &[u16], little: bool| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|v| {
+                    if little {
+                        v.to_le_bytes()
+                    } else {
+                        v.to_be_bytes()
+                    }
+                })
+                .collect()
+        };
+        for little_16 in [false, true] {
+            let ga_last = pack16(&[21897, 0x8000], little_16);
+            assert_eq!(
+                unpack_apple_straight_pixel(
+                    &ga_last,
+                    16,
+                    2,
+                    APPLE_ALPHA_PREMULTIPLIED_LAST,
+                    false,
+                    little_16,
+                    false,
+                ),
+                Some([0xab, 0xab, 0xab, 0x80])
+            );
+            let ga_first = pack16(&[0x8000, 21897], little_16);
+            assert_eq!(
+                unpack_apple_straight_pixel(
+                    &ga_first,
+                    16,
+                    2,
+                    APPLE_ALPHA_PREMULTIPLIED_FIRST,
+                    false,
+                    little_16,
+                    false,
+                ),
+                Some([0xab, 0xab, 0xab, 0x80])
+            );
+            let ga_zero = pack16(&[0x1234, 0], little_16);
+            assert_eq!(
+                unpack_apple_straight_pixel(
+                    &ga_zero,
+                    16,
+                    2,
+                    APPLE_ALPHA_PREMULTIPLIED_LAST,
+                    false,
+                    little_16,
+                    false,
+                ),
+                Some([0, 0, 0, 0])
+            );
+            let rgba_last = pack16(&[21897, 26266, 30635, 0x8000], little_16);
+            assert_eq!(
+                unpack_apple_straight_pixel(
+                    &rgba_last,
+                    16,
+                    4,
+                    APPLE_ALPHA_PREMULTIPLIED_LAST,
+                    false,
+                    little_16,
+                    false,
+                ),
+                Some([0xab, 0xcd, 0xef, 0x80])
+            );
+            let rgba_first = pack16(&[0x8000, 21897, 26266, 30635], little_16);
+            assert_eq!(
+                unpack_apple_straight_pixel(
+                    &rgba_first,
+                    16,
+                    4,
+                    APPLE_ALPHA_PREMULTIPLIED_FIRST,
+                    false,
+                    little_16,
+                    false,
+                ),
+                Some([0xab, 0xcd, 0xef, 0x80])
+            );
+            let rgba_opaque = pack16(&[0xab12, 0xcd34, 0xef56, 0xffff], little_16);
+            assert_eq!(
+                unpack_apple_straight_pixel(
+                    &rgba_opaque,
+                    16,
+                    4,
+                    APPLE_ALPHA_PREMULTIPLIED_LAST,
+                    false,
+                    little_16,
+                    false,
+                ),
+                Some([0xab, 0xcd, 0xef, 0xff])
+            );
+            let rgba_clamped = pack16(&[0xffff, 0x8000, 0x4000, 0x8000], little_16);
+            assert_eq!(
+                unpack_apple_straight_pixel(
+                    &rgba_clamped,
+                    16,
+                    4,
+                    APPLE_ALPHA_PREMULTIPLIED_LAST,
+                    false,
+                    little_16,
+                    false,
+                ),
+                Some([0xff, 0xff, 0x80, 0x80])
+            );
+        }
+
+        // Straight and opaque layouts continue to work unchanged.
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[240, 120, 60, 128],
+                8,
+                4,
+                APPLE_ALPHA_LAST,
+                false,
+                false,
+                false,
+            ),
+            Some([240, 120, 60, 128])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[60, 120, 240, 128],
+                8,
+                4,
+                APPLE_ALPHA_FIRST,
+                false,
+                false,
+                true,
+            ),
+            Some([240, 120, 60, 128])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[10, 20, 30, 0],
+                8,
+                4,
+                APPLE_ALPHA_NONE_SKIP_LAST,
+                false,
+                false,
+                false,
+            ),
+            Some([10, 20, 30, 255])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[0, 10, 20, 30],
+                8,
+                4,
+                APPLE_ALPHA_NONE_SKIP_FIRST,
+                false,
+                false,
+                false,
+            ),
+            Some([10, 20, 30, 255])
+        );
+
+        // CMYK rejects alpha != ALPHA_NONE, accepts ALPHA_NONE; unsupported layouts return None.
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[255, 128, 0, 255],
+                8,
+                4,
+                APPLE_ALPHA_NONE,
+                true,
+                false,
+                false,
+            ),
+            Some([255, 128, 0, 255])
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[255, 128, 0, 255],
+                8,
+                4,
+                APPLE_ALPHA_PREMULTIPLIED_LAST,
+                true,
+                false,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[255, 128, 0, 255],
+                8,
+                4,
+                APPLE_ALPHA_LAST,
+                true,
+                false,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(&[128], 8, 1, 7, false, false, false), // ALPHA_ONLY
+            None
+        );
+        assert_eq!(
+            unpack_apple_straight_pixel(
+                &[10, 20, 30],
+                8,
+                4,
+                APPLE_ALPHA_PREMULTIPLIED_LAST,
+                false,
+                false,
+                false,
+            ),
+            None
+        );
     }
 }
 
@@ -4677,11 +5278,17 @@ mod tests {
         );
         // Tight budget rejects 8-byte decoded image when limit is 7.
         assert_eq!(super::decode_straight_rgba_with_limit(&encoded, 7), None);
-        // Exact budget succeeds and preserves straight-alpha RGB channels (even when alpha == 0).
+        // Exact budget succeeds; straight-alpha RGB channels are preserved verbatim
+        // on macOS / portable decoders, while iOS ImageIO premultiplies PNGs and
+        // `decode_apple_straight_image_rgba` unpremultiplies back to straight RGBA8
+        // (zeroing `alpha == 0` RGB and rounding `0 < alpha < 255` within 1 LSB).
         let decoded =
             super::decode_straight_rgba_with_limit(&encoded, 8).expect("straight-alpha PNG decode");
         assert_eq!((decoded.width, decoded.height), (2, 1));
+        #[cfg(not(target_os = "ios"))]
         assert_eq!(decoded.pixels, [240, 120, 60, 128, 128, 128, 255, 0]);
+        #[cfg(target_os = "ios")]
+        assert_eq!(decoded.pixels, [239, 120, 60, 128, 0, 0, 0, 0]);
 
         // Verify straight-alpha parity across RGB, Grayscale, GrayscaleAlpha, Indexed+tRNS,
         // opaque Indexed, and 16-bit RGBA PNGs.
@@ -4761,11 +5368,48 @@ mod tests {
                 .unwrap_or_else(|| panic!("portable straight decode failed for {name}"));
             let actual = super::decode_straight_rgba_with_limit(&bytes, 1024)
                 .unwrap_or_else(|| panic!("straight decode failed for {name}"));
+            #[cfg(not(target_os = "ios"))]
             assert_eq!(
                 (actual.width, actual.height, actual.pixels),
                 expected,
                 "straight-alpha PNG mismatch for {name}"
             );
+            #[cfg(target_os = "ios")]
+            {
+                assert_eq!((actual.width, actual.height), (expected.0, expected.1));
+                assert_eq!(actual.pixels.len(), expected.2.len());
+                for (px_idx, (act, exp)) in actual
+                    .pixels
+                    .chunks_exact(4)
+                    .zip(expected.2.chunks_exact(4))
+                    .enumerate()
+                {
+                    assert_eq!(
+                        act[3], exp[3],
+                        "alpha mismatch for {name} pixel {px_idx}: actual={act:?} expected={exp:?}"
+                    );
+                    if exp[3] == 255 {
+                        assert_eq!(
+                            act, exp,
+                            "opaque RGB must match losslessly on iOS for {name} pixel {px_idx}"
+                        );
+                    } else if exp[3] == 0 {
+                        // Depending on PNG color type (e.g. GrayscaleAlpha vs RGBA8 / Indexed+tRNS),
+                        // iOS ImageIO either preserves straight RGB or premultiplies it to zero.
+                        assert!(
+                            act == exp || act == [0, 0, 0, 0],
+                            "iOS alpha=0 pixel must preserve straight RGB or decode to transparent black for {name} pixel {px_idx}: actual={act:?} expected={exp:?}"
+                        );
+                    } else {
+                        for c in 0..3 {
+                            assert!(
+                                act[c].abs_diff(exp[c]) <= 1,
+                                "unpremultiplied channel {c} out of 1-LSB bound for {name} pixel {px_idx}: actual={act:?} expected={exp:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         // Corrupt IDAT payload byte must be rejected rather than returning corrupted pixels.
@@ -4797,7 +5441,19 @@ mod tests {
         }
         let apng_decoded =
             super::decode_straight_rgba_with_limit(&apng, 1024).expect("apng straight decode");
+        #[cfg(not(target_os = "ios"))]
         assert_eq!(apng_decoded.pixels, [42, 77, 93, 127]);
+        #[cfg(target_os = "ios")]
+        {
+            assert_eq!(apng_decoded.pixels[3], 127);
+            for (c, expected_c) in [42u8, 77, 93].into_iter().enumerate() {
+                assert!(
+                    apng_decoded.pixels[c].abs_diff(expected_c) <= 1,
+                    "iOS APNG unpremultiplied channel {c} mismatch: actual={:?}",
+                    apng_decoded.pixels
+                );
+            }
+        }
 
         // Lossless SOF3 JPEG with 10-bit precision must pass header preflight.
         let sof3_10bit_jpeg = [
