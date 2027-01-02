@@ -2608,9 +2608,16 @@ mod tests {
         if nux_image_codec::HAS_BUILT_IN_IMAGE_DECODER {
             let decoded = baked.images[0].as_ref().expect("decoded image");
             assert_eq!((decoded.width, decoded.height), (2, 1));
+            #[cfg(not(target_os = "ios"))]
             assert_eq!(
                 decoded.pixels, straight_pixels,
                 "straight-alpha RGB must not be premultiplied"
+            );
+            #[cfg(target_os = "ios")]
+            assert_eq!(
+                decoded.pixels,
+                [239, 120, 60, 128, 0, 0, 0, 0],
+                "iOS ImageIO premultiplied PNG unpremultiplies back to straight RGBA8"
             );
         } else {
             assert_eq!(baked.images[0], None);
@@ -2708,7 +2715,17 @@ mod tests {
         assert_eq!(baked_injected.norm_min, baked_builtin.norm_min);
         assert_eq!(baked_injected.norm_max, baked_builtin.norm_max);
         if nux_image_codec::HAS_BUILT_IN_IMAGE_DECODER {
+            #[cfg(not(target_os = "ios"))]
             assert_eq!(baked_injected.images, baked_builtin.images);
+            #[cfg(target_os = "ios")]
+            assert_eq!(
+                baked_builtin.images,
+                vec![Some(DecodedTextureImage {
+                    width: 2,
+                    height: 1,
+                    pixels: vec![239, 120, 60, 128, 0, 0, 0, 0],
+                })]
+            );
         }
 
         // `None` slot degrades cleanly to fallback texture.
